@@ -2053,6 +2053,11 @@ static NSString *CodaShortClassName(Class cls) {
 
 @property (nonatomic, weak) UIButton *homeButton;
 @property (nonatomic, weak) UIButton *libraryButton;
+// custom fix: last tab-bar source images actually applied to the side
+// buttons, so refreshTabButtons can skip re-applying (and re-checking)
+// the same image on every 1s tick.
+@property (nonatomic, strong) UIImage *appliedHomeSourceImage;
+@property (nonatomic, strong) UIImage *appliedLibrarySourceImage;
 @property (nonatomic, weak) UIVisualEffectView *middleCapsule;
 @property (nonatomic, weak) UIView *miniContent;
 @property (nonatomic, weak) UIImageView *coverView;
@@ -2119,6 +2124,10 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)ensureCapsuleWindowRecognizers;
 - (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap;
 - (BOOL)isNowPlayingOpen;
+// custom fix: is the topmost presented VC the full-screen Now Playing
+// cover (vs a sheet/alert, which must still cover the bar)?
+- (BOOL)isNowPlayingCoverPresentedInWindow:(UIWindow *)window;
+- (UIViewController *)topmostPresentedViewControllerInWindow:(UIWindow *)window;
 // v1.27 crash fix #2: breadcrumbs — one ring-log line that bypasses
 // the log switch (so a previous run's last action survives even
 // when the switch was off), and the two NSUserDefaults writers.
@@ -3963,12 +3972,12 @@ static NSString *CodaShortClassName(Class cls) {
         // Left: round 推荐 button. Middle: player capsule. Right: round 音乐库.
         // Icons come from the running app's own tab bar (v4: Coda's
         // original icons); the SF Symbol names are only a fallback.
-        UIView *home = [self circleButtonWithImage:[self tabBarItemImageAtIndex:0]
+        UIView *home = [self circleButtonWithImage:[self tabBarItemImageAtIndex:0 selected:(self.tabBarController.selectedIndex == 0)]
                                       fallbackName:@"house"
                                             action:@selector(homeButtonTapped:)];
         self.homeButton = (UIButton *)[home viewWithTag:1001];
         UIView *middle = [self buildMiddleCapsule];
-        UIView *library = [self circleButtonWithImage:[self tabBarItemImageAtIndex:2]
+        UIView *library = [self circleButtonWithImage:[self tabBarItemImageAtIndex:2 selected:(self.tabBarController.selectedIndex == 2)]
                                          fallbackName:@"square.stack"
                                                action:@selector(libraryButtonTapped:)];
         self.libraryButton = (UIButton *)[library viewWithTag:1001];
@@ -4058,10 +4067,52 @@ static NSString *CodaShortClassName(Class cls) {
 /// return it; guessing "square.stack" is visibly wrong. Reading the
 /// tab bar's own image makes the icons Coda's originals by construction.
 - (UIImage *)tabBarItemImageAtIndex:(NSInteger)index {
+    return [self tabBarItemImageAtIndex:index selected:NO];
+}
+
+/// custom fix (blank active button): on iOS 26/27 SwiftUI TabView the
+/// SELECTED item's plain `image` is not safe to reuse outside the tab
+/// bar — the system swaps in the selected variant (selectedImage) and
+/// the unselected slot can come back as artwork baked for the glass
+/// lens (white/original rendering), which reads as a blank circle on
+/// the plugin's light glass button. Read selectedImage for the active
+/// tab, and always force template rendering so the button tint
+/// (accent when active) actually colours the glyph.
+- (UIImage *)tabBarItemImageAtIndex:(NSInteger)index selected:(BOOL)selected {
     UITabBarController *tabs = self.tabBarController;
     NSArray<UITabBarItem *> *items = tabs.tabBar.items;
     if (!items || index < 0 || index >= (NSInteger)items.count) return nil;
-    return items[(NSUInteger)index].image;
+    UITabBarItem *item = items[(NSUInteger)index];
+    UIImage *image = selected ? (item.selectedImage ?: item.image) : item.image;
+    if (!image) image = item.selectedImage;
+    if (!image) return nil;
+    return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+/// custom fix: does this image actually draw anything? A selected-state
+/// slot can also come back fully transparent on some builds; applying
+/// it would blank the button. Rasterise small and scan alpha. Only
+/// called when the source image pointer changed, never per tick.
+- (BOOL)imageHasVisiblePixels:(UIImage *)image {
+    if (!image || image.size.width < 1 || image.size.height < 1) return NO;
+    const size_t w = 32, h = 32;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, space,
+                                             (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    if (!ctx) return YES; // cannot check: trust the image
+    UIGraphicsPushContext(ctx);
+    [image drawInRect:CGRectMake(0, 0, w, h)];
+    UIGraphicsPopContext();
+    const unsigned char *data = (const unsigned char *)CGBitmapContextGetData(ctx);
+    BOOL visible = NO;
+    if (data) {
+        for (size_t i = 3; i < w * h * 4; i += 4) {
+            if (data[i] > 8) { visible = YES; break; }
+        }
+    }
+    CGContextRelease(ctx);
+    return visible;
 }
 
 /// A round glass button (49pt, icon only, no label), like Apple Music's
@@ -4095,8 +4146,10 @@ static NSString *CodaShortClassName(Class cls) {
     button.translatesAutoresizingMaskIntoConstraints = NO;
     if (image) {
         // The tab-bar image is already the right artwork (and size);
-        // do NOT apply an SF Symbol configuration to it.
-        [button setImage:image forState:UIControlStateNormal];
+        // do NOT apply an SF Symbol configuration to it. Template mode
+        // is forced so tintColor always applies (custom fix).
+        [button setImage:[image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]
+                forState:UIControlStateNormal];
     } else {
         UIImage *fallback = fallbackName ? [UIImage systemImageNamed:fallbackName] : nil;
         UIImageSymbolConfiguration *config =
@@ -5008,7 +5061,12 @@ static NSString *CodaShortClassName(Class cls) {
         // test — a dismissing sheet must never be re-opened by
         // the fallback.
         UIViewController *presented = self.tabBarController.presentedViewController;
-        if (presented && !presented.isBeingDismissed) return NO;
+        // custom fix: the bar now stays resident above the full-screen
+        // Now Playing cover, so capsule gestures (swipe track / swipe
+        // up to explore) must keep working there. Other modals still
+        // block them.
+        if (presented && !presented.isBeingDismissed &&
+            ![self isNowPlayingCoverPresentedInWindow:[self hostWindow]]) return NO;
         UIView *capsule = self.middleCapsule;
         UIWindow *window = touch.window ?: [self hostWindow];
         if (!capsule || !window) return NO;
@@ -5151,6 +5209,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// be tapped directly.
 - (UIView *)passthroughTargetForHit:(UIView *)hit point:(CGPoint)point {
     if (!self.enabled || !self.tabBarController) return nil;
+    // custom fix: Now Playing already open and the bar resident above
+    // it — a capsule tap must not forward to the covered mini player.
+    if ([self isNowPlayingCoverPresentedInWindow:[self hostWindow]]) return nil;
     if (![[self readStyle] isEqualToString:kStyleSafari]) return nil;
     if (![self isPortraitInterface]) return nil;
     UIView *capsule = self.middleCapsule;
@@ -5593,9 +5654,25 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 - (void)swipeUpToExplore {
     UITabBarController *tabs = self.tabBarController;
-    if (!tabs || tabs.selectedIndex == 1) return;
+    if (!tabs) return;
+    // custom fix: from the resident bar over Now Playing, swipe-up
+    // leaves the player and lands on explore.
+    [self dismissNowPlayingCoverIfNeeded];
+    if (tabs.selectedIndex == 1) return;
     tabs.selectedIndex = 1;
     [self refreshTabButtons];
+}
+
+/// custom fix: dismiss the full-screen Now Playing cover if it is up,
+/// so a side-button tap from the resident bar actually leaves the
+/// player instead of switching tabs underneath it.
+- (void)dismissNowPlayingCoverIfNeeded {
+    UIWindow *window = [self hostWindow];
+    if (![self isNowPlayingCoverPresentedInWindow:window]) return;
+    UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
+    UIViewController *presenter = top.presentingViewController;
+    if (presenter) [presenter dismissViewControllerAnimated:YES completion:nil];
+    else [top dismissViewControllerAnimated:YES completion:nil];
 }
 
 /// Left swipe = next track, right swipe = previous (same as the fork).
@@ -5621,6 +5698,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (void)selectTab:(NSInteger)index {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
+    // custom fix: side buttons stay resident over Now Playing; tapping
+    // one exits the player to that tab.
+    [self dismissNowPlayingCoverIfNeeded];
     if (tabs.selectedIndex == index) {
         // Reselect: pop to root, like the fork's popToRoot.
         UIViewController *vc = tabs.selectedViewController;
@@ -6862,6 +6942,45 @@ static void collectAccessibleElementsInView(UIView *view,
 
 #pragma mark - Tab button highlight
 
+- (void)applyTabIconAtIndex:(NSInteger)index
+                   selected:(BOOL)selected
+                     button:(UIButton *)button
+               appliedImage:(UIImage * __strong *)appliedImage
+               fallbackName:(NSString *)fallbackName {
+    if (!button) return;
+    UIImage *image = [self tabBarItemImageAtIndex:index selected:selected];
+    if (image && image == *appliedImage) return;
+    if (image && [self imageHasVisiblePixels:image]) {
+        *appliedImage = image;
+        [button setImage:image forState:UIControlStateNormal];
+        return;
+    }
+    // No usable tab-bar artwork (missing or fully transparent): fall
+    // back to a symbol rather than leaving a blank circle. Only swap
+    // when the button has no image or is showing the fallback already
+    // is unnecessary — set it whenever we land here with a changed
+    // source, and remember the fallback as applied to avoid churn.
+    UIImage *fallback = [UIImage systemImageNamed:fallbackName];
+    if (fallback && *appliedImage != fallback) {
+        *appliedImage = fallback;
+        [button setImage:[fallback imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]
+                forState:UIControlStateNormal];
+    }
+}
+
+/// custom fix: the Now Playing page is a fullScreenCover (full-screen
+/// presentation), while settings/login/etc. arrive as sheets or
+/// alerts. Only the full-screen cover keeps the Safari bar resident
+/// above it; every other modal still covers the bar as before.
+- (BOOL)isNowPlayingCoverPresentedInWindow:(UIWindow *)window {
+    if (!window) return NO;
+    UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
+    if (!top || top.isBeingDismissed) return NO;
+    UIModalPresentationStyle style = top.modalPresentationStyle;
+    return style == UIModalPresentationFullScreen ||
+           style == UIModalPresentationOverFullScreen;
+}
+
 - (void)refreshTabButtons {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
@@ -6874,14 +6993,17 @@ static void collectAccessibleElementsInView(UIView *view,
     // Icons: keep them in sync with the app's own tab bar (v4). The
     // tab-bar items may not have existed when the row was first built,
     // so re-read them here; only swap when the image actually changed.
-    UIImage *homeImage = [self tabBarItemImageAtIndex:0];
-    if (homeImage && self.homeButton.currentImage != homeImage) {
-        [self.homeButton setImage:homeImage forState:UIControlStateNormal];
-    }
-    UIImage *libraryImage = [self tabBarItemImageAtIndex:2];
-    if (libraryImage && self.libraryButton.currentImage != libraryImage) {
-        [self.libraryButton setImage:libraryImage forState:UIControlStateNormal];
-    }
+    // custom fix: selected-aware image (selectedImage for the active
+    // tab), template rendering, and a visible-pixel sanity check with
+    // an SF Symbol fallback — the active button must never go blank.
+    [self applyTabIconAtIndex:0 selected:(selected == 0)
+                       button:self.homeButton
+                 appliedImage:&_appliedHomeSourceImage
+                 fallbackName:(selected == 0) ? @"house.fill" : @"house"];
+    [self applyTabIconAtIndex:2 selected:(selected == 2)
+                       button:self.libraryButton
+                 appliedImage:&_appliedLibrarySourceImage
+                 fallbackName:(selected == 2) ? @"square.stack.fill" : @"square.stack"];
 }
 
 - (UIColor *)accentColor {
@@ -7051,6 +7173,13 @@ static void collectAccessibleElementsInView(UIView *view,
     self.barHost.hidden = NO;
     UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
     UIView *topView = top ? top.view : nil;
+    // custom fix: over the full-screen Now Playing cover the three
+    // buttons stay resident on top (left / capsule / right), like the
+    // QQ Music simple-mode player. Sheets and alerts still cover it.
+    if (top && [self isNowPlayingCoverPresentedInWindow:window]) {
+        [window bringSubviewToFront:self.barHost];
+        return;
+    }
     if (topView && topView.superview == window) {
         NSUInteger hostIdx = [window.subviews indexOfObject:self.barHost];
         NSUInteger topIdx = [window.subviews indexOfObject:topView];
@@ -7103,6 +7232,9 @@ static void collectAccessibleElementsInView(UIView *view,
     if (!self.barHost || !self.barRow) return;
     if (self.dismissalTransitionInFlight) return;
     if (!vc.presentedViewController) return;
+    // custom fix: the bar is resident above the Now Playing cover, so
+    // there is no shrink-back reveal to animate for it.
+    if ([self isNowPlayingCoverPresentedInWindow:[self hostWindow]]) return;
     self.dismissalTransitionInFlight = YES;
     // Start slightly shrunk + faded. The sheet still covers the bar
     // at this point, so nothing pops visibly — it is revealed as the
