@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.16";
+static NSString *const kVersion = @"YingziPlayer v1.5.17";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -248,14 +248,19 @@ static UIImageView *YZSkeletonNote(NSInteger tag) {
     return note;
 }
 
-/// Immersive cover (v1.5.14): aspectFill across the full width
-/// and upper screen, bottom edge faded out with a gradient
-/// mask into the blurred background / lyrics below. No corner
-/// radius, no stretch (aspectFill crops).
+/// Immersive cover (v1.5.14, uncropped v1.5.17): the frame is
+/// capped at square (height == screen width) and the image is
+/// aspectFit, so the cover's full width always lands inside the
+/// screen — the old taller-than-wide frame aspectFilled a square
+/// cover to the frame height and cropped both sides, pushing
+/// cover text off-screen (device feedback). Bottom edge fades
+/// with a gradient mask into the bottom-strip-tinted blurred
+/// background / lyrics below, so it still reads as one picture.
 static void YZLayoutImmersiveCover(UIImageView *cover,
                                    CGFloat width,
                                    CGFloat coverHeight) {
-    cover.frame = CGRectMake(0, 0, width, coverHeight);
+    cover.contentMode = UIViewContentModeScaleAspectFit;
+    cover.frame = CGRectMake(0, 0, width, MIN(coverHeight, width));
     cover.layer.cornerRadius = 0;
     CAGradientLayer *fade;
     if ([cover.layer.mask isKindOfClass:[CAGradientLayer class]]) {
@@ -266,7 +271,7 @@ static void YZLayoutImmersiveCover(UIImageView *cover,
             (id)[UIColor blackColor].CGColor,
             (id)[UIColor blackColor].CGColor,
             (id)[UIColor clearColor].CGColor];
-        fade.locations = @[@0, @0.42, @1];
+        fade.locations = @[@0, @0.58, @1];
         cover.layer.mask = fade;
     }
     fade.frame = cover.bounds;
@@ -888,6 +893,11 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) NSTimeInterval scrubHideAt;
 @property (nonatomic, assign) BOOL swipeEligible;
 @property (nonatomic, assign) BOOL swipeCommitted;
+// YES from first follow-finger movement until rebound/commit
+// settles: refreshPlayer layout is suspended so its frame
+// writes cannot pin content back to the settled position
+// mid-drag (only the preview/background appeared to move).
+@property (nonatomic, assign) BOOL swipeActive;
 @property (nonatomic, assign) CGPoint swipeStart;
 @property (nonatomic, assign) BOOL launchSequenceDone;
 // Player was open when the host rotated to landscape (shake-to-
@@ -2208,6 +2218,26 @@ static NSUInteger YZMusicLibraryContext(void) {
         forControlEvents:UIControlEventTouchUpInside];
     [root addSubview:search];
 
+    // Whole-page container (v1.5.17): every main-page view
+    // (background stack, cover, lyrics, title, progress,
+    // actions) lives in one container so a swipe transforms
+    // the entire page as a unit. Transforming each content
+    // view separately let the 0.5s refreshPlayer frame writes
+    // pin content to its settled layout while only the
+    // preview/background moved (device feedback). Preview and
+    // the search button stay outside: preview is the incoming
+    // page, search keeps its fixed corner during a swipe.
+    UIView *page = [[UIView alloc] initWithFrame:root.bounds];
+    page.tag = 7999;
+    page.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    NSArray<UIView *> *built = [root.subviews copy];
+    [root insertSubview:page atIndex:0];
+    for (UIView *v in built) {
+        if (v.tag == 8070 || v.tag == 8095) continue;
+        [page addSubview:v];
+    }
+
     UIPanGestureRecognizer *swipe = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(handlePlayerSwipe:)];
     swipe.cancelsTouchesInView = NO;
@@ -2310,28 +2340,14 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// page tracks the finger, the neighboring track preview slides
 /// in from the opposite edge, release past threshold flings the
 /// page out and changes track, otherwise it springs back.
-- (NSArray<UIView *> *)pageContentViews:(UIView *)root {
-    NSMutableArray<UIView *> *views = [NSMutableArray array];
-    for (NSNumber *tag in @[@8010, @8011, @8020, @8040, @8041,
-                            @8042, @8043, @8050,
-                            @8060, @8061, @8062]) {
-        UIView *v = [root viewWithTag:tag.integerValue];
-        if (v) [views addObject:v];
-    }
-    return views;
-}
-
 - (void)applySwipeOffset:(CGFloat)dy root:(UIView *)root {
-    for (UIView *v in [self pageContentViews:root]) {
-        v.transform = CGAffineTransformMakeTranslation(0, dy);
-    }
-    // Background stack stays put while content slides; moving it
-    // (old 0.25 parallax) exposed black root at the edges. The
-    // incoming preview brings its own blurred background.
-    for (NSNumber *tag in @[@8000, @8001, @8002]) {
-        [root viewWithTag:tag.integerValue].transform =
-            CGAffineTransformIdentity;
-    }
+    // One transform on the whole-page container: background,
+    // cover, lyrics, title and controls all track the finger
+    // together (v1.5.17). The incoming preview slides in from
+    // the opposite edge in the same animation block, so page
+    // and preview stay glued edge to edge.
+    UIView *page = [root viewWithTag:7999];
+    page.transform = CGAffineTransformMakeTranslation(0, dy);
     UIView *preview = [root viewWithTag:8070];
     CGFloat height = root.bounds.size.height;
     CGFloat width = root.bounds.size.width;
@@ -2599,12 +2615,14 @@ static NSUInteger YZMusicLibraryContext(void) {
         return;
     }
     if (!self.swipeEligible || self.swipeCommitted) return;
+    UIView *preview = [view viewWithTag:8070];
     CGPoint now = [pan locationInView:view];
     CGFloat dy = now.y - self.swipeStart.y;
     CGFloat dx = now.x - self.swipeStart.x;
     if (pan.state == UIGestureRecognizerStateChanged) {
         if (fabs(dy) < fabs(dx) * 1.2 && fabs(dy) < 24) return;
         NSInteger direction = dy < 0 ? -1 : 1;
+        self.swipeActive = YES;
         [self prepareSwipePreview:direction root:view];
         // No neighbor in queue (daily-recommend style sources
         // prepare the next track only after this one ends) must
@@ -2618,23 +2636,39 @@ static NSUInteger YZMusicLibraryContext(void) {
         pan.state == UIGestureRecognizerStateFailed) {
         [UIView animateWithDuration:0.35 delay:0
             usingSpringWithDamping:0.85 initialSpringVelocity:0
-            options:UIViewAnimationOptionCurveEaseOut animations:^{
+            options:UIViewAnimationOptionCurveEaseOut |
+                    UIViewAnimationOptionBeginFromCurrentState
+            animations:^{
                 [self applySwipeOffset:0 root:view];
-            } completion:nil];
+            } completion:^(BOOL finished) {
+                // Preview stays alive until the rebound settles;
+                // tearing it down early flashed a frame at the
+                // settle point (device feedback).
+                preview.hidden = YES;
+                self.swipePreviewKey = nil;
+                self.swipeDirection = 0;
+                self.swipeActive = NO;
+            }];
         return;
     }
     if (pan.state != UIGestureRecognizerStateEnded) return;
     CGFloat velocity = [pan velocityInView:view].y;
-    UIView *preview = [view viewWithTag:8070];
     BOOL commit = fabs(dy) > fabs(dx) &&
         (fabs(dy) > 90 || fabs(velocity) > 600);
     if (!commit) {
         [UIView animateWithDuration:0.4 delay:0
             usingSpringWithDamping:0.8
             initialSpringVelocity:fabs(velocity) / MAX(height, 1)
-            options:UIViewAnimationOptionCurveEaseOut animations:^{
+            options:UIViewAnimationOptionCurveEaseOut |
+                    UIViewAnimationOptionBeginFromCurrentState
+            animations:^{
                 [self applySwipeOffset:0 root:view];
-            } completion:nil];
+            } completion:^(BOOL finished) {
+                preview.hidden = YES;
+                self.swipePreviewKey = nil;
+                self.swipeDirection = 0;
+                self.swipeActive = NO;
+            }];
         return;
     }
     self.swipeCommitted = YES;
@@ -2643,7 +2677,9 @@ static NSUInteger YZMusicLibraryContext(void) {
         initWithStyle:UIImpactFeedbackStyleLight];
     [gen impactOccurred];
     [UIView animateWithDuration:0.28 delay:0
-        options:UIViewAnimationOptionCurveEaseOut animations:^{
+        options:UIViewAnimationOptionCurveEaseOut |
+                UIViewAnimationOptionBeginFromCurrentState
+        animations:^{
             [self applySwipeOffset:direction * height root:view];
         } completion:^(BOOL finished) {
             // Hold the preview (next/prev cover+title) as the page
@@ -2709,6 +2745,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             preview.hidden = YES;
             self.swipeDirection = 0;
             self.swipePreviewKey = nil;
+            self.swipeActive = NO;
             // Queue is about to change again; force the next
             // precache check to re-read instead of throttling.
             self.lastPrecacheCheck = 0;
@@ -2738,6 +2775,10 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)refreshPlayer {
+    // Suspended while a swipe/rebound/commit is in flight: frame
+    // writes here would fight the container transform and the
+    // preview teardown, pinning content and flashing a frame.
+    if (self.swipeActive) return;
     UIView *root = self.playerVC.view;
     CGFloat width = root.bounds.size.width;
     CGFloat height = root.bounds.size.height;
@@ -2746,6 +2787,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
     CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) - width * 0.15;
+    [root viewWithTag:7999].frame = root.bounds;
 
     NSDictionary *info = self.nowPlayingInfo;
     MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
