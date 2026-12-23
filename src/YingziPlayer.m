@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.4.9";
+static NSString *const kVersion = @"YingziPlayer v1.5.0";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -1873,10 +1873,12 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (fabs(dy) < fabs(dx) * 1.2 && fabs(dy) < 24) return;
         NSInteger direction = dy < 0 ? -1 : 1;
         [self prepareSwipePreview:direction root:view];
-        // Resistance when there is no neighbor that way.
-        UIView *preview = [view viewWithTag:8070];
-        CGFloat offset = preview.hidden ? dy * 0.3 : dy;
-        [self applySwipeOffset:offset root:view];
+        // No neighbor in queue (daily-recommend style sources
+        // prepare the next track only after this one ends) must
+        // not lock the swipe: the page still follows the finger
+        // over the blurred background and commits through the
+        // same advance/previous path as capsule horizontal swipe.
+        [self applySwipeOffset:dy root:view];
         return;
     }
     if (pan.state == UIGestureRecognizerStateCancelled ||
@@ -1891,8 +1893,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (pan.state != UIGestureRecognizerStateEnded) return;
     CGFloat velocity = [pan velocityInView:view].y;
     UIView *preview = [view viewWithTag:8070];
-    BOOL commit = !preview.hidden &&
-        fabs(dy) > fabs(dx) &&
+    BOOL commit = fabs(dy) > fabs(dx) &&
         (fabs(dy) > 90 || fabs(velocity) > 600);
     if (!commit) {
         [UIView animateWithDuration:0.4 delay:0
