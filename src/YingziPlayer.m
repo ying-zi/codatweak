@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.2";
+static NSString *const kVersion = @"YingziPlayer v1.5.3";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -168,7 +168,7 @@ static void YZApplyLyricBlur(UILabel *label, UIImageView *overlay,
     }
     // Middle strength (QQ screenshot): blurred but glyphs still
     // recognizable; v1.4.5 radius 5+ smeared into a blob.
-    CGFloat radius = MIN(3.6, 2.2 + (distance - 1) * 1.2);
+    CGFloat radius = MIN(2.6, 1.5 + (distance - 1) * 0.8);
     NSString *key = [NSString stringWithFormat:@"%@|%ld|%.0fx%.0f",
         label.text ?: @"", (long)distance,
         label.bounds.size.width, label.bounds.size.height];
@@ -709,6 +709,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) NSInteger clockAnchorTrack;
 @property (nonatomic, copy) NSString *fullLyricsSig;
 @property (nonatomic, assign) NSInteger lastFullIndex;
+@property (nonatomic, assign) NSInteger lastPreviewIndex;
+@property (nonatomic, assign) BOOL previewIndexValid;
 @property (nonatomic, assign) NSTimeInterval lastLyricScroll;
 @property (nonatomic, assign) NSInteger scrubIndex;
 @property (nonatomic, assign) NSTimeInterval scrubHideAt;
@@ -1474,7 +1476,14 @@ static NSUInteger YZMusicLibraryContext(void) {
 
     UIView *lyricArea = [[UIView alloc] init];
     lyricArea.tag = 8020;
+    lyricArea.clipsToBounds = YES;
     [root addSubview:lyricArea];
+    // Rows live in a container so a line change can slide the
+    // whole group up one row (full-lyrics style) instead of
+    // swapping text in place.
+    UIView *lyricRows = [[UIView alloc] init];
+    lyricRows.tag = 8029;
+    [lyricArea addSubview:lyricRows];
     for (NSUInteger i = 0; i < 4; i++) {
         // Row 1 is the highlight row: karaoke wipe label. Other
         // rows get a blurred-image overlay (tags 8025+i) applied
@@ -1490,12 +1499,12 @@ static NSUInteger YZMusicLibraryContext(void) {
         label.numberOfLines = 2;
         label.lineBreakMode = NSLineBreakByWordWrapping;
         label.textAlignment = NSTextAlignmentLeft;
-        [lyricArea addSubview:label];
+        [lyricRows addSubview:label];
         UIImageView *frost = [[UIImageView alloc] init];
         frost.tag = 8025 + (NSInteger)i;
         frost.hidden = YES;
         frost.userInteractionEnabled = NO;
-        [lyricArea addSubview:frost];
+        [lyricRows addSubview:frost];
     }
     UITapGestureRecognizer *lyricTap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleLyricTap:)];
@@ -2141,6 +2150,26 @@ static NSUInteger YZMusicLibraryContext(void) {
     lyricArea.hidden = fullLyrics;
     NSArray<NSString *> *lines = [self previewLines];
     CGFloat labelHeight = lyricArea.bounds.size.height / 4.0;
+    UIView *lyricRows = [lyricArea viewWithTag:8029];
+    if (!lyricRows.layer.animationKeys.count)
+        lyricRows.frame = lyricArea.bounds;
+    NSInteger previewIdx = [self currentLyricIndex:[self playbackTime]];
+    BOOL slideUp = !fullLyrics && self.previewIndexValid &&
+        previewIdx == self.lastPreviewIndex + 1 && labelHeight > 0 &&
+        !lyricRows.layer.animationKeys.count;
+    UIView *lyricSnapshot = nil;
+    if (slideUp) {
+        lyricSnapshot = [lyricRows snapshotViewAfterScreenUpdates:NO];
+        lyricSnapshot.frame = lyricRows.frame;
+        lyricSnapshot.userInteractionEnabled = NO;
+        [lyricArea addSubview:lyricSnapshot];
+    }
+    if (previewIdx >= 0) {
+        self.lastPreviewIndex = previewIdx;
+        self.previewIndexValid = YES;
+    } else {
+        self.previewIndexValid = NO;
+    }
     for (NSUInteger i = 0; i < 4; i++) {
         UILabel *label = [lyricArea viewWithTag:8021 + (NSInteger)i];
         label.frame = CGRectMake(24, labelHeight * i,
@@ -2167,9 +2196,28 @@ static NSUInteger YZMusicLibraryContext(void) {
             NSInteger distance = i == 3 ? 2 : 1;
             YZApplyLyricBlur(label,
                 [lyricArea viewWithTag:8025 + (NSInteger)i],
-                distance, i == 3 ? 0.38 : 0.55,
+                distance, i == 3 ? 0.45 : 0.62,
                 NSTextAlignmentLeft, YES);
         }
+    }
+
+    if (lyricSnapshot) {
+        // New group starts one row low and slides up into place
+        // while the old snapshot slides up and fades: rows move
+        // continuously, highlight stays on row 2 at rest.
+        lyricRows.transform =
+            CGAffineTransformMakeTranslation(0, labelHeight);
+        [UIView animateWithDuration:0.45 delay:0
+            options:UIViewAnimationOptionCurveEaseInOut |
+                    UIViewAnimationOptionAllowUserInteraction
+            animations:^{
+                lyricRows.transform = CGAffineTransformIdentity;
+                lyricSnapshot.transform =
+                    CGAffineTransformMakeTranslation(0, -labelHeight);
+                lyricSnapshot.alpha = 0;
+            } completion:^(BOOL finished) {
+                [lyricSnapshot removeFromSuperview];
+            }];
     }
 
     UIScrollView *full = [root viewWithTag:8030];
