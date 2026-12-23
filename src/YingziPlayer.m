@@ -742,6 +742,12 @@ static NSUInteger YZMusicLibraryContext(void) {
 // so a trackID key kept serving the first list's next cover.
 @property (nonatomic, copy) NSString *precachedNeighborSig;
 @property (nonatomic, assign) NSTimeInterval lastPrecacheCheck;
+// Latest neighbor rows read after the current track started and
+// the host refreshed the upcoming list; gestures use this
+// preloaded pair directly instead of reading at gesture start.
+@property (nonatomic, strong) NSArray<NSDictionary *> *cachedNeighbors;
+@property (nonatomic, assign) NSInteger lastSeenTrackID;
+@property (nonatomic, assign) NSTimeInterval precacheDueAt;
 @property (nonatomic, copy) NSString *swipePreviewKey;
 @property (nonatomic, assign) NSInteger pendingFromTrackID;
 // Swipe-commit placeholder: preview content held on the page until
@@ -1886,25 +1892,44 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 /// Pre-download neighbor covers so swipe preview never waits on
 /// the network. Lyrics load after the switch (host pipeline),
-/// they never block the gesture. Re-reads the live queue on a
-/// throttle: when the host rewrites fmUpcoming/queue, the old
-/// neighbor signature stops matching and the new next track's
-/// cover + blurred background are prefetched immediately.
+/// they never block the gesture.
+///
+/// Trigger point (user-corrected): NOT at gesture start. Each
+/// track that starts playing/loading makes the host refresh the
+/// upcoming list; once that refresh has landed we read the next
+/// track from the refreshed list and preload its preview
+/// (cover/title/blurred background). Gestures then use the
+/// preloaded pair directly. A slow signature re-check remains as
+/// a safety net for list rewrites during the same track.
 - (void)precacheNeighborCovers {
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
     if (now < self.precacheNotBefore) return;
-    if (now - self.lastPrecacheCheck < 1.0) return;
-    self.lastPrecacheCheck = now;
     id svc = YZPlayerService();
     if (!svc) return;
     NSInteger trackID = [YZBridge currentTrackID:svc];
     if (trackID == 0) return;   // queue not restored; don't read neighbors
+    if (trackID != self.lastSeenTrackID) {
+        // New track started: the host refreshes fmUpcoming/queue
+        // as it loads. Wait a beat for that refresh to land, then
+        // read the next track from the refreshed list.
+        self.lastSeenTrackID = trackID;
+        self.precacheDueAt = now + 0.8;
+        self.precachedNeighborSig = nil;
+        YZLog(@"track started %ld, neighbor preload due",
+              (long)trackID);
+        return;
+    }
+    BOOL due = self.precacheDueAt > 0 && now >= self.precacheDueAt;
+    if (!due && now - self.lastPrecacheCheck < 2.0) return;
+    self.lastPrecacheCheck = now;
+    if (due) self.precacheDueAt = 0;
     [self precacheNeighborRows:[YZBridge neighborRows:svc]
                        trackID:trackID];
 }
 
 - (void)precacheNeighborRows:(NSArray<NSDictionary *> *)rows
                      trackID:(NSInteger)trackID {
+    self.cachedNeighbors = rows;
     NSString *sig = [self neighborSignature:rows trackID:trackID];
     if ([sig isEqualToString:self.precachedNeighborSig]) return;
     if (self.precachedNeighborSig) {
@@ -2060,17 +2085,10 @@ static NSUInteger YZMusicLibraryContext(void) {
         // Bottom band (title/progress/bar) keeps its touches.
         self.swipeEligible = start.y < height - 170;
         if (self.swipeEligible) {
-            // Always read the live queue at gesture start: feed
-            // sources rewrite fmUpcoming after every swipe, so a
-            // preview built from an older list shows the wrong
-            // next track. Prefetch its cover right away too.
-            id svc = YZPlayerService();
-            self.swipeNeighbors = svc
-                ? [YZBridge neighborRows:svc] : nil;
-            if (svc && self.swipeNeighbors) {
-                [self precacheNeighborRows:self.swipeNeighbors
-                                   trackID:[YZBridge currentTrackID:svc]];
-            }
+            // Use the pair preloaded when this track started and
+            // the host refreshed the upcoming list; do not read
+            // the queue at gesture start.
+            self.swipeNeighbors = self.cachedNeighbors;
         }
         return;
     }
@@ -2126,43 +2144,22 @@ static NSUInteger YZMusicLibraryContext(void) {
             // content until host metadata reaches the target track.
             // Refreshing straight from Now Playing here flashed the
             // OLD cover/title back for a beat (host artwork lags).
+            // Pending aligns to the preloaded preview row; if the
+            // host lands elsewhere, refreshPlayer abandons it.
             NSDictionary *row = self.swipeNeighbors.count == 2
                 ? self.swipeNeighbors[direction < 0 ? 1 : 0] : nil;
-            // The host may have rewritten the upcoming list while
-            // the finger was down; re-read and align the pending
-            // placeholder to the row advance will actually land on.
-            id svc = YZPlayerService();
-            NSArray<NSDictionary *> *fresh = svc
-                ? [YZBridge neighborRows:svc] : nil;
-            NSDictionary *freshRow = fresh.count == 2
-                ? fresh[direction < 0 ? 1 : 0] : nil;
-            BOOL rowRefreshed = freshRow.count > 0 &&
-                [freshRow[@"id"] integerValue] !=
-                    [row[@"id"] integerValue];
-            if (rowRefreshed) {
-                YZLog(@"swipe target refreshed %@ -> %@",
-                      row[@"name"], freshRow[@"name"]);
-                row = freshRow;
-                self.swipeNeighbors = fresh;
-            }
-            self.pendingFromTrackID = svc
-                ? [YZBridge currentTrackID:svc] : 0;
+            self.pendingFromTrackID = self.lastSeenTrackID;
             if (row.count > 0) {
                 self.pendingTrackID = [row[@"id"] integerValue];
                 self.pendingTitle = row[@"name"];
                 self.pendingArtist = row[@"artist"];
                 NSString *pic = row[@"pic"];
-                // Preview images belong to the previewed row; if
-                // the target refreshed mid-gesture they are stale
-                // and only the fresh row's cached art may be used.
                 UIImageView *previewCover = [preview viewWithTag:8071];
-                self.pendingCover = (rowRefreshed ? nil
-                        : previewCover.image)
+                self.pendingCover = previewCover.image
                     ?: ([pic isKindOfClass:[NSString class]]
                         ? self.coverCache[pic] : nil);
                 UIImageView *previewBg = [preview viewWithTag:8074];
-                self.pendingBackground = (rowRefreshed ? nil
-                        : previewBg.image)
+                self.pendingBackground = previewBg.image
                     ?: ([pic isKindOfClass:[NSString class]]
                         ? self.bgCache[pic] : nil)
                     ?: (self.pendingCover
