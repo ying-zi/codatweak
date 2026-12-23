@@ -225,6 +225,22 @@ private struct YZThickClosure {
         boolValue(childValue(service, "showNowPlaying"))
     }
 
+    /// The host's own lyric clock object
+    /// (PlayerService.lyricsCursor, LyricsCursor.swift): anchor +
+    /// rate projection with slew-limited drift correction — the
+    /// exact time the native karaoke view draws from. Reading
+    /// the coarse published clock.progress instead quantized our
+    /// wipe to the host's 200ms sampling steps.
+    @objc static func lyricsCursor(_ service: AnyObject) -> AnyObject? {
+        guard let stored = childValue(service, "lyricsCursor") else {
+            return nil
+        }
+        let found = deepFind(stored) {
+            String(describing: $0.subjectType).contains("LyricsCursor")
+        }
+        return found as AnyObject?
+    }
+
     @objc static func isPlaying(_ service: AnyObject) -> Bool {
         boolValue(childValue(service, "isPlaying"))
     }
