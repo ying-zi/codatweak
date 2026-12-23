@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.4.6";
+static NSString *const kVersion = @"YingziPlayer v1.4.7";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -2502,8 +2502,8 @@ static NSUInteger YZMusicLibraryContext(void) {
             label.text = self.hostLyrics[i][@"s"];
             label.sweep = [self karaokeSweepForLine:self.hostLyrics[i]
                 nextTime:next at:now];
-            YZApplyLyricBlur(label, frost, 0, 1,
-                NSTextAlignmentCenter, NO);
+            frost.hidden = YES;
+            label.alpha = 1;
         } else {
             label.sweep = -1;
             if (!CGRectIntersectsRect(label.frame, visible)) {
@@ -2511,12 +2511,12 @@ static NSUInteger YZMusicLibraryContext(void) {
                 label.alpha = 0;
                 continue;
             }
-            // QQ frost: farther from the highlight = blurrier
-            // and fainter, past lines faintest.
-            CGFloat alpha = distance < 0 ? 0.25
-                : MAX(0.22, 0.50 - fabs((double)distance) * 0.05);
-            YZApplyLyricBlur(label, frost, labs(distance), alpha,
-                NSTextAlignmentCenter, NO);
+            // Full lyrics stay sharp — switching to full screen
+            // is for reading every line; only opacity separates
+            // the current line. Frost is preview-only.
+            frost.hidden = YES;
+            label.alpha = distance < 0 ? 0.30
+                : MAX(0.30, 0.58 - fabs((double)distance) * 0.055);
         }
     }
     if (idx != self.lastFullIndex) {
