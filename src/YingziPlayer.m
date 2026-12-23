@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.4";
+static NSString *const kVersion = @"YingziPlayer v1.4.1";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -43,15 +43,15 @@ static void YZLog(NSString *format, ...) {
     NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
     NSLog(@"YingziPlayer %@", line);
-    static dispatch_queue_t queue;
+    // Synchronous append + fsync: the last line before a crash must
+    // survive so the break point is locatable (v1.4 async log lost it).
+    static NSLock *lock;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        queue = dispatch_queue_create("yz.log", DISPATCH_QUEUE_SERIAL);
-    });
-    dispatch_async(queue, ^{
-        NSString *dir = NSSearchPathForDirectoriesInDomains(
-            NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        if (!dir) return;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
+    [lock lock];
+    NSString *dir = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (dir) {
         NSString *path = [dir stringByAppendingPathComponent:
             @"YingziPlayer.log"];
         NSString *stamp = [NSString stringWithFormat:@"%@ %@\n",
@@ -60,12 +60,14 @@ static void YZLog(NSString *format, ...) {
         if (!fh) {
             [stamp writeToFile:path atomically:YES
                 encoding:NSUTF8StringEncoding error:nil];
-            return;
+        } else {
+            [fh seekToEndOfFile];
+            [fh writeData:[stamp dataUsingEncoding:NSUTF8StringEncoding]];
+            [fh synchronizeFile];
+            [fh closeFile];
         }
-        [fh seekToEndOfFile];
-        [fh writeData:[stamp dataUsingEncoding:NSUTF8StringEncoding]];
-        [fh closeFile];
-    });
+    }
+    [lock unlock];
 }
 
 #pragma mark - Swift calling-convention trampolines
@@ -258,10 +260,11 @@ static void YZResolveBridge(void) {
         "_$s8CodaCore13PlayerServiceC15togglePlayPauseyyF");
     gPrevious = YZLookupSymbol(
         "_$s8CodaCore13PlayerServiceC8previousyyF");
-    gNext = YZLookupSymbolShape("_$s8CodaCore13PlayerServiceC",
-                                "advanceToNext", "13userInitiatedySb_tF");
-    gSeek = YZLookupSymbolShape("_$s8CodaCore13PlayerServiceC",
-                                "4seek2to", "F");
+    gNext = YZLookupSymbolShapeLogged("_$s8CodaCore13PlayerServiceC",
+                                "advanceToNext", "13userInitiatedySb_tF",
+                                "advanceToNext");
+    gSeek = YZLookupSymbolShapeLogged("_$s8CodaCore13PlayerServiceC",
+                                "4seek2to", "F", "seek");
     gMetadata = YZLookupSymbol("_$s8CodaCore13PlayerServiceCMa");
 }
 
@@ -420,7 +423,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL swipeCommitted;
 @property (nonatomic, assign) CGPoint swipeStart;
 @property (nonatomic, assign) BOOL launchSequenceDone;
-@property (nonatomic, assign) NSInteger autoplayAttempts;
+@property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *coverCache;
@@ -715,6 +718,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 #pragma mark Install / tick
 
 - (void)install {
+    self.precacheNotBefore =
+        [NSDate date].timeIntervalSince1970 + 5.0;
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES
         block:^(NSTimer *t) { [[YZPlugin shared] tick]; }];
     // First frames matter: tick immediately and at 50ms for the
@@ -779,47 +784,52 @@ static NSUInteger YZMusicLibraryContext(void) {
         UIApplicationStateActive) return;
     if (!self.tabs || !self.tabs.view.window) return;
     self.launchSequenceDone = YES;
-    YZLog(@"launch: main UI ready, opening player + autoplay");
+    // Neighbor precache (Mirror over the restoring queue) waits
+    // until startup has settled.
+    self.precacheNotBefore =
+        [NSDate date].timeIntervalSince1970 + 5.0;
+    YZLog(@"launch: main UI ready, opening player; autoplay in 2.5s");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
         (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (![self isPlayerOpen] &&
             !self.tabs.presentedViewController) {
             [self openPlayer];
         }
-        [self autoplayAttempt];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self autoplayOnce];
     });
 }
 
-- (void)autoplayAttempt {
+/// Single autoplay attempt only. v1.4 retried togglePlayPause
+/// every 2s while the host was still asynchronously re-resolving
+/// the restored session; repeated toggles racing that state
+/// machine corrupted a Swift concurrency continuation (SIGBUS,
+/// pc=0xb6e8e26d). One toggle after restore, then user control;
+/// any failure just gives up and logs.
+- (void)autoplayOnce {
+    YZResolveBridge();
     id svc = YZPlayerService();
     NSInteger trackID = svc ? [YZBridge currentTrackID:svc] : 0;
     BOOL hostPlaying = svc && [YZBridge isPlaying:svc];
-    YZLog(@"autoplay attempt %ld track=%ld hostPlaying=%d ratePlaying=%d",
-          (long)self.autoplayAttempts, (long)trackID,
-          hostPlaying, [self isPlaying]);
-    if (hostPlaying || [self isPlaying]) return;   // already playing
-    if (svc && trackID != 0) {
-        YZTogglePlayPause();
-        // Verify shortly after; retry a few times while the
-        // restored stream resolves, then stop (user control).
-        if (++self.autoplayAttempts < 6) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(2.0 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                    [self autoplayAttempt];
-                });
-        }
+    BOOL ratePlaying = [self isPlaying];
+    BOOL fnOK = gToggle && YZInTextSegment(gToggle);
+    YZLog(@"autoplay once svc=%p fn=0x%lx fnOK=%d track=%ld "
+          @"hostPlaying=%d ratePlaying=%d",
+          svc, (unsigned long)gToggle, fnOK, (long)trackID,
+          hostPlaying, ratePlaying);
+    if (hostPlaying || ratePlaying) {
+        YZLog(@"autoplay: already playing, no toggle");
         return;
     }
-    // Queue/session not restored yet: wait and retry.
-    if (++self.autoplayAttempts < 15) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self autoplayAttempt];
-        });
-    } else {
-        YZLog(@"autoplay: gave up, no restored track");
+    if (!svc || !fnOK || trackID == 0) {
+        YZLog(@"autoplay: gave up (svc/fn/track not ready), no retry");
+        return;
     }
+    YZLog(@"autoplay: toggling once");
+    YZTogglePlayPause();
+    YZLog(@"autoplay: toggle returned");
 }
 
 - (void)hideNativeChrome {
@@ -1335,10 +1345,12 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// the network. Lyrics load after the switch (host pipeline),
 /// they never block the gesture.
 - (void)precacheNeighborCovers {
+    if ([NSDate date].timeIntervalSince1970 < self.precacheNotBefore) return;
     id svc = YZPlayerService();
     if (!svc) return;
     NSInteger trackID = [YZBridge currentTrackID:svc];
-    if (trackID != 0 && trackID == self.precachedTrackID) return;
+    if (trackID == 0) return;   // queue not restored; don't read neighbors
+    if (trackID == self.precachedTrackID) return;
     self.precachedTrackID = trackID;
     if (!self.coverCache) self.coverCache = [NSMutableDictionary dictionary];
     for (NSDictionary *row in [YZBridge neighborRows:svc]) {
@@ -1391,7 +1403,10 @@ static NSUInteger YZMusicLibraryContext(void) {
                                     NSError *e) {
                 if (!data) return;
                 UIImage *image = [UIImage imageWithData:data];
+                if (!image) return;
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!self.coverCache)
+                        self.coverCache = [NSMutableDictionary dictionary];
                     self.coverCache[pic] = image;
                     if (self.swipeDirection == direction) {
                         cover.image = image;
