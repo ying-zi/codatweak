@@ -1637,7 +1637,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         CGFloat fontSize = 36;
         UIFont *font = [UIFont systemFontOfSize:fontSize
             weight:UIFontWeightBold];
-        CGFloat y = full.bounds.size.height * 0.62;
+        CGFloat y = full.bounds.size.height * 0.60;
         if (self.hostLyrics.count == 0) {
             UILabel *empty = [[UILabel alloc] initWithFrame:
                 CGRectMake(28, y, width - 56, 48)];
@@ -1714,10 +1714,10 @@ static NSUInteger YZMusicLibraryContext(void) {
             // Anchor at true screen center, not viewport center:
             // the lyrics viewport starts below the safe area.
             // Before the first line starts, it rests middle-lower
-            // (~62% of screen) and rolls up into the center anchor
+            // (~60% of screen) and rolls up into the center anchor
             // as singing begins; the highlighted line then stays
             // centered while lyrics scroll upward from the bottom.
-            CGFloat anchorRatio = idx < 0 ? 0.62 : 0.5;
+            CGFloat anchorRatio = idx < 0 ? 0.60 : 0.5;
             CGFloat screenAnchor = full.superview
                 ? full.superview.bounds.size.height * anchorRatio -
                       full.frame.origin.y
