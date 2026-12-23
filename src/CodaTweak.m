@@ -2317,6 +2317,13 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 // the same image on every tick.
 @property (nonatomic, strong) UIImage *appliedHomeSourceImage;
 @property (nonatomic, strong) UIImage *appliedLibrarySourceImage;
+// custom: Now Playing page adjustments (bottom inset for the resident
+// bar, hidden volume/skip controls, vertical swipe to change track).
+@property (nonatomic, weak) UIViewController *npAdjustedController;
+@property (nonatomic, weak) UIPanGestureRecognizer *npSwipePan;
+@property (nonatomic, assign) BOOL npSwipeCommitted;
+@property (nonatomic, assign) CGPoint npSwipeStart;
+@property (nonatomic, assign) BOOL npSwipeEligible;
 @property (nonatomic, weak) UIVisualEffectView *middleCapsule;
 @property (nonatomic, weak) UIView *miniContent;
 @property (nonatomic, weak) UIImageView *coverView;
@@ -6316,15 +6323,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         host.barRow = row;
 
         // Left: round 推荐 button. Middle: player capsule. Right: round 音乐库.
-        // Icons come from the running app's own tab bar (v4: Coda's
-        // original icons); the SF Symbol names are only a fallback.
-        UIView *home = [self circleButtonWithImage:[self tabBarItemImageAtIndex:0 selected:(self.tabBarController.selectedIndex == 0)]
-                                      fallbackName:@"house"
+        // custom: icons are drawn the way Coda's own native tab bar
+        // draws them (house.fill / the custom library-stack glyph,
+        // accent #EC4949 selected, primary 80% unselected) instead of
+        // reading UITabBarItem images — on iOS 26/27 the selected
+        // item's image comes back as white glass-lens artwork and the
+        // active button rendered as a blank circle.
+        UIView *home = [self circleButtonWithImage:[self codaHomeTabIcon]
+                                      fallbackName:@"house.fill"
                                             action:@selector(homeButtonTapped:)];
         self.homeButton = (UIButton *)[home viewWithTag:1001];
         UIView *middle = [self buildMiddleCapsule];
-        UIView *library = [self circleButtonWithImage:[self tabBarItemImageAtIndex:2 selected:(self.tabBarController.selectedIndex == 2)]
-                                         fallbackName:@"square.stack"
+        UIView *library = [self circleButtonWithImage:[self codaLibraryTabIcon]
+                                         fallbackName:@"square.stack.fill"
                                                action:@selector(libraryButtonTapped:)];
         self.libraryButton = (UIButton *)[library viewWithTag:1001];
 
@@ -6461,6 +6472,284 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     CGContextRelease(ctx);
     return visible;
+}
+
+
+/// custom: Coda's native tab-bar artwork, reproduced in the plugin.
+/// Native bar (GlassTabBar/TabBarItemLabel): 推荐 = house with .fill
+/// variant, semibold, 23pt; 音乐库 = LibraryStackIcon custom glyph
+/// (stacked layers over a rounded square with a beamed double note
+/// cut out), 26pt; selected tint Theme.accent #EC4949, unselected
+/// primary at 80%. Both are template images so tint always applies
+/// and the active button can never go blank.
+- (UIImage *)codaHomeTabIcon {
+    static UIImage *icon;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        UIImageSymbolConfiguration *config =
+            [UIImageSymbolConfiguration configurationWithPointSize:23
+                                                            weight:UIImageSymbolWeightSemibold];
+        icon = [[[UIImage systemImageNamed:@"house.fill"]
+                    imageByApplyingSymbolConfiguration:config]
+                    imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    });
+    return icon;
+}
+
+- (UIImage *)codaLibraryTabIcon {
+    static UIImage *icon;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // Geometry ported from Coda's LibraryStackIcon (units of the
+        // square's width; glyph height 1.33 units, centred in 26pt).
+        const CGFloat side = 26.0;
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(side, side), NO, 3.0);
+        CGFloat unit = MIN(side, side / 1.33);
+        CGPoint origin = CGPointMake((side - unit) / 2.0,
+                                     (side - unit * 1.33) / 2.0);
+        // Grid helpers as blocks capturing unit/origin.
+        CGPoint (^pt)(CGFloat, CGFloat) = ^CGPoint(CGFloat x, CGFloat y) {
+            return CGPointMake(origin.x + x * unit, origin.y + y * unit);
+        };
+        CGRect (^rc)(CGFloat, CGFloat, CGFloat, CGFloat) =
+            ^CGRect(CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
+                return CGRectMake(origin.x + x * unit, origin.y + y * unit,
+                                  w * unit, h * unit);
+            };
+        UIBezierPath *stack = [UIBezierPath bezierPath];
+        const CGFloat layer = 0.076;
+        const CGFloat layerY[2] = {0.0, 0.153};
+        const CGFloat layerW[2] = {0.53, 0.76};
+        for (int i = 0; i < 2; i++) {
+            [stack appendPath:[UIBezierPath
+                bezierPathWithRoundedRect:rc((1 - layerW[i]) / 2, layerY[i],
+                                             layerW[i], layer)
+                             cornerRadius:layer / 2 * unit]];
+        }
+        [stack appendPath:[UIBezierPath
+            bezierPathWithRoundedRect:rc(0, 0.33, 1, 1)
+                         cornerRadius:0.19 * unit]];
+        UIBezierPath *note = [UIBezierPath bezierPath];
+        const CGFloat top = 0.33;
+        [note moveToPoint:pt(0.356, top + 0.262)];
+        [note addLineToPoint:pt(0.729, top + 0.186)];
+        [note addLineToPoint:pt(0.729, top + 0.320)];
+        [note addLineToPoint:pt(0.356, top + 0.392)];
+        [note closePath];
+        [note appendPath:[UIBezierPath bezierPathWithRect:rc(0.356, top + 0.30, 0.062, 0.40)]];
+        [note appendPath:[UIBezierPath bezierPathWithRect:rc(0.669, top + 0.22, 0.060, 0.44)]];
+        const CGFloat headX[2] = {0.312, 0.626};
+        const CGFloat headY[2] = {0.700, 0.660};
+        for (int i = 0; i < 2; i++) {
+            CGRect headRect = CGRectMake(-0.112 * unit, -0.080 * unit,
+                                         0.224 * unit, 0.160 * unit);
+            UIBezierPath *head = [UIBezierPath bezierPathWithOvalInRect:headRect];
+            CGAffineTransform t = CGAffineTransformMakeTranslation(
+                pt(headX[i], top + headY[i]).x, pt(headX[i], top + headY[i]).y);
+            t = CGAffineTransformRotate(t, -M_PI / 7.0);
+            [head applyTransform:t];
+            [note appendPath:head];
+        }
+        UIBezierPath *glyph = [UIBezierPath bezierPath];
+        [glyph appendPath:stack];
+        [glyph appendPath:note];
+        glyph.usesEvenOddFillRule = YES;
+        [[UIColor blackColor] setFill];
+        [glyph fill];
+        UIImage *drawn = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        icon = [drawn imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    });
+    return icon;
+}
+
+#pragma mark - Now Playing page adjustments (custom)
+
+/// custom: while the Safari bar stays resident over the full-screen
+/// Now Playing cover, make the page yield space at the bottom so its
+/// utility row (device / comments / queue / lyrics) is fully visible
+/// and tappable above the three buttons, hide the volume strip and
+/// the previous/next buttons, and add vertical swipe track change
+/// (swipe up = next, swipe down = previous). Called from
+/// refreshBarVisibility on every tick; all steps are idempotent.
+- (void)applyNowPlayingAdjustmentsInWindow:(UIWindow *)window {
+    UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
+    BOOL npUp = top && [self isNowPlayingCoverPresentedInWindow:window] &&
+                !top.isBeingDismissed;
+    if (!npUp) {
+        if (self.npAdjustedController) {
+            self.npAdjustedController.additionalSafeAreaInsets = UIEdgeInsetsZero;
+            self.npAdjustedController = nil;
+        }
+        return;
+    }
+    // 1) Bottom inset: the bar occupies kBarHeight above a bottom gap
+    // of max(safeBottom + kBarBottomGap, kBarBottomMin); the page
+    // already respects the safe area, so only the excess is added.
+    CGFloat safeBottom = window.safeAreaInsets.bottom;
+    CGFloat gap = MAX(safeBottom + kBarBottomGap, kBarBottomMin);
+    CGFloat extra = MAX(0, gap + kBarHeight - safeBottom) + 4;
+    if (self.npAdjustedController != top ||
+        fabs(top.additionalSafeAreaInsets.bottom - extra) > 0.5) {
+        top.additionalSafeAreaInsets = UIEdgeInsetsMake(0, 0, extra, 0);
+        self.npAdjustedController = top;
+        [self diagLog:@"NPADJ inset=%.0f safe=%.0f", extra, safeBottom];
+    }
+    // 2) Hide volume strip + previous/next buttons (best effort at
+    // the view level; SwiftUI may draw some glyphs without a backing
+    // view — counts are logged so a device log shows what was found).
+    // Throttled: SwiftUI may rebuild the controls on track change,
+    // so re-check periodically, not on every visibility tick.
+    static NSTimeInterval lastHideCheck = 0;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - lastHideCheck > 1.5) {
+        lastHideCheck = now;
+        [self hideNowPlayingControlsInView:top.view];
+    }
+    // 3) Vertical swipe recognizer on the page (once per page view).
+    if (!self.npSwipePan || self.npSwipePan.view != top.view) {
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleNowPlayingSwipe:)];
+        pan.cancelsTouchesInView = NO;
+        pan.delegate = (id<UIGestureRecognizerDelegate>)self;
+        [top.view addGestureRecognizer:pan];
+        self.npSwipePan = pan;
+        [self diagLog:@"NPADJ swipe installed"];
+    }
+}
+
+/// Recursive, budgeted walk of the Now Playing subtree hiding:
+///  - MPVolumeView (the system volume slider) and small leaf views
+///    sharing its row band (the speaker glyphs beside it);
+///  - any small view whose accessibility label is 上一首/下一首.
+/// Ancestors that contain other controls are never hidden.
+- (void)hideNowPlayingControlsInView:(UIView *)root {
+    if (!root) return;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    NSMutableArray<UIView *> *volumeViews = [NSMutableArray array];
+    NSInteger budget = 4000, hiddenSkip = 0;
+    while (stack.count && budget-- > 0) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (v != root && v != self.barHost) {
+            if ([v isKindOfClass:[MPVolumeView class]]) {
+                [volumeViews addObject:v];
+            } else {
+                NSString *label = v.accessibilityLabel;
+                if (([label isEqualToString:@"上一首"] ||
+                     [label isEqualToString:@"下一首"]) &&
+                    v.bounds.size.width <= 140 && v.bounds.size.height <= 140 &&
+                    v.subviews.count <= 2) {
+                    if (!v.hidden) { v.hidden = YES; hiddenSkip++; }
+                    v.userInteractionEnabled = NO;
+                }
+            }
+        }
+        for (UIView *sub in v.subviews) {
+            if (sub != self.barHost) [stack addObject:sub];
+        }
+    }
+    NSInteger hiddenVolume = 0;
+    for (UIView *vol in volumeViews) {
+        if (!vol.hidden) { vol.hidden = YES; hiddenVolume++; }
+        vol.userInteractionEnabled = NO;
+        // Speaker glyphs beside the slider: small leaf views whose
+        // centre sits in the slider's row band.
+        CGRect band = [vol convertRect:vol.bounds toView:root];
+        NSMutableArray<UIView *> *walk = [NSMutableArray arrayWithObject:root];
+        NSInteger b2 = 4000;
+        while (walk.count && b2-- > 0) {
+            UIView *v = walk.lastObject;
+            [walk removeLastObject];
+            if (v != root && v != vol && v.subviews.count == 0 &&
+                v.bounds.size.width > 0 && v.bounds.size.width <= 64 &&
+                v.bounds.size.height > 0 && v.bounds.size.height <= 40) {
+                CGRect f = [v convertRect:v.bounds toView:root];
+                CGFloat cy = CGRectGetMidY(f);
+                if (cy >= CGRectGetMinY(band) - 6 &&
+                    cy <= CGRectGetMaxY(band) + 6 &&
+                    !CGRectIntersectsRect(f, band)) {
+                    v.hidden = YES;
+                }
+            }
+            for (UIView *sub in v.subviews) {
+                if (sub != self.barHost) [walk addObject:sub];
+            }
+        }
+    }
+    static NSInteger lastLogged = -1;
+    NSInteger code = hiddenVolume * 100 + hiddenSkip;
+    if ((hiddenVolume || hiddenSkip) && code != lastLogged) {
+        lastLogged = code;
+        [self diagLog:@"NPADJ hid volume=%ld skip=%ld",
+            (long)hiddenVolume, (long)hiddenSkip];
+    }
+}
+
+/// Vertical swipe on Now Playing: up = next, down = previous.
+/// Threshold 64pt with vertical dominance, haptic on commit, and the
+/// touch must not start inside a scroll view (lyrics / queue /
+/// comments keep their scrolling) or on the bottom utility band /
+/// progress scrubber band. cancelsTouchesInView is NO and the
+/// recognizer runs simultaneously, so original gestures keep working;
+/// a committed swipe only fires the track change on release.
+- (void)handleNowPlayingSwipe:(UIPanGestureRecognizer *)pan {
+    UIView *view = pan.view;
+    if (!view) return;
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan: {
+            self.npSwipeCommitted = NO;
+            self.npSwipeStart = [pan locationInView:view];
+            self.npSwipeEligible = [self nowPlayingSwipeEligibleAtPoint:self.npSwipeStart
+                                                                 inView:view];
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            if (!self.npSwipeEligible || self.npSwipeCommitted) break;
+            CGPoint t = [pan translationInView:view];
+            if (fabs(t.y) > 64 && fabs(t.y) > fabs(t.x) * 1.6) {
+                self.npSwipeCommitted = YES;
+                UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc]
+                    initWithStyle:UIImpactFeedbackStyleLight];
+                [gen prepare];
+                [gen impactOccurred];
+            }
+            break;
+        }
+        case UIGestureRecognizerStateEnded: {
+            if (!self.npSwipeEligible) break;
+            CGPoint t = [pan translationInView:view];
+            CGPoint vel = [pan velocityInView:view];
+            BOOL flick = fabs(vel.y) > 900 && fabs(t.y) > 36 &&
+                         fabs(t.y) > fabs(t.x) * 1.6;
+            if (self.npSwipeCommitted || flick) {
+                BOOL next = (t.y < 0);
+                [self diagLog:@"NPADJ swipe %@ dy=%.0f vy=%.0f",
+                    next ? @"next" : @"prev", t.y, vel.y];
+                [self swipeTrackLeft:next];
+            }
+            self.npSwipeEligible = NO;
+            self.npSwipeCommitted = NO;
+            break;
+        }
+        default:
+            self.npSwipeEligible = NO;
+            self.npSwipeCommitted = NO;
+            break;
+    }
+}
+
+- (BOOL)nowPlayingSwipeEligibleAtPoint:(CGPoint)point inView:(UIView *)view {
+    // Bottom band (utility row + resident bar) and the progress
+    // scrubber band keep their own gestures.
+    if (point.y > view.bounds.size.height - 150) return NO;
+    // Inside a scroll view (lyrics / queue / comments) scrolling wins.
+    UIView *hit = [view hitTest:point withEvent:nil];
+    for (UIView *v = hit; v && v != view; v = v.superview) {
+        if ([v isKindOfClass:[UIScrollView class]]) return NO;
+        if ([v isKindOfClass:[MPVolumeView class]]) return NO;
+    }
+    return YES;
 }
 
 /// A round glass button (49pt, icon only, no label), like Apple Music's
@@ -7519,6 +7808,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
         [(UILongPressGestureRecognizer *)gestureRecognizer numberOfTouchesRequired] == 2) return YES;
+    // custom: the Now Playing vertical swipe observes alongside the
+    // page's own gestures; originals keep priority (eligibility
+    // excludes scroll views and the bottom bands).
+    if (gestureRecognizer == self.npSwipePan ||
+        otherGestureRecognizer == self.npSwipePan) return YES;
     return NO;
 }
 
@@ -10948,7 +11242,9 @@ static void collectAccessibleElementsInView(UIView *view,
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
     NSInteger selected = tabs.selectedIndex;
-    UIColor *accent = [self accentColor];
+    // custom: Coda's native selected tint (Theme.accent #EC4949),
+    // not the window tint.
+    UIColor *accent = [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
     // Page dark in light mode (Safari appearance mirroring):
     // unselected side icons go white like native over dark
     // glass. Light pages and system dark mode keep the
@@ -10960,26 +11256,23 @@ static void collectAccessibleElementsInView(UIView *view,
         (self.sharedAppearanceStyle != UIUserInterfaceStyleUnspecified
             ? self.sharedAppearanceStyle
             : self.safariAppearanceStyle) == UIUserInterfaceStyleDark
-        ? [UIColor whiteColor]
-        : [UIColor colorWithWhite:0.0 alpha:0.55];
+        ? [UIColor colorWithWhite:1.0 alpha:0.8]
+        : [UIColor colorWithWhite:0.0 alpha:0.8];
     self.homeButton.tintColor =
         (selected == 0) ? accent : unselected;
     self.libraryButton.tintColor =
         (selected == 2) ? accent : unselected;
-    // Icons: keep them in sync with the app's own tab bar (v4). The
-    // tab-bar items may not have existed when the row was first built,
-    // so re-read them here; only swap when the image actually changed.
-    // custom fix: selected-aware image (selectedImage for the active
-    // tab), template rendering, and a visible-pixel sanity check with
-    // an SF Symbol fallback — the active button must never go blank.
-    [self applyTabIconAtIndex:0 selected:(selected == 0)
-                       button:self.homeButton
-                 appliedImage:&_appliedHomeSourceImage
-                 fallbackName:(selected == 0) ? @"house.fill" : @"house"];
-    [self applyTabIconAtIndex:2 selected:(selected == 2)
-                       button:self.libraryButton
-                 appliedImage:&_appliedLibrarySourceImage
-                 fallbackName:(selected == 2) ? @"square.stack.fill" : @"square.stack"];
+    // custom: self-drawn native-style icons (see codaHomeTabIcon /
+    // codaLibraryTabIcon). Same glyph in both states like the native
+    // bar; only the tint changes, so the active button cannot blank.
+    UIImage *homeIcon = [self codaHomeTabIcon];
+    if (homeIcon && [self.homeButton imageForState:UIControlStateNormal] != homeIcon) {
+        [self.homeButton setImage:homeIcon forState:UIControlStateNormal];
+    }
+    UIImage *libraryIcon = [self codaLibraryTabIcon];
+    if (libraryIcon && [self.libraryButton imageForState:UIControlStateNormal] != libraryIcon) {
+        [self.libraryButton setImage:libraryIcon forState:UIControlStateNormal];
+    }
 }
 
 - (UIColor *)accentColor {
@@ -11233,8 +11526,13 @@ static void collectAccessibleElementsInView(UIView *view,
     // and alerts still cover the bar as before.
     if (top && [self isNowPlayingCoverPresentedInWindow:window]) {
         [window bringSubviewToFront:self.barHost];
+        // custom: page yields bottom space, volume/skip hidden,
+        // vertical swipe changes track.
+        [self applyNowPlayingAdjustmentsInWindow:window];
         return;
     }
+    // custom: restore the page inset once Now Playing is gone.
+    [self applyNowPlayingAdjustmentsInWindow:window];
     if (topView) {
         // v1.30: walk up from the presented view to the ancestor
         // that is a direct subview of the window (the modal's
