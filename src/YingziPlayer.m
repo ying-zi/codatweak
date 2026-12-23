@@ -261,13 +261,18 @@ static BOOL YZSeekTo(double seconds) {
 + (NSArray<NSDictionary *> *)upcomingRows:(id)service;
 + (BOOL)isLiked:(id)account trackID:(NSInteger)trackID;
 + (void)toggleLike:(id)account trackID:(NSInteger)trackID;
++ (NSArray<NSDictionary *> *)playlistRows:(id)account;
++ (void)addToPlaylistWithTrackID:(NSInteger)trackID
+                      playlistID:(NSInteger)playlistID
+                       fnPointer:(NSUInteger)fnPointer
+                      completion:(void (^)(BOOL))completion;
 + (void)loadCommentsWithTrackID:(NSInteger)trackID
                       fnPointer:(NSUInteger)fnPointer
                      completion:(void (^)(NSArray<NSDictionary *> *))completion;
 @end
 
 static uintptr_t gAccountShared, gAccountMetadata, gToggleLikeSym,
-    gSongCommentsSym, gJumpUpcoming;
+    gSongCommentsSym, gJumpUpcoming, gPlaylistTracksSym;
 static BOOL gNativeResolved;
 static void YZResolveNative(void) {
     if (gNativeResolved) return;
@@ -279,6 +284,8 @@ static void YZResolveNative(void) {
         "_$s8CodaCore12AccountStoreC10toggleLike7trackIDySi_tYaF");
     gSongCommentsSym = YZLookupSymbolShape(
         "_$s8CodaCore12MusicLibraryO", "12songComments", "YaKF");
+    gPlaylistTracksSym = YZLookupSymbolShape(
+        "_$s8CodaCore12MusicLibraryO", "14playlistTracks", "YaKF");
     gJumpUpcoming = YZLookupSymbolShape(
         "_$s8CodaCore13PlayerServiceC", "jumpToUpcoming", "F");
 }
@@ -301,6 +308,7 @@ static id YZAccountStore(void) {
 @interface YZPlugin : NSObject
 @property (nonatomic, weak) UITabBarController *tabs;
 @property (nonatomic, strong) UIView *bar;
+@property (nonatomic, assign) CGFloat barDiameter;
 @property (nonatomic, strong) UIButton *leftButton;
 @property (nonatomic, strong) UIButton *rightButton;
 @property (nonatomic, strong) UIView *capsule;
@@ -659,23 +667,29 @@ static id YZAccountStore(void) {
     CGFloat width = window.bounds.size.width;
     CGFloat height = window.bounds.size.height;
     CGFloat safeBottom = window.safeAreaInsets.bottom;
-    CGFloat barY = height - safeBottom - 6 - kBarHeight;
-    self.bar.frame = CGRectMake(0, barY, width, kBarHeight);
+    // QQ simple proportions: circles 15% of width, capsule 36%,
+    // side margins 7%, large gaps, bar lifted above safe area.
+    CGFloat diameter = width * 0.15;
+    CGFloat capsuleWidth = width * 0.36;
+    CGFloat margin = width * 0.07;
+    CGFloat barY = height - safeBottom - 18 - diameter;
+    self.bar.frame = CGRectMake(0, barY, width, diameter);
+    self.barDiameter = diameter;
 
-    self.leftButton.frame = CGRectMake(12, 0,
-                                       kSideDiameter, kSideDiameter);
+    self.leftButton.frame = CGRectMake(margin, 0, diameter, diameter);
     self.rightButton.frame =
-        CGRectMake(width - 12 - kSideDiameter, 0,
-                   kSideDiameter, kSideDiameter);
+        CGRectMake(width - margin - diameter, 0, diameter, diameter);
     for (UIButton *button in @[self.leftButton, self.rightButton]) {
         [button viewWithTag:7001].frame = button.bounds;
         [button viewWithTag:7002].frame = button.bounds;
+        [button viewWithTag:7001].layer.cornerRadius = diameter / 2;
+        [button viewWithTag:7002].layer.cornerRadius = diameter / 2;
         [button sendSubviewToBack:[button viewWithTag:7001]];
         if (button.imageView) [button bringSubviewToFront:button.imageView];
     }
-    CGFloat capsuleX = 12 + kSideDiameter + 12;
-    self.capsule.frame = CGRectMake(capsuleX, 0,
-                                    width - capsuleX * 2, kBarHeight);
+    CGFloat capsuleX = (width - capsuleWidth) / 2;
+    self.capsule.frame = CGRectMake(capsuleX, 0, capsuleWidth, diameter);
+    self.capsule.layer.cornerRadius = diameter / 2;
     self.capsulePlay.frame = self.capsule.bounds;
 }
 
@@ -891,19 +905,22 @@ static id YZAccountStore(void) {
 
     // Favorite / comments / queue, right of the title row.
     NSArray<NSString *> *actionIcons =
-        @[@"heart", @"text.bubble", @"list.bullet"];
+        @[@"star", @"text.bubble", @"list.bullet"];
     SEL actionSelectors[3] = {@selector(handleFavoriteTap),
         @selector(handleCommentsTap), @selector(handleQueueTap)};
     for (NSUInteger i = 0; i < 3; i++) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
         button.tag = 8060 + (NSInteger)i;
         UIImageSymbolConfiguration *cfg =
-            [UIImageSymbolConfiguration configurationWithPointSize:22
-                weight:UIImageSymbolWeightRegular];
+            [UIImageSymbolConfiguration
+                configurationWithPointSize:(i == 0 ? 22 : 20)
+                weight:(i == 0 ? UIImageSymbolWeightRegular
+                               : UIImageSymbolWeightMedium)];
         [button setImage:[[UIImage systemImageNamed:actionIcons[i]]
             imageByApplyingSymbolConfiguration:cfg]
             forState:UIControlStateNormal];
-        button.tintColor = [UIColor whiteColor];
+        button.tintColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:(i == 0 ? 1 : 0.65)];
         [button addTarget:self action:actionSelectors[i]
             forControlEvents:UIControlEventTouchUpInside];
         [root addSubview:button];
@@ -973,7 +990,7 @@ static id YZAccountStore(void) {
     CGFloat safeTop = root.safeAreaInsets.top;
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
-    CGFloat barTop = height - safeBottom - 6 - kBarHeight;
+    CGFloat barTop = height - safeBottom - 18 - width * 0.15;
 
     NSDictionary *info = self.nowPlayingInfo;
     MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
@@ -1083,23 +1100,90 @@ static id YZAccountStore(void) {
         [UIImageSymbolConfiguration configurationWithPointSize:22
             weight:UIImageSymbolWeightRegular];
     [button setImage:[[UIImage systemImageNamed:
-        liked ? @"heart.fill" : @"heart"]
+        liked ? @"star.fill" : @"star"]
         imageByApplyingSymbolConfiguration:cfg]
         forState:UIControlStateNormal];
-    button.tintColor = liked
-        ? [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1]
-        : [UIColor whiteColor];
+    button.tintColor = [UIColor whiteColor];
 }
 
 - (void)handleFavoriteTap {
+    // Native behavior: star opens the add-to-playlist panel
+    // (「我喜欢」 included), it does not toggle like directly.
     YZResolveNative();
     id account = YZAccountStore();
     NSInteger trackID = [self currentTrackID];
-    if (!account || trackID == 0 || !gToggleLikeSym) return;
-    self.likedTrackID = trackID;
-    self.likedOptimistic = !self.likedOptimistic;
-    [self refreshFavoriteButton];
-    [YZBridge toggleLike:account trackID:trackID];
+    UIViewController *sheet = [self sheetWithTitle:@"收藏"];
+    UIScrollView *scroll = [self scrollInSheet:sheet];
+    CGFloat width = scroll.bounds.size.width;
+    CGFloat y = 8;
+    BOOL liked = account && [YZBridge isLiked:account trackID:trackID];
+    UIButton *likedRow = [UIButton buttonWithType:UIButtonTypeSystem];
+    likedRow.frame = CGRectMake(0, y, width, 52);
+    likedRow.contentHorizontalAlignment =
+        UIControlContentHorizontalAlignmentLeft;
+    [likedRow setTitle:liked ? @"   ♥ 我喜欢的音乐（已收藏）"
+                             : @"   ♥ 我喜欢的音乐"
+        forState:UIControlStateNormal];
+    [likedRow setTitleColor:[UIColor labelColor]
+        forState:UIControlStateNormal];
+    [likedRow addTarget:self action:@selector(handleLikedRowTap)
+        forControlEvents:UIControlEventTouchUpInside];
+    [scroll addSubview:likedRow];
+    y += 52;
+    NSArray<NSDictionary *> *playlists =
+        account ? [YZBridge playlistRows:account] : @[];
+    for (NSDictionary *playlist in playlists) {
+        UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
+        row.frame = CGRectMake(0, y, width, 52);
+        row.contentHorizontalAlignment =
+            UIControlContentHorizontalAlignmentLeft;
+        row.titleLabel.numberOfLines = 1;
+        row.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        [row setTitle:[NSString stringWithFormat:@"   %@（%@ 首）",
+            playlist[@"name"] ?: @"", playlist[@"count"] ?: @0]
+            forState:UIControlStateNormal];
+        [row setTitleColor:[UIColor labelColor]
+            forState:UIControlStateNormal];
+        objc_setAssociatedObject(row, "yzPlaylistID", playlist[@"id"],
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [row addTarget:self action:@selector(handlePlaylistRowTap:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [scroll addSubview:row];
+        y += 52;
+    }
+    scroll.contentSize = CGSizeMake(width, y + 20);
+    [self.playerVC presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)handleLikedRowTap {
+    YZResolveNative();
+    id account = YZAccountStore();
+    NSInteger trackID = [self currentTrackID];
+    [self.playerVC dismissViewControllerAnimated:YES completion:^{
+        if (account && trackID != 0 && gToggleLikeSym) {
+            self.likedTrackID = trackID;
+            self.likedOptimistic = !self.likedOptimistic;
+            [YZBridge toggleLike:account trackID:trackID];
+            [self refreshFavoriteButton];
+        }
+    }];
+}
+
+- (void)handlePlaylistRowTap:(UIButton *)row {
+    YZResolveNative();
+    NSInteger trackID = [self currentTrackID];
+    NSInteger playlistID =
+        [objc_getAssociatedObject(row, "yzPlaylistID") integerValue];
+    [self.playerVC dismissViewControllerAnimated:YES completion:^{
+        if (gPlaylistTracksSym) {
+            [YZBridge addToPlaylistWithTrackID:trackID
+                playlistID:playlistID
+                fnPointer:(NSUInteger)gPlaylistTracksSym
+                completion:^(BOOL ok) {
+                    NSLog(@"YingziPlayer addToPlaylist %@", ok ? @"ok" : @"failed");
+                }];
+        }
+    }];
 }
 
 - (UIViewController *)sheetWithTitle:(NSString *)title {

@@ -123,6 +123,9 @@ struct YZSongCommentsPage {
     let more: Bool?
 }
 
+private typealias PlaylistTracksFn = @convention(swift)
+    (String, Int, [Int]) async throws -> Void
+
 private typealias SongCommentsFn = @convention(swift)
     (Int, YZSongCommentSort, Int, Double, Int) async throws -> YZSongCommentsPage
 
@@ -189,6 +192,46 @@ final class YZAccountShim {
         let shim = unsafeBitCast(account, to: YZAccountShim.self)
         Task { @MainActor in
             await shim.toggleLike(trackID: trackID)
+        }
+    }
+
+    /// AccountStore.userPlaylists rows (id/name/trackCount).
+    @objc static func playlistRows(_ account: AnyObject) -> [[String: Any]] {
+        guard let stored = childValue(account, "userPlaylists") else {
+            return []
+        }
+        let array = deepFind(stored) { mirror in
+            mirror.displayStyle == .collection &&
+            mirror.children.contains {
+                mirrorChildren($0.value)["name"] is String &&
+                mirrorChildren($0.value)["trackCount"] is Int
+            }
+        }
+        guard let array else { return [] }
+        return Mirror(reflecting: array).children.compactMap { element in
+            let fields = mirrorChildren(element.value)
+            guard let id = fields["id"] as? Int,
+                  let name = fields["name"] as? String else { return nil }
+            return ["id": id, "name": name,
+                    "count": fields["trackCount"] as? Int ?? 0]
+        }
+    }
+
+    /// Host MusicLibrary.playlistTracks(op:playlistID:trackIDs:).
+    @objc static func addToPlaylist(trackID: Int, playlistID: Int,
+                                    fnPointer: UInt,
+                                    completion: @escaping (Bool) -> Void) {
+        guard trackID != 0, playlistID != 0, fnPointer != 0 else {
+            completion(false); return
+        }
+        let fn = unsafeBitCast(fnPointer, to: PlaylistTracksFn.self)
+        Task { @MainActor in
+            do {
+                try await fn("add", playlistID, [trackID])
+                completion(true)
+            } catch {
+                completion(false)
+            }
         }
     }
 
