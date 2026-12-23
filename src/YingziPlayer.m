@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.3";
+static NSString *const kVersion = @"YingziPlayer v1.5.4";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -736,7 +736,14 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *coverCache;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *bgCache;
-@property (nonatomic, assign) NSInteger precachedTrackID;
+// Neighbor precache is keyed by the neighbor rows themselves, not
+// the current track: feed/FM sources rewrite fmUpcoming after
+// every swipe (and sometimes while the same track keeps playing),
+// so a trackID key kept serving the first list's next cover.
+@property (nonatomic, copy) NSString *precachedNeighborSig;
+@property (nonatomic, assign) NSTimeInterval lastPrecacheCheck;
+@property (nonatomic, copy) NSString *swipePreviewKey;
+@property (nonatomic, assign) NSInteger pendingFromTrackID;
 // Swipe-commit placeholder: preview content held on the page until
 // host metadata catches up to the target track (flash-back fix).
 @property (nonatomic, assign) NSInteger pendingTrackID;
@@ -1861,20 +1868,60 @@ static NSUInteger YZMusicLibraryContext(void) {
                                width, height);
 }
 
+/// Identity of the current neighbor pair. Feed/FM sources rewrite
+/// the upcoming list after every swipe, so precache validity must
+/// follow the rows, not the playing track.
+- (NSString *)neighborSignature:(NSArray<NSDictionary *> *)rows
+                        trackID:(NSInteger)trackID {
+    NSMutableString *sig = [NSMutableString stringWithFormat:@"%ld",
+                            (long)trackID];
+    for (NSDictionary *row in rows) {
+        [sig appendFormat:@"|%ld:%@",
+            (long)[row[@"id"] integerValue],
+            [row[@"pic"] isKindOfClass:[NSString class]]
+                ? row[@"pic"] : @""];
+    }
+    return sig;
+}
+
 /// Pre-download neighbor covers so swipe preview never waits on
 /// the network. Lyrics load after the switch (host pipeline),
-/// they never block the gesture.
+/// they never block the gesture. Re-reads the live queue on a
+/// throttle: when the host rewrites fmUpcoming/queue, the old
+/// neighbor signature stops matching and the new next track's
+/// cover + blurred background are prefetched immediately.
 - (void)precacheNeighborCovers {
-    if ([NSDate date].timeIntervalSince1970 < self.precacheNotBefore) return;
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if (now < self.precacheNotBefore) return;
+    if (now - self.lastPrecacheCheck < 1.0) return;
+    self.lastPrecacheCheck = now;
     id svc = YZPlayerService();
     if (!svc) return;
     NSInteger trackID = [YZBridge currentTrackID:svc];
     if (trackID == 0) return;   // queue not restored; don't read neighbors
-    if (trackID == self.precachedTrackID) return;
-    self.precachedTrackID = trackID;
+    [self precacheNeighborRows:[YZBridge neighborRows:svc]
+                       trackID:trackID];
+}
+
+- (void)precacheNeighborRows:(NSArray<NSDictionary *> *)rows
+                     trackID:(NSInteger)trackID {
+    NSString *sig = [self neighborSignature:rows trackID:trackID];
+    if ([sig isEqualToString:self.precachedNeighborSig]) return;
+    if (self.precachedNeighborSig) {
+        YZLog(@"neighbors changed, re-precache next=%@",
+              rows.count == 2 ? rows[1][@"name"] : nil);
+    }
+    self.precachedNeighborSig = sig;
     if (!self.coverCache) self.coverCache = [NSMutableDictionary dictionary];
     if (!self.bgCache) self.bgCache = [NSMutableDictionary dictionary];
-    for (NSDictionary *row in [YZBridge neighborRows:svc]) {
+    // Pics of the live neighbors must survive cache eviction.
+    NSMutableSet<NSString *> *keep = [NSMutableSet set];
+    for (NSDictionary *row in rows) {
+        if ([row[@"pic"] isKindOfClass:[NSString class]]) {
+            [keep addObject:row[@"pic"]];
+        }
+    }
+    for (NSDictionary *row in rows) {
         NSString *pic = row[@"pic"];
         if (![pic isKindOfClass:[NSString class]] || !pic.length) continue;
         if (self.coverCache[pic]) {
@@ -1899,8 +1946,12 @@ static NSUInteger YZMusicLibraryContext(void) {
                     self.bgCache = [NSMutableDictionary dictionary];
                 }
                 self.bgCache[pic] = YZBlurredBackgroundImage(image);
-                if (self.coverCache.count > 12) {
-                    NSString *old = self.coverCache.allKeys.firstObject;
+                while (self.coverCache.count > 12) {
+                    NSString *old = nil;
+                    for (NSString *key in self.coverCache) {
+                        if (![keep containsObject:key]) { old = key; break; }
+                    }
+                    if (!old) break;
                     [self.coverCache removeObjectForKey:old];
                     [self.bgCache removeObjectForKey:old];
                 }
@@ -1911,11 +1962,18 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 - (void)prepareSwipePreview:(NSInteger)direction root:(UIView *)root {
     // direction: -1 = next (swipe up), +1 = previous (swipe down)
-    if (self.swipeDirection == direction) return;
-    self.swipeDirection = direction;
     UIView *preview = [root viewWithTag:8070];
     NSDictionary *row = self.swipeNeighbors.count == 2
         ? self.swipeNeighbors[direction < 0 ? 1 : 0] : nil;
+    // Regenerate whenever the target row changes, not only when
+    // the direction flips: the host may have rewritten the
+    // upcoming list since the preview was last built.
+    NSString *key = [NSString stringWithFormat:@"%ld|%ld|%@",
+        (long)direction, (long)[row[@"id"] integerValue],
+        [row[@"pic"] isKindOfClass:[NSString class]] ? row[@"pic"] : @""];
+    if ([key isEqualToString:self.swipePreviewKey]) return;
+    self.swipePreviewKey = key;
+    self.swipeDirection = direction;
     preview.hidden = row.count == 0;
     if (row.count == 0) return;
     CGFloat width = root.bounds.size.width;
@@ -1961,7 +2019,10 @@ static NSUInteger YZMusicLibraryContext(void) {
                         self.bgCache = [NSMutableDictionary dictionary];
                     self.coverCache[pic] = image;
                     self.bgCache[pic] = YZBlurredBackgroundImage(image);
-                    if (self.swipeDirection == direction) {
+                    // Only paint if this preview still targets the
+                    // same row; a stale download must not overwrite
+                    // a preview rebuilt for the refreshed queue.
+                    if ([key isEqualToString:self.swipePreviewKey]) {
                         cover.image = image;
                         previewBg.image = self.bgCache[pic];
                         [UIView animateWithDuration:0.25 animations:^{
@@ -1995,12 +2056,21 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.swipeStart = start;
         self.swipeCommitted = NO;
         self.swipeDirection = 0;
+        self.swipePreviewKey = nil;
         // Bottom band (title/progress/bar) keeps its touches.
         self.swipeEligible = start.y < height - 170;
         if (self.swipeEligible) {
+            // Always read the live queue at gesture start: feed
+            // sources rewrite fmUpcoming after every swipe, so a
+            // preview built from an older list shows the wrong
+            // next track. Prefetch its cover right away too.
             id svc = YZPlayerService();
             self.swipeNeighbors = svc
                 ? [YZBridge neighborRows:svc] : nil;
+            if (svc && self.swipeNeighbors) {
+                [self precacheNeighborRows:self.swipeNeighbors
+                                   trackID:[YZBridge currentTrackID:svc]];
+            }
         }
         return;
     }
@@ -2058,17 +2128,41 @@ static NSUInteger YZMusicLibraryContext(void) {
             // OLD cover/title back for a beat (host artwork lags).
             NSDictionary *row = self.swipeNeighbors.count == 2
                 ? self.swipeNeighbors[direction < 0 ? 1 : 0] : nil;
+            // The host may have rewritten the upcoming list while
+            // the finger was down; re-read and align the pending
+            // placeholder to the row advance will actually land on.
+            id svc = YZPlayerService();
+            NSArray<NSDictionary *> *fresh = svc
+                ? [YZBridge neighborRows:svc] : nil;
+            NSDictionary *freshRow = fresh.count == 2
+                ? fresh[direction < 0 ? 1 : 0] : nil;
+            BOOL rowRefreshed = freshRow.count > 0 &&
+                [freshRow[@"id"] integerValue] !=
+                    [row[@"id"] integerValue];
+            if (rowRefreshed) {
+                YZLog(@"swipe target refreshed %@ -> %@",
+                      row[@"name"], freshRow[@"name"]);
+                row = freshRow;
+                self.swipeNeighbors = fresh;
+            }
+            self.pendingFromTrackID = svc
+                ? [YZBridge currentTrackID:svc] : 0;
             if (row.count > 0) {
                 self.pendingTrackID = [row[@"id"] integerValue];
                 self.pendingTitle = row[@"name"];
                 self.pendingArtist = row[@"artist"];
                 NSString *pic = row[@"pic"];
+                // Preview images belong to the previewed row; if
+                // the target refreshed mid-gesture they are stale
+                // and only the fresh row's cached art may be used.
                 UIImageView *previewCover = [preview viewWithTag:8071];
-                self.pendingCover = previewCover.image
+                self.pendingCover = (rowRefreshed ? nil
+                        : previewCover.image)
                     ?: ([pic isKindOfClass:[NSString class]]
                         ? self.coverCache[pic] : nil);
                 UIImageView *previewBg = [preview viewWithTag:8074];
-                self.pendingBackground = previewBg.image
+                self.pendingBackground = (rowRefreshed ? nil
+                        : previewBg.image)
                     ?: ([pic isKindOfClass:[NSString class]]
                         ? self.bgCache[pic] : nil)
                     ?: (self.pendingCover
@@ -2096,6 +2190,10 @@ static NSUInteger YZMusicLibraryContext(void) {
             [self applySwipeOffset:0 root:view];
             preview.hidden = YES;
             self.swipeDirection = 0;
+            self.swipePreviewKey = nil;
+            // Queue is about to change again; force the next
+            // precache check to re-read instead of throttling.
+            self.lastPrecacheCheck = 0;
             // Preview layout is pixel-identical to the main page,
             // so swapping preview -> main at offset 0 is invisible.
             // The old 70pt settle-in re-entry made the whole page
@@ -2141,7 +2239,20 @@ static NSUInteger YZMusicLibraryContext(void) {
         [NSDate timeIntervalSinceReferenceDate] < self.pendingUntil;
     if (pendingActive) {
         NSInteger hostTrackID = [self currentTrackID];
-        if (hostTrackID == self.pendingTrackID && coverImage &&
+        if (hostTrackID != 0 &&
+            hostTrackID != self.pendingTrackID &&
+            hostTrackID != self.pendingFromTrackID) {
+            // Host landed on a different track than the preview
+            // target (feed list rewritten under us): drop the
+            // placeholder now instead of holding a wrong title.
+            YZLog(@"swipe pending abandoned target=%ld host=%ld",
+                  (long)self.pendingTrackID, (long)hostTrackID);
+            self.pendingTrackID = 0;
+            self.pendingCover = nil;
+            self.pendingBackground = nil;
+            self.pendingOldArtwork = nil;
+            pendingActive = NO;
+        } else if (hostTrackID == self.pendingTrackID && coverImage &&
             artwork != self.pendingOldArtwork) {
             YZLog(@"swipe pending handover track=%ld",
                   (long)self.pendingTrackID);
