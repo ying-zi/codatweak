@@ -178,23 +178,6 @@
 //  条路还用严格判断，关掉中的弹窗不会被兜底重新打开）。
 //  点按不开始播放、不切歌。
 //
-//  OVERLAP 试版（v1.27，2026-12-11，底子是 TRACE 版 d334d00c）：
-//  #17 的移动死了——主人那台的 TRACE 日志证明，点穿把触摸
-//  送到了移过去的 _UIGraphicsView 上，SwiftUI 还是不认
-//  （nowPlaying=0）。它的手势区域跟的是 SwiftUI 的布局
-//  坐标，不是 UIKit 的 transform。所以反过来：真的那个
-//  不动（不 transform、不移位，alpha 1，只用 layer mask
-//  裁到胶囊矩形），整行（胶囊 + 左右按钮）挪上去盖住它
-//  真实的位置——胶囊中心 = 真的那个中心，运行时按
-//  frame-tier 定位到的 accessory frame 算（主人那台
-//  378x48 @y=773，15 Pro 那台 351x48 @y=713）。点按落在
-//  真的那个的真实坐标上，SwiftUI 应该认。下面会空出一块
-//  （原来 tab 栏的位置）——接受的外观代价。TRACE 日志和
-//  点按的无障碍保险继续关着（kTraceDisableTapAccessibility
-//  = YES），所以这次点进去就是重叠/点穿本身通了，不是保险。
-//  要是通了，再另外决定发版前要不要把无障碍加回来当兜底。
-//  点按不开始播放、不切歌。
-//
 //  v4 fixes (2026-12-09, user report on v3):
 //   1. Settings entry never appeared: v3's Settings detection only
 //      followed presented/nav/tab view controllers, so it never reached
@@ -932,6 +915,11 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <string.h>
+#import <mach/mach.h>
+#import <mach/vm_map.h>
+#import <dlfcn.h>
+#import <pthread.h>
+#import <unistd.h>
 
 // NOTE: setTabBarHidden:animated: / isTabBarHidden are iOS 26 APIs, so they
 // must NOT be referenced at compile time (this dylib is built against an
@@ -957,6 +945,21 @@ static NSString * const kStyleDefaultsKey = @"settings.bottomBarStyle";
 // v1.26 (thirteenth pass): diagnostic-log on/off switch, persisted
 // separately from the style so the switch survives restarts.
 static NSString * const kDiagLogEnabledDefaultsKey = @"CodaTweakDiagLogEnabled";
+// v1.33 test (lyrics toggle): Coda 0.1.8 lock-screen lyrics write
+// the current lyric line into MPNowPlayingInfoCenter (title /
+// artist), so the plugin bar followed the lyric. This switch
+// (settings row 底栏歌词显示, default OFF) decides whether the
+// bar follows that text (ON = pre-toggle behaviour) or only ever
+// shows the song's own title/artist/album (OFF).
+static NSString * const kBarLyricsEnabledDefaultsKey = @"CodaTweakBarLyricsEnabled";
+// Test (autoplay mode): 自动播放 selection, default 关闭.
+// 0=关闭, 1=首次进入自动播放 (once per process launch),
+// 2=每次打开自动播放 (launch + every foreground return).
+// Old bool key migrated: ON -> 1 (首次进入).
+static NSString * const kAutoPlayModeDefaultsKey = @"CodaTweakAutoPlayMode";
+static NSString * const kAutoPlayOnLaunchDefaultsKey = @"CodaTweakAutoPlayOnLaunchEnabled";
+// v1.35 test: 探索页已在顶部时点底部探索弹出搜索输入, default OFF.
+static NSString * const kExploreTopSearchDefaultsKey = @"CodaTweakExploreTopSearchEnabled";
 /// Crash breadcrumbs (v1.27 crash fix #2, V127_CRASH_ANALYSIS.md §5):
 /// the in-memory diagnostic log is lost when the app dies, so a
 /// crash leaves no plugin log behind. Before acting on a resolved
@@ -1021,6 +1024,25 @@ static const char * const kPlayerServiceMetadataSymbol = "_$s8CodaCore13PlayerSe
 /// build only ever READS it, never writes.
 static const char * const kPlayerServiceShowNowPlayingSymbol = "_$s8CodaCore13PlayerServiceC14showNowPlayingSbvg";
 
+/// PUBLISHER-SEND TEST BUILD (v1.27, option 4): the native mini
+/// player's tap closure — the app's own Button action that sets
+/// PlayerService.showNowPlaying = true. It sets the @Published flag
+/// via the key-path setter, which updates the value AND emits via
+/// the CurrentValueSubject, so SwiftUI presents Now Playing. There
+/// is no setter symbol and no CurrentValueSubject.send symbol in
+/// the binary (verified by full LC_SYMTAB parse of beta1 and beta3:
+/// `send` lives in the Combine framework, not the app), so the
+/// closure itself is called instead of resolving `send` by name.
+/// The closure is a () -> Void Swift closure; its context (x0) is a
+/// box whose first slot is the PlayerService singleton. Calling it
+/// runs exactly the code path the native tap runs, so it emits the
+/// same way. HIGH RISK test build: if the calling convention or the
+/// context layout is wrong, it crashes — the .ips will show the
+/// closure as the frame. Only ever called from the Safari tap chain
+/// (first in the chain, latency fix), never on launch, never for other taps.
+static const char * const kMiniPlayerSetClosurePrefix = "_$s8CodaCore16IOSMiniPlayerBarV14showNowPlaying";
+static const char * const kMiniPlayerSetClosureSuffix = "LLyyFyyXEfU_";
+
 /// TRACE BUILD: the Safari tap chain's accessibility-activation step
 /// is DISABLED on purpose. It is the "tap insurance" that makes the
 /// Safari tap work on the owner's phone (iOS 27.3 beta1, title-match,
@@ -1076,12 +1098,31 @@ static const CGFloat kBarElementGap = 13.0;      // gap between the 3 elements
 static const CGFloat kBarHorizontalMargin = 27.0; // side margins
 static const CGFloat kBarBottomGap = -6.0;       // vs safe-area bottom edge
 static const CGFloat kBarBottomMin = 8.0;        // never closer to the physical bottom
-static const CGFloat kCoverSize = 30.0;
+static const CGFloat kCoverSize = 36.0; // v1.36 test: Safari cover enlarged to match scroll-collapse (user: too small)
 static const CGFloat kSwipeCommitDistance = 28.0; // swipe-up / horizontal commit threshold
 static const CGFloat kSwipePredictedDistance = 72.0;
+static const NSTimeInterval kSlidePendingTimeout = 2.0; // swipe slide: wait this long for the new title
 static const CGFloat kDragLiftFactor = 0.35;     // pill follows the finger
 static const CGFloat kDragLiftMax = 20.0;
 static const CGFloat kMarqueeSpeed = 30.0;       // pt per second
+// v1.30 fully drawn scroll-collapse thresholds: collapse after
+// scrolling down this far from the anchor; near-top offset at
+// or below which the bar is always expanded. Scrolling up
+// never expands (user correction 2026-12-14).
+static const CGFloat kDrawnCollapseDistance = 24.0;
+static const CGFloat kDrawnTopOffset = 24.0;
+// Native expanded tab-item metrics measured pixel-by-pixel
+// from the user's 1260px-wide (3x, 420pt) comparison
+// screenshots 2026-12-14: icon image centres sit 24pt below
+// the 62pt glass top (glyph centres 23.8pt), label glyphs
+// span y 40.7..49.7pt (centre 45pt), and the three item
+// centres are 120pt apart (screen x 90/210/330), not the
+// 126pt thirds of the 378pt glass. Icon images render at
+// their intrinsic size (house 33x28, safari/library 27x27),
+// never forced into a square frame.
+static const CGFloat kDrawnTabIconCenterY = 24.0;
+static const CGFloat kDrawnTabLabelCenterY = 45.0;
+static const CGFloat kDrawnTabLabelHeight = 12.0;
 
 #pragma mark - Liquid glass (iOS 26 UIGlassEffect, runtime lookup)
 
@@ -1114,6 +1155,135 @@ static UIVisualEffect *CodaGlassEffect(void) {
     });
     return cached;
 }
+
+/// Fresh (uncached) glass effect instance. On a verdict flip
+/// every glass view gets a fresh instance so the iOS 26
+/// material re-resolves for the new style in BOTH directions
+/// (dark->light could keep the dark material while explicit
+/// foregrounds already flipped, iOS 26 video 2026-12-15).
+static UIVisualEffect *CodaFreshGlassEffect(void) {
+    Class glassClass = NSClassFromString(@"UIGlassEffect");
+    if (glassClass) {
+        UIVisualEffect *effect = nil;
+        SEL glassEffectSel = NSSelectorFromString(@"glassEffect");
+        if ([glassClass respondsToSelector:glassEffectSel]) {
+            effect = ((id (*)(id, SEL))objc_msgSend)(glassClass, glassEffectSel);
+        }
+        if (!effect) effect = [[glassClass alloc] init];
+        if ([effect isKindOfClass:[UIVisualEffect class]]) return effect;
+    }
+    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+}
+
+/// A FRESH glass effect for the selected-tab highlight, tinted
+/// for the current appearance. This must never reuse
+/// CodaGlassEffect's cached instance: tinting that shared
+/// effect would tint every capsule/player/tab glass in the
+/// bar. Runtime lookup for the same older-SDK reason as above;
+/// falls back to a thin system material blur where UIGlassEffect
+/// is unavailable.
+static UIVisualEffect *CodaTintedGlassEffect(UIColor *tint) {
+    Class glassClass = NSClassFromString(@"UIGlassEffect");
+    if (glassClass) {
+        UIVisualEffect *effect = [[glassClass alloc] init];
+        if ([effect isKindOfClass:[UIVisualEffect class]]) {
+            SEL tintSel = NSSelectorFromString(@"setTintColor:");
+            if (tint && [effect respondsToSelector:tintSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(effect, tintSel, tint);
+            }
+            return effect;
+        }
+    }
+    return [UIBlurEffect effectWithStyle:
+        UIBlurEffectStyleSystemThinMaterial];
+}
+
+/// v1.31 liquidglass6: selected-tab highlight states.
+/// Rest 微毛玻璃 = real ultra-thin blur material + whisper
+/// of white fill. Drag/press-hold 透亮液态玻璃 = CLEAR
+/// UIGlassEffect, no tint/wash, gloss + bright rim.
+/// History (device verdicts 2026-12-14): regular glass at
+/// rest read as bright liquid capsule (liquidglass4
+/// "静止还是液态玻璃背景"); fill-only at rest read as no
+/// frost at all (liquidglass5 "静止的时候它根本就不是
+/// 毛玻璃"); regular glass on press read as defined
+/// capsule but not 透亮 (liquidglass5 "按住的时候不是
+/// 透亮液态"); clear glass with white tint read milky
+/// (liquidglass3/4). So: rest gets an actual blur
+/// material (frost you can see), press gets clear glass
+/// with zero tint/wash plus a top gloss gradient so it
+/// reads as a bright lens instead of milk.
+static UIVisualEffect *CodaHighlightGlassEffect(BOOL dark) {
+    (void)dark;
+    // liquidglass17: ultra-thin alpha 0.88 read flat
+    // colour, backdrop text too sharp vs native
+    // (screenshots 2026-12-14: native rest capsule
+    // background text strongly diffused, plugin sharp;
+    // "实实在在的有模糊上的轻微毛玻璃"). Stronger
+    // blur radius (thin material) at alpha 0.55:
+    // real diffusion yet see-through (thin alpha 1.0
+    // in liquidglass15 read opaque).
+    return [UIBlurEffect effectWithStyle:
+        UIBlurEffectStyleSystemThinMaterial];
+}
+/// At-rest fill over the ultra-thin blur. liquidglass6
+/// full strength read 太模糊， liquidglass7 alpha 0.5
+/// read 又太浅了 (comparison video 2026-12-14: native
+/// rest pill is a defined grey-white frosted capsule,
+/// ours nearly invisible). Middle ground liquidglass8:
+/// blur alpha 0.72, wash back up a touch.
+static const CGFloat kCodaHighlightRestFrostAlpha = 0.55;
+static UIColor *CodaHighlightWashColor(BOOL dark) {
+    // liquidglass13: white wash read 泛白 on device vs
+    // native 浅深色浅毛玻璃 (screenshots 2026-12-14:
+    // plugin rest pill ~RGB180, native ~RGB117 over the
+    // same backdrop). black0.30 then overshot: video
+    // 2026-12-14 rest pill read solid mid-grey, user
+    // "浅深色还是太深了，改成和原版一致". Midway
+    // liquidglass14: black0.15 light / white0.10 dark.
+    // liquidglass15: flat grey paint, no frost (device
+    // screenshots 2026-12-14 native vs plugin: native
+    // capsule ~RGB225-235 with background text diffused
+    // through it, plugin flat ~RGB210-220 grey). Real
+    // 毛玻璃: systemThinMaterial at alpha 1.0 for actual
+    // diffusion, wash cut to a whisper so blurred
+    // backdrop content shows through; tone comes from
+    // the frost itself, not paint.
+    // liquidglass17: wash ~0 so tone/diffusion come
+    // from the blur itself, not a colour layer.
+    return dark
+        ? [UIColor colorWithWhite:1.0 alpha:0.01]
+        : [UIColor colorWithWhite:0.0 alpha:0.01];
+}
+/// Drag body presence (liquidglass8): rim-only read 太
+/// 透明了没有液态玻璃的边缘效果 vs native lens in the
+/// comparison video. Slight body fill, still transparent,
+/// icons/labels above the pill stay crisp.
+static UIColor *CodaHighlightDragBodyColor(BOOL dark) {
+    return dark
+        ? [UIColor colorWithWhite:0.0 alpha:0.03]
+        : [UIColor colorWithWhite:1.0 alpha:0.04];
+}
+/// Soft at-rest rim: native rest pill has no defined bright
+/// edge. Separator colour read as a drawn capsule outline.
+static UIColor *CodaHighlightRestBorderColor(BOOL dark) {
+    // liquidglass13: rim follows the grey wash — soft
+    // dark edge in light mode, not a white outline.
+    // liquidglass14: softened with the wash (0.10->0.06).
+    return dark
+        ? [UIColor colorWithWhite:1.0 alpha:0.12]
+        : [UIColor colorWithWhite:0.0 alpha:0.06];
+}
+
+/// Press-hold/drag liquid glass (liquidglass7): NO effect
+/// at all — super-transparent rim-only capsule. Clear
+/// UIGlassEffect stacked over the tab glass still blurred
+/// the icons/text beneath (liquidglass6 device verdict:
+/// "拖动的时候还是模糊的，看不到下面按钮的图案和文字";
+/// user then asked "拖动的时候胶囊变超透明液态"), so
+/// maximum transparency wins over a real glass effect:
+/// frost subview alpha 0, clear fill, bright rim, whisper
+/// of gloss, icons/labels lifted above the pill.
 
 #pragma mark - PlayerService bridge (runtime-resolved addresses)
 
@@ -1155,9 +1325,11 @@ static BOOL gPlayerShowNowPlayingResolved = NO;
 /// address, no valueForKey:, nothing that can crash. Once real
 /// playback is seen, the flag stays set for the session, so
 /// pause/resume and track changes follow the rate normally.
-static BOOL gCodaSeenRealPlayback = NO;
-static NSString *gCodaLastRawTitle = nil;
-static double gCodaLastElapsed = -1.0;
+// (v1.33: the read-side stale-rate guard globals are gone —
+// real playback is proven by write-side elapsed advance, see
+// seenRealPlaybackWrite. Read elapsed is extrapolated from the
+// stale rate and a restored title looks "changed", so the old
+// guard passed on cold start.)
 
 /// Convert a Mach-O file offset to a pointer into the mapped image:
 /// find the segment whose file range contains the offset and translate
@@ -1666,6 +1838,41 @@ static uintptr_t CodaResolveShowNowPlayingAddress(void) {
     return gPlayerShowNowPlayingAddr;
 }
 
+/// PUBLISHER-SEND TEST BUILD: resolve the mini-player tap closure's
+/// runtime address, once. Shape-match (like advanceToNext): the
+/// file hash in the mangled name may change between builds, so match
+/// by prefix + suffix. The suffix pins the base closure, not the
+/// _TA thunk variants (they end in _TA / _TA.76). 0 = could not
+/// resolve (the publisher-send route is then skipped and the tap
+/// fails exactly as before). Build-independent: works on beta1,
+/// beta3, and beta4 (build 19) as long as the closure symbol is
+/// present — no hard-coded address.
+static uintptr_t gMiniPlayerSetClosureAddr = 0;
+static BOOL gMiniPlayerSetClosureResolved = NO;
+static uintptr_t CodaResolveMiniPlayerSetClosureAddress(void) {
+    if (gMiniPlayerSetClosureResolved) return gMiniPlayerSetClosureAddr;
+    gMiniPlayerSetClosureResolved = YES;
+    const struct nlist_64 *symbols = NULL;
+    const char *strings = NULL;
+    uint32_t count = 0, strsize = 0;
+    uintptr_t slide = 0;
+    if (!CodaMainBinarySymtab(&symbols, &strings, &count, &strsize, &slide)) return 0;
+    size_t prefixLen = strlen(kMiniPlayerSetClosurePrefix);
+    for (uint32_t i = 0; i < count; i++) {
+        const struct nlist_64 *nl = &symbols[i];
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (nl->n_value == 0 || nl->n_sect == 0) continue;
+        const char *symName = strings + nl->n_un.n_strx;
+        if (strncmp(symName, kMiniPlayerSetClosurePrefix, prefixLen) != 0) continue;
+        if (!CodaStringEndsWith(symName, kMiniPlayerSetClosureSuffix)) continue;
+        uintptr_t addr = (uintptr_t)nl->n_value + slide;
+        if (!CodaAddressIsInTextSegment(addr)) continue;
+        gMiniPlayerSetClosureAddr = addr;
+        return addr;
+    }
+    return 0;
+}
+
 #pragma mark - iOS 26 tab-bar hiding (runtime, no compile-time reference)
 
 typedef void (*SetTabBarHiddenFn)(id, SEL, BOOL, BOOL);
@@ -1749,10 +1956,15 @@ static NSString *CodaShortClassName(Class cls) {
 
 #pragma mark - Marquee label
 
-/// A single-line label that scrolls horizontally (marquee) when its text
-/// is too long for the available width, and stays still when it fits.
-/// Mirrors the fork's MarqueeText: ~30pt/s, 1s pause at each end, restart
-/// on text/width change. Never scrolls with Reduce Motion on.
+/// A single-line label that scrolls horizontally when its text is too
+/// long for the available width, and stays still when it fits.
+/// v1.34 (user direction 2026-12-16): no ping-pong marquee — like the
+/// lock-screen player, long text scrolls continuously in one
+/// direction, a second copy following after a gap so the loop wraps
+/// seamlessly with no scroll-back and no jump/reset. Each cycle
+/// pauses at the start (text at rest, beginning visible) before
+/// scrolling again (user direction 2026-12-16).
+/// Never scrolls with Reduce Motion on.
 @interface CodaMarqueeLabel : UIView
 
 @property (nonatomic, copy) NSString *text;
@@ -1764,10 +1976,19 @@ static NSString *CodaShortClassName(Class cls) {
 
 @end
 
+/// Gap between the end of the text and its repeating copy, so the
+/// wrap reads as one continuous lock-screen-style scroll.
+static const CGFloat kScrollRepeatGap = 40.0;
+/// Pause at the start of each scroll cycle, text at rest.
+static const NSTimeInterval kScrollStartPause = 1.8;
+
 @implementation CodaMarqueeLabel {
+    UIView *_scrollContent;
     UILabel *_label;
+    UILabel *_label2;
     NSInteger _scrollGeneration;
     BOOL _scrolling;
+    CGFloat _scrollDistance;
 }
 
 - (instancetype)initWithFont:(UIFont *)font textColor:(UIColor *)color {
@@ -1776,11 +1997,19 @@ static NSString *CodaShortClassName(Class cls) {
     self.clipsToBounds = YES;
     self.font = font;
     self.textColor = color;
+    _scrollContent = [[UIView alloc] init];
+    [self addSubview:_scrollContent];
     _label = [[UILabel alloc] init];
     _label.font = font;
     _label.textColor = color;
     _label.numberOfLines = 1;
-    [self addSubview:_label];
+    [_scrollContent addSubview:_label];
+    _label2 = [[UILabel alloc] init];
+    _label2.font = font;
+    _label2.textColor = color;
+    _label2.numberOfLines = 1;
+    _label2.hidden = YES;
+    [_scrollContent addSubview:_label2];
     return self;
 }
 
@@ -1788,6 +2017,7 @@ static NSString *CodaShortClassName(Class cls) {
     if ([_text isEqualToString:text]) return;
     _text = [text copy];
     _label.text = _text;
+    _label2.text = _text;
     [self setNeedsLayout];
     [self restartScroll];
 }
@@ -1795,6 +2025,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)setFont:(UIFont *)font {
     _font = font;
     _label.font = font;
+    _label2.font = font;
     [self setNeedsLayout];
     [self restartScroll];
 }
@@ -1802,6 +2033,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)setTextColor:(UIColor *)textColor {
     _textColor = textColor;
     _label.textColor = textColor;
+    _label2.textColor = textColor;
 }
 
 - (void)setAvailableWidth:(CGFloat)availableWidth {
@@ -1818,13 +2050,13 @@ static NSString *CodaShortClassName(Class cls) {
         _availableWidth = w;
         [self restartScroll];
     }
-    // Keep the label vertically centred; its x is driven by the scroll.
+    _scrollContent.frame = self.bounds;
+    // Keep both copies vertically centred; x is driven by the
+    // continuous scroll animation on the content layer.
     CGSize size = [_label sizeThatFits:CGSizeMake(CGFLOAT_MAX, self.bounds.size.height)];
-    CGRect f = _label.frame;
-    f.origin.y = (self.bounds.size.height - size.height) / 2.0;
-    f.size = size;
-    if (!_scrolling) f.origin.x = 0;
-    _label.frame = f;
+    CGFloat y = (self.bounds.size.height - size.height) / 2.0;
+    _label.frame = CGRectMake(0, y, size.width, size.height);
+    _label2.frame = CGRectMake(_scrollDistance, y, size.width, size.height);
 }
 
 - (CGFloat)textWidth {
@@ -1839,53 +2071,49 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)restartScroll {
     _scrollGeneration++;
     _scrolling = NO;
-    _label.frame = CGRectMake(0, _label.frame.origin.y,
-                              _label.frame.size.width, _label.frame.size.height);
+    // A lyric line replaces the title mid-scroll; cancel the old
+    // scroll animation first or it keeps dragging the label under
+    // the new text.
+    [_scrollContent.layer removeAllAnimations];
+    _scrollContent.transform = CGAffineTransformIdentity;
+    _label2.hidden = YES;
+    _scrollDistance = 0;
     if (![self needsScroll]) return;
     _scrolling = YES;
-    NSInteger generation = _scrollGeneration;
-    [self scheduleScrollStep:generation];
+    _scrollDistance = [self textWidth] + kScrollRepeatGap;
+    _label2.hidden = NO;
+    [self setNeedsLayout];
+    // One direction, constant speed, repeating, with a pause at the
+    // start of each cycle: hold at 0, then scroll one text+gap
+    // width, at which point the second copy sits where the first
+    // started, so the repeat lands back on the pause invisibly.
+    NSTimeInterval scrollDuration = _scrollDistance / kMarqueeSpeed;
+    NSTimeInterval cycleDuration = kScrollStartPause + scrollDuration;
+    CAKeyframeAnimation *scroll =
+        [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.x"];
+    scroll.values = @[@0, @0, @(-_scrollDistance)];
+    scroll.keyTimes = @[@0,
+                        @(kScrollStartPause / cycleDuration),
+                        @1];
+    scroll.duration = cycleDuration;
+    scroll.repeatCount = HUGE_VALF;
+    scroll.timingFunction =
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    scroll.removedOnCompletion = NO;
+    [_scrollContent.layer addAnimation:scroll forKey:@"CodaContinuousScroll"];
 }
 
-/// Pause 1s, scroll to the end, pause 1s, scroll back, repeat.
-- (void)scheduleScrollStep:(NSInteger)generation {
-    if (generation != _scrollGeneration) return;
-    CGFloat overflow = [self textWidth] - _availableWidth;
-    if (overflow <= 0) { _scrolling = NO; return; }
-    NSTimeInterval duration = MAX(2.0, overflow / kMarqueeSpeed);
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || generation != strongSelf->_scrollGeneration) return;
-        [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveLinear animations:^{
-            CGRect f = strongSelf->_label.frame;
-            f.origin.x = -overflow;
-            strongSelf->_label.frame = f;
-        } completion:^(BOOL finished) {
-            __strong typeof(weakSelf) s2 = weakSelf;
-            if (!s2 || !finished || generation != s2->_scrollGeneration) return;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) s3 = weakSelf;
-                if (!s3 || generation != s3->_scrollGeneration) return;
-                [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveLinear animations:^{
-                    CGRect f = s3->_label.frame;
-                    f.origin.x = 0;
-                    s3->_label.frame = f;
-                } completion:^(BOOL finished2) {
-                    __strong typeof(weakSelf) s4 = weakSelf;
-                    if (!s4 || !finished2 || generation != s4->_scrollGeneration) return;
-                    [s4 scheduleScrollStep:generation];
-                }];
-            });
-        }];
-    });
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    // Layer animations do not survive being taken out of the window;
+    // restart the continuous scroll when the bar comes back.
+    if (self.window) [self restartScroll];
 }
 
 - (void)removeFromSuperview {
     _scrollGeneration++;
     _scrolling = NO;
+    [_scrollContent.layer removeAllAnimations];
     [super removeFromSuperview];
 }
 
@@ -1901,12 +2129,6 @@ static NSString *CodaShortClassName(Class cls) {
 @interface CodaBarHostView : CodaPassthroughView
 @property (nonatomic, weak) UIView *barRow;
 @property (nonatomic, strong) NSLayoutConstraint *barRowBottomConstraint;
-/// OVERLAP variant (v1.27): the Safari row is positioned over the
-/// native accessory instead of at the screen bottom. The manager
-/// sets this to the row's bottom gap (window bottom minus row
-/// bottom) computed from the accessory's real frame; 0 = use the
-/// default bottom gap (no accessory found yet).
-@property (nonatomic, assign) CGFloat overlapBottomGap;
 /// v1.27 fix #16 (passthrough): the manager installs this block
 /// (in showBarRow) so the host's hitTest can ask where a capsule
 /// touch should really go, without the host knowing the manager's
@@ -1938,10 +2160,6 @@ static NSString *CodaShortClassName(Class cls) {
     if (!window || !self.barRowBottomConstraint) return;
     CGFloat safeBottom = window.safeAreaInsets.bottom;
     CGFloat gap = MAX(safeBottom + kBarBottomGap, kBarBottomMin);
-    // OVERLAP variant (v1.27): when the manager has positioned
-    // the row over the accessory, use its gap instead of the
-    // default bottom gap.
-    if (self.overlapBottomGap > 0) gap = self.overlapBottomGap;
     self.barRowBottomConstraint.constant = -gap;
 }
 
@@ -1967,11 +2185,6 @@ static NSString *CodaShortClassName(Class cls) {
 // (3s cooldown so a persistent locate failure cannot re-apply
 // every heartbeat tick).
 @property (nonatomic, strong) NSDate *lastSafariOverlapReapplyTime;
-// OVERLAP variant (v1.27): last bottom gap applied to the Safari
-// row by updateSafariRowOverlap (0 = default bottom position).
-// Used to apply/log only on change; reset in removePluginBar so
-// a rebuilt host re-applies instead of seeing "no change".
-@property (nonatomic, assign) CGFloat lastOverlapGap;
 // v17: every bottom-chrome view the frame sweep hid (strong refs
 // so a SwiftUI rebuild cannot drop a hidden view from the list
 // before it is restored). Only views the sweep actually changed
@@ -1996,6 +2209,50 @@ static NSString *CodaShortClassName(Class cls) {
 // records nothing new; the existing lines stay until the user
 // clears them.
 @property (nonatomic, assign) BOOL diagLogEnabled;
+// v1.33 test (lyrics toggle): 底栏歌词显示, default OFF. The
+// cached* fields hold the true song metadata captured from the
+// track-start Now Playing write (see noteNowPlayingInfoWrite:);
+// lyric-line writes after that never replace them. lastRaw*
+// remembers the last raw title/artist seen so a suppressed lyric
+// line is logged once per line, not once per refresh.
+@property (nonatomic, assign) BOOL barLyricsEnabled;
+// Test (autoplay mode): 0=关闭 (default), 1=首次进入, 2=每次打开.
+// autoPlayEntryID makes it fire at most once per entry.
+@property (nonatomic, assign) NSInteger autoPlayMode;
+@property (nonatomic, assign) NSInteger autoPlayEntryID;
+@property (nonatomic, assign) NSInteger autoPlayAttempts;
+// v1.36 (autoplay latch): fires this entry + elapsed at
+// last fire, for post-fire verification / bounded retry.
+@property (nonatomic, assign) NSInteger autoPlayFireCount;
+@property (nonatomic, assign) double autoPlayFireElapsed;
+@property (nonatomic, assign) BOOL autoPlayForceNextAttempt;
+// v1.35 test: default OFF.
+@property (nonatomic, assign) BOOL exploreTopSearchEnabled;
+@property (nonatomic, copy) NSString *cachedSongTitle;
+@property (nonatomic, copy) NSString *cachedSongArtist;
+@property (nonatomic, copy) NSString *cachedSongAlbum;
+@property (nonatomic, assign) double cachedSongDuration;
+@property (nonatomic, assign) double lastInfoElapsed;
+// v1.33 fix (cold-start play icon): Coda's restoreState writes
+// updateMetadata (rate 1.0, elapsed 0, playbackState .playing)
+// for the restored PAUSED track and never corrects it, so rate
+// alone says "playing" on first entry. Real playback is proven
+// only by Now Playing WRITES whose elapsed advances while
+// rate > 0 (samplePlaybackClock / lyric publishes); the
+// restore/metadata/artwork writes all carry elapsed 0 and the
+// toggle write only anchors. Until then the button shows play.
+@property (nonatomic, assign) BOOL seenRealPlaybackWrite;
+@property (nonatomic, assign) double realPlaybackAnchorElapsed;
+@property (nonatomic, copy) NSString *lastRawInfoTitle;
+@property (nonatomic, copy) NSString *lastRawInfoArtist;
+// v1.33 test (lyrics smooth): song-level identity/title last shown
+// on the bars, independent of the lyric line currently displayed,
+// plus the last display title (for once-per-line logging) and the
+// song identity each surface's cover was last set for.
+@property (nonatomic, copy) NSString *lastBarSongIdentity;
+@property (nonatomic, copy) NSString *lastBarDisplayTitle;
+@property (nonatomic, copy) NSString *lastSafariCoverIdentity;
+@property (nonatomic, copy) NSString *lastDrawnCoverIdentity;
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
@@ -2013,6 +2270,8 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, strong) NSTimer *installRetryTimer;
 @property (nonatomic, assign) NSInteger installRetryCount;
 @property (nonatomic, strong) NSTimer *settingsEntryTimer; // polls for the Settings page
+@property (nonatomic, weak) UIViewController *cachedSettingsVC; // perf: avoid 5000-node rescan every 1s
+@property (nonatomic, assign) CFAbsoluteTime lastSettingsSearchTime;
 // TRACE BUILD (v1.27 trace): the showNowPlaying sampler. 0.25s
 // timer, started only while the diagnostic log is ON (see
 // setDiagLogEnabled:), stopped when it is turned off. The tick
@@ -2038,12 +2297,12 @@ static NSString *CodaShortClassName(Class cls) {
 // recognizers. passthroughTargetView caches the native mini-player
 // graphics view the capsule's touches are forwarded to (weak —
 // SwiftUI may rebuild it; re-validated on every use).
-// passthroughFallbackPending guards the 0.4s verify/fallback
-// against double-scheduling.
+// (v1.27 publisher-send latency fix: the 0.4s passthrough verify is
+// gone — the tap handler tries the publisher-send first and falls
+// back immediately — so there is no async fallback to guard.)
 @property (nonatomic, strong) NSMutableSet<UIPanGestureRecognizer *> *capsuleWindowPans;
 @property (nonatomic, strong) NSMutableSet<UITapGestureRecognizer *> *capsuleWindowTaps;
 @property (nonatomic, weak) UIView *passthroughTargetView;
-@property (nonatomic, assign) BOOL passthroughFallbackPending;
 @property (nonatomic, assign) BOOL pluginSettingsOpening;
 // v9: the long-press style switchers are DELETED (capsule + native
 // tab bar) at the user's request — entry is the Settings page
@@ -2055,7 +2314,7 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) UIButton *libraryButton;
 // custom fix: last tab-bar source images actually applied to the side
 // buttons, so refreshTabButtons can skip re-applying (and re-checking)
-// the same image on every 1s tick.
+// the same image on every tick.
 @property (nonatomic, strong) UIImage *appliedHomeSourceImage;
 @property (nonatomic, strong) UIImage *appliedLibrarySourceImage;
 @property (nonatomic, weak) UIVisualEffectView *middleCapsule;
@@ -2064,6 +2323,180 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) CodaMarqueeLabel *titleMarquee;
 @property (nonatomic, weak) CodaMarqueeLabel *subtitleMarquee;
 @property (nonatomic, weak) UIButton *playPauseButton;
+// v1.30 Safari appearance mirroring (drawn11): resolved page
+// appearance for the Safari host, same any-Dark-wins rule as
+// the drawn bar. Unspecified until first resolve.
+@property (nonatomic, assign) UIUserInterfaceStyle safariAppearanceStyle;
+// v1.32 test (user 2026-12-15): ONE shared verdict, the
+// Safari player colour logic. Safari side buttons +
+// capsule and every scroll-collapse element (expanded
+// player, bottom tab bar, collapsed capsule + pill)
+// wear this single verdict; no element resolves or
+// flips independently while scrolling.
+@property (nonatomic, assign) UIUserInterfaceStyle sharedAppearanceStyle;
+// v1.31 liquidglass18: page-luminance appearance verdict
+// shared by drawn + Safari hosts (dark-mode light pages).
+@property (nonatomic, assign) CGFloat appearanceLuminance;
+@property (nonatomic, assign) CGFloat appearanceDarkFrac;
+@property (nonatomic, assign) CGFloat appearanceLightFrac;
+@property (nonatomic, assign) CFAbsoluteTime appearanceSampleTime;
+@property (nonatomic, assign) UIUserInterfaceStyle appearancePendingStyle;
+@property (nonatomic, assign) CFAbsoluteTime appearancePendingSince;
+// v1.31 liquidglass19: foreground-resume burst window.
+// Returning from background, both bars showed the wrong
+// colour first and corrected ~1s later (0.4s sample
+// throttle + 0.25s sustain + 1s heartbeat). Inside this
+// window sampling is unthrottled and verdicts apply at
+// once; the last verdict is never reset on resume.
+@property (nonatomic, assign) CFAbsoluteTime appearanceResumeStart;
+@property (nonatomic, assign) CFAbsoluteTime appearanceResumeUntil;
+// v1.31 liquidglass22: while a modal (Now Playing) is up or
+// dismissing, the appearance verdict is frozen at its
+// pre-modal value — the modal's own colour must not be
+// sampled (user report 2026-12-14: after leaving Now
+// Playing the bar wore the player page colour, then
+// corrected). Sampling resumes once dismissal completes.
+@property (nonatomic, assign) BOOL appearanceModalFrozen;
+// v1.33 test (iOS 26 video 2026-12-15): after leaving
+// Now Playing the bar flipped colour repeatedly while
+// scrolling the same page, until a tab tap stabilised
+// it. Modal exit used to open the page-change immediate
+// window, and the scroll-view identity / will-appear
+// refreshes after dismissal kept re-opening it, so
+// mid-scroll samples of colourful cards flipped the
+// verdict. Modal exit now keeps the pre-modal verdict,
+// closes any refresh window, re-anchors page identity,
+// and this grace period suppresses identity/will-appear
+// refreshes (extended while scrolling) until a real
+// tab switch or settled page change.
+@property (nonatomic, assign) CFAbsoluteTime appearanceModalExitGraceUntil;
+@property (nonatomic, assign) CFAbsoluteTime appearanceModalExitTime;
+// v1.33 re-issue (user video 2026-12-15): tapping an
+// album/artist inside Now Playing dismisses the player
+// first and pushes the destination only after dismissal
+// finishes (Coda openPlayerDestination /
+// finishPlayerDismissal), so the push lands inside the
+// modal-exit grace above and was suppressed as same-page
+// identity hop — bar kept the old page colour on the new
+// dark album page. Anchor = selected tab's navigation
+// depth when the modal froze / exited; a depth change
+// during grace is a genuine push/pop, never same-page
+// scrolling, and ends grace with an immediate recolour.
+@property (nonatomic, assign) NSInteger appearanceModalAnchorNavDepth;
+// v1.32 test1: scroll freeze. iOS 26 report 2026-12-14:
+// scrolling the colourful 推荐 page flipped the bar
+// light/dark repeatedly (iOS 27 normal on the same
+// build — inference: luminance samples taken mid-scroll
+// cross the thresholds as cards pass under the sampled
+// rows, sample/render timing differing by OS). While
+// the page scrolls (drag/decelerate/pan, or the offset
+// is moving between resolves) and for 1.2s after, the
+// verdict is frozen; re-evaluation happens on page /
+// tab change (new scroll view), foreground, modal exit
+// and after scroll settles with a sustained verdict.
+@property (nonatomic, assign) CFAbsoluteTime appearanceScrollFreezeUntil;
+@property (nonatomic, assign) BOOL appearanceScrollFrozen;
+@property (nonatomic, weak) UIScrollView *appearanceLastScroll;
+@property (nonatomic, assign) CGPoint appearanceLastOffset;
+@property (nonatomic, assign) CFAbsoluteTime appearanceLastResolveTime;
+// v1.31 page-change refresh (user report 2026-12-14,
+// iOS 27): the scroll-freeze build made page switches
+// change colour too slowly (0.4s sample throttle +
+// 0.8s sustain + freeze tail). Same-page scrolling
+// stays frozen, but a page change (new scroll view,
+// tab switch, push/pop appearance, modal exit,
+// foreground) opens this short window: sampling is
+// unthrottled, scroll-freeze and sustain are bypassed,
+// and the verdict applies at once.
+@property (nonatomic, assign) CFAbsoluteTime appearancePageRefreshUntil;
+@property (nonatomic, assign) NSInteger appearanceLastSelectedIndex;
+@property (nonatomic, assign) BOOL appearancePageIdentityKnown;
+@property (nonatomic, assign) CFAbsoluteTime appearancePageRefreshLastTrigger;
+// v1.33 delayed recheck (user 2026-12-15): a new page's
+// background can load slowly (light first, dark seconds
+// later) after the immediate page-change verdict. Two
+// finite probes at +1.2s/+2.4s re-judge, then freeze as
+// before. Generation cancels probes on newer page
+// change / modal entry / same-page modal exit.
+@property (nonatomic, assign) NSUInteger appearanceRecheckGeneration;
+// v1.33 re-issue (user video 2026-12-15): toggling the
+// system light/dark mode inside the app recoloured the
+// page but not the bar - same-page scroll freeze/hold
+// blocked every re-judge and nothing watched the trait.
+// Track the window style across resolves; a change is a
+// genuine appearance change (like a page change), never
+// same-page scrolling, so it opens the immediate window
+// plus the finite delayed rechecks. If it happens while
+// a modal is up, the modal freeze still holds and the
+// refresh is deferred to modal exit instead of the
+// same-page keep.
+@property (nonatomic, assign) UIUserInterfaceStyle appearanceLastWindowStyle;
+@property (nonatomic, assign) BOOL appearanceTraitChangedWhileModal;
+// v1.33 re-issue (iOS 26 video 2026-12-15): light->dark
+// settled, dark->light flipped back dark while scrolling.
+// The dark verdict gate was far easier to pass than the
+// light gate (darkFrac alone), so delayed rechecks /
+// identity-hop refreshes sampling colourful cards mid-
+// scroll re-flipped dark and the strict light gate never
+// recovered. For a finite window after a trait change
+// the new window style is authoritative unless the page
+// background is strongly opposite (light playlist page
+// in dark mode / dark artwork page in light mode).
+@property (nonatomic, assign) CFAbsoluteTime appearanceTraitRefreshUntil;
+// v1.33 re-issue (iOS 26, user 2026-12-15): the finite
+// 3.2s trait-refresh window was not enough - dark->light
+// still flipped repeatedly while scrolling (delayed
+// recheck probes deferred by scrolling landed after the
+// window expired and re-opened the immediate window on
+// card samples; scroll-view identity hops / will-appear
+// refreshes did the same), and only entering an album
+// page and coming back settled it. A trait change now
+// freezes the verdict at the NEW window style until a
+// genuine page navigation (tab switch or nav-depth
+// push/pop) - same-page scrolling, identity hops,
+// will-appear bursts and recheck probes can never flip
+// it. Genuine navigation ends the freeze and the normal
+// page-change judgement decides (light playlist page in
+// dark mode / dark album page in light mode preserved).
+// Unspecified style = freeze inactive.
+@property (nonatomic, assign) UIUserInterfaceStyle appearanceTraitFreezeStyle;
+@property (nonatomic, assign) NSInteger appearanceTraitFreezeNavDepth;
+@property (nonatomic, assign) NSInteger appearanceTraitFreezeSelectedIndex;
+@property (nonatomic, assign) CGFloat drawnTabPressFingerX;
+// v1.27 optimistic play/pause: the tap flips the icon at once so it
+// feels instant; the 1s timer / 0.5s refresh is the source of truth
+// and reconciles on the next sync. playPauseShowsPlaying is what the
+// button currently displays (YES = pause icon = playing).
+// hasOptimisticPlayPause marks a flip not yet confirmed by a sync;
+// optimisticPlayPauseTime is when it happened (grace window — see
+// refreshNowPlaying).
+@property (nonatomic, assign) BOOL playPauseShowsPlaying;
+@property (nonatomic, assign) BOOL hasOptimisticPlayPause;
+// v1.31 liquidglass21: loading-spinner play state (user request
+// 2026-12-14). Tap-to-play on a slow-loading song used to flip
+// to the pause icon optimistically, then the sync reverted it
+// to play while still buffering. Now tap-to-play (and swipe /
+// prev / next into a new track) enters a loading state: a
+// spinner replaces the icon on all three play buttons (Safari
+// capsule + drawn expanded + drawn pill, shared state) until
+// real playback is detected (rate > 0 AND elapsed advancing),
+// however long that takes. Tapping during loading pauses
+// directly and cancels the spinner.
+@property (nonatomic, assign) BOOL playLoading;
+@property (nonatomic, strong) NSDate *playLoadingSince;
+@property (nonatomic, assign) double playSyncLastElapsed;
+@property (nonatomic, strong) NSTimer *playLoadingPollTimer;
+// v1.31 liquidglass22: external track change / song tap also
+// loads. playIntentPlaying = playback is intended (tap-play,
+// swipe, transport, real playback seen, or a new track was
+// selected); cleared only by an explicit pause tap. A new
+// track identity (title|artist|album|duration) arriving while
+// not really playing enters the spinner at once instead of
+// showing the play icon and flipping to pause once audio
+// starts (user report 2026-12-14).
+@property (nonatomic, assign) BOOL playIntentPlaying;
+@property (nonatomic, copy) NSString *lastTrackIdentity;
+@property (nonatomic, strong) NSDate *optimisticPlayPauseTime;
 @property (nonatomic, copy) NSString *lastTrackTitle;
 // v10: last known interface orientation (portrait-only rule).
 @property (nonatomic, assign) BOOL lastKnownPortrait;
@@ -2075,13 +2508,216 @@ static NSString *CodaShortClassName(Class cls) {
 // transition only runs once per dismissal.
 @property (nonatomic, strong) NSArray<NSLayoutConstraint *> *barHostWindowConstraints;
 @property (nonatomic, assign) BOOL dismissalTransitionInFlight;
+@property (nonatomic, assign) NSUInteger dismissalShrinkGeneration;
 @property (nonatomic, assign) BOOL swipeUpHapticFired;
 @property (nonatomic, assign) BOOL slideNext; // pending slide direction: YES = next
 @property (nonatomic, assign) BOOL slidePending;
+@property (nonatomic, strong) NSDate *slidePendingSince; // when the swipe set slidePending (timeout)
+
+
+// v1.30 fully drawn scroll-collapse bar. drawnActive while the
+// drawn bar owns the bottom of the screen (scroll-collapse +
+// portrait); the native tab bar + accessory stay hidden through
+// the Safari maintain path the whole time. Geometry frames are
+// cached from the native chrome before hiding (derived fallback
+// per frame). The hidden accessory's exact alpha/interaction are
+// remembered so restore is exact.
+@property (nonatomic, assign) BOOL drawnActive;
+@property (nonatomic, assign) BOOL drawnCollapsed;
+@property (nonatomic, assign) BOOL drawnAnimating;
+@property (nonatomic, assign) CGFloat drawnMorphProgress;
+@property (nonatomic, assign) CGFloat drawnMorphVelocity;
+@property (nonatomic, assign) CGFloat drawnMorphTarget;
+// Direction-aware tab/capsule morph curve anchors. The left
+// button runs ahead of the player on collapse and mirrors on
+// expand; anchoring at the retarget point keeps a mid-flight
+// reversal continuous (no jump when direction flips).
+@property (nonatomic, assign) CGFloat drawnTabCurveAnchorProgress;
+@property (nonatomic, assign) CGFloat drawnTabCurveAnchorValue;
+@property (nonatomic, assign) CGFloat drawnTransportCurveAnchorValue;
+@property (nonatomic, assign) CFTimeInterval drawnMorphLastTimestamp;
+@property (nonatomic, assign) BOOL drawnModalSuspended;
+// Window-level player pan/tap (drawn12): Safari's capsule
+// gestures live on the window and stay responsive through a
+// modal dismissal; the drawn player's view-level gestures
+// did not (user report 2026-12-14: after closing Now
+// Playing in scroll-collapse mode, swiping the player was
+// dead for a while; Safari style was fine). Same pattern:
+// one pan+tap pair per live window, delegate-gated by
+// location to the visible player rect.
+@property (nonatomic, strong) NSMutableSet<UIPanGestureRecognizer *> *drawnWindowPans;
+@property (nonatomic, strong) NSMutableSet<UITapGestureRecognizer *> *drawnWindowTaps;
+@property (nonatomic, assign) CFAbsoluteTime drawnModalResumeTime;
+@property (nonatomic, assign) CGFloat drawnAnchorOffset;
+@property (nonatomic, assign) CGFloat drawnLastOffset;
+@property (nonatomic, assign) NSInteger drawnLastSelected;
+// Capsule-tap / tab-switch expand suppression (user
+// requirements 2026-12-14): momentum/inertia already in
+// motion when the user expands must not re-collapse the
+// bar, but a finger actively sliding/dragging may collapse
+// it directly, even in the same continuous drag, and even
+// when the finger catches the page mid-momentum. While
+// suppressed with no finger contact, the anchor tracks the
+// momentum offset; once a finger catches the page the
+// anchor freezes at the catch offset and collapse is
+// measured from it exactly like the normal rule.
+@property (nonatomic, assign) BOOL drawnCollapseSuppressed;
+@property (nonatomic, assign) CGFloat drawnSuppressArmOffset;
+@property (nonatomic, assign) BOOL drawnSuppressHoldLogged;
+@property (nonatomic, assign) BOOL drawnSuppressCatchActive;
+@property (nonatomic, strong) CADisplayLink *drawnDisplayLink;
+@property (nonatomic, strong) CodaPassthroughView *drawnHost;
+@property (nonatomic, strong) UIVisualEffectView *drawnExpandedPlayer;
+@property (nonatomic, weak) UIView *drawnExpandedContent;
+@property (nonatomic, weak) UIImageView *drawnExpandedCover;
+@property (nonatomic, weak) CodaMarqueeLabel *drawnExpandedTitle;
+@property (nonatomic, weak) CodaMarqueeLabel *drawnExpandedSubtitle;
+@property (nonatomic, weak) UIButton *drawnPrevButton;
+@property (nonatomic, weak) UIButton *drawnExpandedPlayButton;
+@property (nonatomic, weak) UIButton *drawnNextButton;
+@property (nonatomic, weak) NSLayoutConstraint *drawnPrevWidthConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *drawnTextsTrailingConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *drawnExpandedPlayTrailingConstraint;
+@property (nonatomic, weak) NSLayoutConstraint *drawnNextWidthConstraint;
+@property (nonatomic, weak) NSLayoutConstraint *drawnNextTrailingConstraint;
+@property (nonatomic, strong) UIVisualEffectView *drawnTabGlass;
+@property (nonatomic, weak) UIVisualEffectView *drawnTabHighlight;
+@property (nonatomic, assign) BOOL drawnTabDragging;
+@property (nonatomic, assign) BOOL drawnTabDragLifted;
+@property (nonatomic, assign) BOOL drawnTabDragSettling;
+@property (nonatomic, assign) CGFloat drawnTabDragGrabOffset;
+@property (nonatomic, assign) NSInteger drawnTabDragGeneration;
+@property (nonatomic, assign) NSInteger drawnTabDragNearest;
+@property (nonatomic, weak) UIPanGestureRecognizer *drawnTabDragPan;
+// v1.31 liquidglass6 jelly physics for the dragged pill:
+// spring centre follow, velocity squash, lift bounce.
+@property (nonatomic, strong) CADisplayLink *drawnTabJellyLink;
+@property (nonatomic, assign) CGFloat drawnTabJellyCenterX;
+@property (nonatomic, assign) CGFloat drawnTabJellyVelocity;
+@property (nonatomic, assign) CGFloat drawnTabJellyTargetX;
+@property (nonatomic, assign) CGFloat drawnTabJellySquash;
+@property (nonatomic, assign) CGFloat drawnTabJellySquashVelocity;
+@property (nonatomic, assign) CGFloat drawnTabJellyLift;
+@property (nonatomic, assign) CGFloat drawnTabJellyLiftVelocity;
+@property (nonatomic, assign) NSInteger drawnTabJellySettleIndex;
+@property (nonatomic, assign) NSInteger drawnTabJellySettleGeneration;
+@property (nonatomic, assign) CFTimeInterval drawnTabJellyLastTime;
+@property (nonatomic, assign) NSInteger drawnTabPressToken;
+@property (nonatomic, weak) CAGradientLayer *drawnTabHighlightGloss;
+// v1.31 liquidglass7: half-strength frost blur subview
+// inside the highlight (alpha 0.5 at rest, 0 while
+// dragging) + flag for icons/labels lifted above pill.
+@property (nonatomic, weak) UIVisualEffectView *drawnTabHighlightFrost;
+// v1.31 liquidglass8 drag liquid edge, strengthened in
+// liquidglass12 (user rejected native-glass build,
+// reverted to 8, then: no shadow under the pill while
+// dragging + visible edge refraction, one whole liquid
+// piece): gradient rim (bright specular top/bottom),
+// chromatic fringe pair, top bevel highlight, bottom
+// refraction band, bottom inner shade. NO drop shadow.
+// Opacities follow the jelly lift value in the tick.
+@property (nonatomic, weak) CAGradientLayer *drawnTabHighlightRim;
+@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightRimMask;
+@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightFringeL;
+@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightFringeR;
+@property (nonatomic, weak) CAGradientLayer *drawnTabHighlightBottomShade;
+@property (nonatomic, weak) CAGradientLayer *drawnTabHighlightTopBevel;
+@property (nonatomic, weak) CAGradientLayer *drawnTabHighlightBottomRefraction;
+@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightInnerBevel;
+// liquidglass12 lens detail (user): refraction is a BAND
+// ~8pt wide INSIDE the pill perimeter, not a border
+// line; tab-bar horizontal edges inside the frame read
+// slightly narrower (compression lines inset from the
+// pill top/bottom); icon+label under the pill magnify
+// ~1.08x. Hard rim line softened accordingly.
+@property (nonatomic, weak) CAGradientLayer *drawnTabHighlightBand;
+@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightBandMask;
+@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightEdgeDark;
+@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightEdgeLight;
+@property (nonatomic, assign) BOOL drawnTabIconsLifted;
+// v2.4 privatelens test: private _UILiquidLensView probe +
+// lift-only lens for the scroll-collapse expanded tab bar.
+// Rest state, Safari/original styles, landscape, widget,
+// lyrics and autoplay are untouched; any probe/signature
+// failure falls back to the v2.3 hand-drawn pill above.
+@property (nonatomic, assign) BOOL drawnLensProbed;
+@property (nonatomic, assign) BOOL drawnLensAvailable;
+@property (nonatomic, assign) BOOL drawnLensActive;
+@property (nonatomic, copy) NSString *drawnLensProbeSummary;
+@property (nonatomic, strong) UIView *drawnLensView;
+@property (nonatomic, strong) UIView *drawnLensContent;
+@property (nonatomic, strong) UIView *drawnLensIdle;
+@property (nonatomic, strong) CAShapeLayer *drawnLensIdleMask;
+@property (nonatomic, strong) NSMutableArray<UIImageView *> *drawnLensContentIcons;
+@property (nonatomic, strong) NSMutableArray<UILabel *> *drawnLensContentLabels;
+@property (nonatomic, strong) NSMutableArray<UIImageView *> *drawnLensIdleIcons;
+@property (nonatomic, strong) NSMutableArray<UILabel *> *drawnLensIdleLabels;
+@property (nonatomic, assign) UIUserInterfaceStyle drawnAppearanceStyle;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *drawnTabButtons;
+@property (nonatomic, strong) NSMutableArray<UIImageView *> *drawnTabIcons;
+@property (nonatomic, strong) NSMutableArray<UILabel *> *drawnTabLabels;
+@property (nonatomic, strong) UIVisualEffectView *drawnCapsule;
+@property (nonatomic, weak) UIButton *drawnCapsuleButton;
+@property (nonatomic, weak) UIImageView *drawnCapsuleIcon;
+@property (nonatomic, strong) UIVisualEffectView *drawnPill;
+@property (nonatomic, weak) UIView *drawnPillContent;
+@property (nonatomic, weak) UIImageView *drawnPillCover;
+@property (nonatomic, weak) CodaMarqueeLabel *drawnPillTitle;
+@property (nonatomic, weak) CodaMarqueeLabel *drawnPillSubtitle;
+@property (nonatomic, weak) UIButton *drawnPillPlayButton;
+@property (nonatomic, assign) CGRect drawnPlayerFrame;
+@property (nonatomic, assign) CGRect drawnTabFrame;
+@property (nonatomic, assign) CGRect drawnCapsuleFrame;
+@property (nonatomic, assign) CGRect drawnPillFrame;
+@property (nonatomic, assign) CGSize drawnGeometryWindowSize;
+@property (nonatomic, strong) UIView *drawnHiddenAccessory;
+@property (nonatomic, assign) CGFloat drawnHiddenAccessoryAlpha;
+@property (nonatomic, assign) BOOL drawnHiddenAccessoryInteraction;
+@property (nonatomic, assign) BOOL drawnAccessoryHiddenByUs;
+@property (nonatomic, weak) UIScrollView *drawnScrollView;
+@property (nonatomic, weak) UIScrollView *drawnPendingScrollView;
+@property (nonatomic, assign) BOOL drawnPendingScrollKnown;
+@property (nonatomic, assign) NSInteger drawnPendingScrollCount;
+@property (nonatomic, assign) CFAbsoluteTime drawnLastForegroundPreserveTime;
+@property (nonatomic, copy) NSString *drawnLastFailure;
 
 + (instancetype)sharedManager;
 - (void)installIfNeeded;
 - (void)applyCurrentStyle;
+// v1.30 fully drawn scroll-collapse (defined below).
+- (void)applyDrawnStyle;
+- (void)maintainDrawnBar;
+- (void)teardownDrawnStyleWithReason:(NSString *)reason;
+- (void)removeAllPluginHostsForLandscape:(NSString *)reason;
+- (void)removeAllPluginHostsForLandscape:(NSString *)reason force:(BOOL)force;
+- (BOOL)deviceIsLandscape;
+- (void)drawnStopDisplayLink;
+// v2.4 privatelens (defined with the drawn tab drag code).
+- (void)drawnLensProbeIfNeeded;
+- (void)drawnLensCleanupWithReason:(NSString *)reason;
+- (void)restoreHiddenBottomViews;
+- (void)drawnForegroundReturn;
+- (void)refreshNowPlaying;
+- (void)refreshDrawnNowPlaying;
+- (void)applyPlayButtonState;
+- (void)setPlayLoading:(BOOL)loading reason:(NSString *)reason;
+- (void)notePlaybackSyncRatePlaying:(BOOL)ratePlaying
+                            playing:(BOOL)playing
+                            elapsed:(NSNumber *)elapsedNum
+                       titleChanged:(BOOL)titleChanged
+                           identity:(NSString *)identity;
+- (void)drawnHideAccessoryWithTabs:(UITabBarController *)tabs;
+- (void)drawnRefreshZOrder;
+- (void)safariUpdateAppearance;
+- (void)drawnUpdateAppearance;
+- (void)updateSharedBarAppearance;
+- (void)applySafariAppearanceStyle:(UIUserInterfaceStyle)style detail:(NSString *)detail;
+- (void)applyDrawnAppearanceStyle:(UIUserInterfaceStyle)style detail:(NSString *)detail;
+- (void)appearanceResumeBurst;
+- (void)appearancePageChangeRefresh:(NSString *)reason;
+- (void)scheduleAppearanceDelayedRecheck:(NSString *)reason;
+- (NSInteger)appearanceCurrentNavDepth;
+- (void)cancelDismissalShrinkForInteraction:(NSString *)reason;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
 // v1.26 (eighth pass, diagnostic only) forward declarations
@@ -2113,14 +2749,10 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)findGraphicsViewInView:(UIView *)view inWindow:(UIWindow *)window;
 // v1.27 fix #17: move the accessory to the capsule + window-wide
 // graphics-view search + the positioned-accessory test.
-// OVERLAP variant (v1.27): the move is dead (SwiftUI ignores a
-// touch on a transformed view), so the accessory is no longer
-// moved — it is clipped to the capsule rect at its real position
-// and the ROW moves up to overlap it (updateSafariRowOverlap).
 - (UIView *)findGraphicsViewInWindow:(UIWindow *)window;
-- (BOOL)clipAccessoryToCapsule;
-- (void)updateSafariRowOverlap;
+- (BOOL)positionAccessoryAtCapsule;
 - (BOOL)isPositionedAccessoryView:(UIView *)view;
+- (BOOL)isTabBarContainerChromeView:(UIView *)view;
 - (void)ensureCapsuleWindowRecognizers;
 - (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap;
 - (BOOL)isNowPlayingOpen;
@@ -2128,6 +2760,7 @@ static NSString *CodaShortClassName(Class cls) {
 // cover (vs a sheet/alert, which must still cover the bar)?
 - (BOOL)isNowPlayingCoverPresentedInWindow:(UIWindow *)window;
 - (UIViewController *)topmostPresentedViewControllerInWindow:(UIWindow *)window;
+- (void)dismissNowPlayingCoverIfNeeded;
 // v1.27 crash fix #2: breadcrumbs — one ring-log line that bypasses
 // the log switch (so a previous run's last action survives even
 // when the switch was off), and the two NSUserDefaults writers.
@@ -2135,8 +2768,30 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)writePlayerCallBreadcrumbWithAction:(NSInteger)action service:(id)svc;
 - (void)writeAccessoryBreadcrumb:(UIView *)view;
 - (void)setDiagLogEnabled:(BOOL)enabled;
+- (void)setBarLyricsEnabled:(BOOL)enabled;
+- (void)setAutoPlayMode:(NSInteger)mode;
+- (void)setExploreTopSearchEnabled:(BOOL)enabled;
+- (BOOL)focusExploreSearchField:(NSString *)source;
+- (void)scheduleAutoPlayForEntry:(NSString *)reason;
+- (void)handlePlayPauseTapWithSource:(NSString *)source;
+- (void)noteNowPlayingInfoWrite:(NSDictionary *)info;
+- (void)resolveBarMetadataFromInfo:(NSDictionary *)info
+                             title:(NSString **)outTitle
+                            artist:(NSString **)outArtist
+                             album:(NSString **)outAlbum;
+- (NSString *)subtitleForArtist:(NSString *)artist album:(NSString *)album;
+- (NSString *)barSongIdentityForInfo:(NSDictionary *)info
+                        displayTitle:(NSString *)displayTitle
+                              artist:(NSString *)artist
+                               album:(NSString *)album
+                           songTitle:(NSString **)outSongTitle;
+- (NSString *)barSubtitleForDisplayTitle:(NSString *)title
+                                  artist:(NSString *)artist
+                                   album:(NSString *)album;
+- (void)noteBarDisplayTitle:(NSString *)title songIdentity:(NSString *)identity;
 // TRACE BUILD (v1.27 trace): start/stop the showNowPlaying sampler
 // and run the report-only symbol scan once. Additive only.
+- (void)drawnDisplayLinkTick:(CADisplayLink *)link;
 - (void)traceStart;
 - (void)traceStop;
 - (void)traceShowNowPlayingTick;
@@ -2150,6 +2805,7 @@ static NSString *CodaShortClassName(Class cls) {
     logged:(NSInteger *)logged walked:(NSInteger *)walked;
 - (void)diagLogAccessorySearchAcrossWindows;
 - (void)diagLogScrollHeartbeat;
+- (BOOL)modalCoveringBar; // perf: presented sheet covers bar; skip sweeps
 - (void)installForegroundObserver;
 - (UIScrollView *)mainScrollViewForSelectedTab;
 - (UIScrollView *)mainScrollViewInView:(UIView *)view remaining:(NSInteger *)remaining;
@@ -2169,8 +2825,8 @@ static NSString *CodaShortClassName(Class cls) {
 /// The plugin's own settings page, opened from the "x插件" entry in
 /// Coda's Settings page (pushed onto the Settings navigation stack).
 /// It mirrors the fork's Settings > 杂项 > 底栏样式
-/// section exactly: title "CodaTweak v1.27" (v1.27: this build
-/// renames it from v1.26 so the installed version is visible), a segmented picker
+/// section exactly: title "CodaTweak v1.28" (v1.28: this build
+/// renames it from v1.27 so the installed version is visible), a segmented picker
 /// 原始版本 / 滚动收缩 / Safari 风格, and the caption
 /// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌".
 /// The section header above the picker stays "底栏样式" — only the
@@ -2182,19 +2838,246 @@ static NSString *CodaShortClassName(Class cls) {
 /// A dylib cannot insert a row into the app's SwiftUI settings list,
 /// so this is a separate UIKit page — the closest "inside Coda's
 /// Settings" entry point.
+/// Stops NSURLSession at a redirect response so the
+/// 检查更新 github.com endpoint can read the release tag
+/// from the Location header instead of following it.
+@interface CodaUpdateRedirectDelegate : NSObject <NSURLSessionTaskDelegate>
+@end
+
+@implementation CodaUpdateRedirectDelegate
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(nil);
+}
+@end
+
+@interface CodaAutoPlayModeViewController : UITableViewController
+@end
+
+@implementation CodaAutoPlayModeViewController
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (!self) return nil;
+    self.title = @"自动播放";
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    [self.tableView registerClass:[UITableViewCell class]
+           forCellReuseIdentifier:@"CodaAutoPlayOptionCell"];
+    self.tableView.rowHeight = 54;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 3; }
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"首次进入自动播放：杀掉软件重新打开那一次自动播放，切后台回来不算。\n每次打开自动播放：杀掉重开、切后台回来，都会自动播放。";
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaAutoPlayOptionCell"
+                                                            forIndexPath:indexPath];
+    NSArray<NSString *> *options = @[@"关闭", @"首次进入自动播放", @"每次打开自动播放"];
+    cell.textLabel.text = options[(NSUInteger)indexPath.row];
+    cell.accessoryType = ([[CodaTweakManager sharedManager] autoPlayMode] == indexPath.row)
+        ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    [[CodaTweakManager sharedManager] setAutoPlayMode:indexPath.row];
+    [tableView reloadData];
+    [self.navigationController popViewControllerAnimated:YES];
+}
+@end
+
+// v2.0 test: merged widget bridge. Shared App Group keys:
+// widgetLogEnabled (default OFF), widgetBackgroundMode
+// 0=跟随系统(默认) 1=深色模式 2=浅色模式 3=融色模式(v2.1 test).
+extern void CWBReloadWidgetTimelines(void);
+static NSString *const kWidgetGroupID = @"group.a4cb01159be1f588.1";
+
+
+// iOS 26 / other-certificate fix: the App Group id above is the
+// owner's signing group. Other users' signing tools rewrite the
+// application-groups entitlement to THEIR group, so hardcoding this
+// id left bridge and appex with no shared container (widget stuck
+// on the white music.note placeholder, tap = paused Link open).
+// SecTask entitlement APIs are macOS-only in the SDK, so discover
+// the group from the embedded provisioning profile instead (host
+// app bundle; appex reads the same host profile): prefer the
+// hardcoded id when entitled (owner unchanged), else the first
+// entitled group.* id, else the hardcoded fallback.
+// SideStore/AltStore test: AltSign provisions the App Group declared
+// in the IPA binaries' entitlements and writes the ACTUAL group id
+// (declared id + ".TEAMID") into Info.plist ALTAppGroups (host app
+// and appex both). That is authoritative when present, so it wins
+// over the provisioning profile, which wins over the hardcoded id.
+static NSString *cwbGroupSource=@"fallback";
+static NSString *CWBResolvedGroupID(NSString *fallback){
+ static NSString *resolved=nil; static dispatch_once_t once;
+ dispatch_once(&once,^{ resolved=fallback; @try{
+  id alt=[NSBundle mainBundle].infoDictionary[@"ALTAppGroups"];
+  NSArray *altGroups=[alt isKindOfClass:[NSArray class]]?alt:([alt isKindOfClass:[NSString class]]?@[alt]:nil);
+  for(id g in altGroups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; cwbGroupSource=@"alt"; return; } }
+  NSString *bundlePath=[NSBundle mainBundle].bundlePath;
+  NSArray<NSString *> *candidates=@[
+   [bundlePath stringByAppendingPathComponent:@"embedded.mobileprovision"],
+   [[[bundlePath stringByDeletingLastPathComponent] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"embedded.mobileprovision"]];
+  for(NSString *path in candidates){
+   NSData *raw=[NSData dataWithContentsOfFile:path]; if(!raw.length) continue;
+   NSRange start=[raw rangeOfData:[@"<?xml" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:NSMakeRange(0,raw.length)];
+   NSRange end=[raw rangeOfData:[@"</plist>" dataUsingEncoding:NSUTF8StringEncoding] options:NSDataSearchBackwards range:NSMakeRange(0,raw.length)];
+   if(start.location==NSNotFound || end.location==NSNotFound) continue;
+   NSData *plist=[raw subdataWithRange:NSMakeRange(start.location,end.location+end.length-start.location)];
+   id root=[NSPropertyListSerialization propertyListWithData:plist options:0 format:nil error:nil];
+   NSArray *groups=nil;
+   if([root isKindOfClass:[NSDictionary class]]) groups=root[@"Entitlements"][@"com.apple.security.application-groups"];
+   if([groups isKindOfClass:[NSArray class]] && groups.count){
+    if([groups containsObject:fallback]){ cwbGroupSource=@"profile"; }
+    else {
+     for(id g in groups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; cwbGroupSource=@"profile"; break; } }
+    }
+    break;
+   }
+  }
+ } @catch(id e){} });
+ return resolved;
+}
+static NSString *CodaWidgetGroupID(void){ return CWBResolvedGroupID(kWidgetGroupID); }
+__attribute__((unused)) static NSString *CodaWidgetGroupSource(void){ (void)CodaWidgetGroupID(); return cwbGroupSource; }
+static NSUserDefaults *CodaWidgetDefaults(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; [d registerDefaults:@{@"widgetSpinMode":@2,@"widgetMediumSpinMode":@0,@"widgetBackgroundMode":@3,@"widgetLyricsEnabled":@NO,@"widgetMediumSquareCover":@YES}]; return d; } // v2.3 reissue defaults: 小号转动常规, 中号转动关闭, 中号方形封面开, 小组件背景融色, 小组件歌词关; saved choices win over registered defaults
+static BOOL CodaWidgetLyricsEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLyricsEnabled"]; return v ? [v boolValue] : NO; } // v2.2 test default OFF
+static BOOL CodaWidgetLogEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLogEnabled"]; return v ? [v boolValue] : NO; }
+static NSInteger CodaWidgetBackgroundMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetBackgroundMode"]; if(!v) return 3; return MIN(MAX([v integerValue],0),3); } // default 融色模式
+// v2.2 test rename only, speeds/stored values unchanged: 0=关闭 2=常规(默认,原慢速 48/58s) 1=稍快(原常规 24/29s). Display order 关闭-常规-稍快 maps rows 0,1,2 -> stored 0,2,1 so saved choices keep their speed.
+static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetSpinMode"]; if(!v) return 2; return MIN(MAX([v integerValue],0),2); }
+// v2.3: 小号/中号转动分开,各自 key 各自读取,互不影响。
+// widgetSpinMode=小号(默认常规,保留旧保存值);
+// widgetMediumSpinMode=中号(默认关闭)。中号未设置时不再跟随
+// 小号/旧值,直接默认关闭;已保存的中号选择优先,不被覆盖。
+static NSInteger CodaWidgetMediumSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetMediumSpinMode"]; if(!v) return 0; return MIN(MAX([v integerValue],0),2); }
+static void CodaWidgetMaterializeMediumSpinMode(void){ NSUserDefaults *d=CodaWidgetDefaults(); if(![d objectForKey:@"widgetMediumSpinMode"]){ [d setInteger:0 forKey:@"widgetMediumSpinMode"]; [d synchronize]; } }
+// 中号方形封面默认开;已保存的开关选择优先。
+static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetMediumSquareCover"]; return v ? [v boolValue] : YES; }
+
+@interface CodaWidgetBackgroundViewController : UITableViewController
+@end
+@implementation CodaWidgetBackgroundViewController
+- (instancetype)init { self=[super initWithStyle:UITableViewStyleInsetGrouped]; if(!self) return nil; self.title=@"小组件背景"; return self; }
+- (void)viewDidLoad { [super viewDidLoad]; [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetBackgroundOptionCell"]; self.tableView.rowHeight=54; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 1; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return 4; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetBackgroundOptionCell" forIndexPath:ip];
+    cell.textLabel.text=@[@"跟随系统",@"深色模式",@"浅色模式",@"融色模式"][(NSUInteger)ip.row];
+    cell.accessoryType=(CodaWidgetBackgroundMode()==ip.row)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
+    return cell;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [t deselectRowAtIndexPath:ip animated:YES];
+    NSUserDefaults *d=CodaWidgetDefaults(); [d setInteger:ip.row forKey:@"widgetBackgroundMode"]; [d synchronize];
+    CWBReloadWidgetTimelines();
+    [t reloadData];
+    [self.navigationController popViewControllerAnimated:YES];
+}
+@end
+
+@interface CodaWidgetSpinSubtitleCell : UITableViewCell
+@end
+@implementation CodaWidgetSpinSubtitleCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier { return [super initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:reuseIdentifier]; }
+@end
+
+@interface CodaWidgetSpinViewController : UITableViewController
+@end
+@implementation CodaWidgetSpinViewController
+- (instancetype)init { self=[super initWithStyle:UITableViewStyleInsetGrouped]; if(!self) return nil; self.title=@"播放转动"; return self; }
+- (void)viewDidLoad { [super viewDidLoad]; CodaWidgetMaterializeMediumSpinMode(); [self.tableView registerClass:[CodaWidgetSpinSubtitleCell class] forCellReuseIdentifier:@"CodaWidgetSpinOptionCell"]; [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetSquareCoverCell"]; self.tableView.rowHeight=54; }
+// v2.3 test: section0=小号组件三项(不动), section1=中号组件三项,
+// 中号选关闭时 section2 出现「中号组件方形封面」开关。
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return CodaWidgetMediumSpinMode()==0 ? 3 : 2; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return sec==2 ? 1 : 3; }
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)sec { return sec==0 ? @"小号组件" : sec==1 ? @"中号组件" : nil; }
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)ip { return (ip.section<2 && ip.row==2) ? 72 : 54; }
+- (void)squareCoverSwitchChanged:(UISwitch *)sender {
+    NSUserDefaults *d=CodaWidgetDefaults(); [d setBool:sender.isOn forKey:@"widgetMediumSquareCover"]; [d synchronize];
+    CWBReloadWidgetTimelines();
+}
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
+    if (ip.section==2) {
+        UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetSquareCoverCell" forIndexPath:ip];
+        cell.textLabel.text=@"中号组件方形封面";
+        cell.selectionStyle=UITableViewCellSelectionStyleNone;
+        UISwitch *sw=[[UISwitch alloc] init];
+        sw.on=CodaWidgetMediumSquareCover();
+        [sw addTarget:self action:@selector(squareCoverSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView=sw;
+        return cell;
+    }
+    UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetSpinOptionCell" forIndexPath:ip];
+    cell.accessoryView=nil;
+    cell.textLabel.text=@[@"关闭",@"常规",@"稍快"][(NSUInteger)ip.row];
+    cell.detailTextLabel.text=(ip.row==2)?@"小组件帧率限制，可能看起来有掉帧感":nil;
+    cell.detailTextLabel.font=[UIFont systemFontOfSize:13];
+    cell.detailTextLabel.textColor=[UIColor secondaryLabelColor];
+    NSInteger stored=(NSInteger[]){0,2,1}[ip.row];
+    NSInteger current=(ip.section==0)?CodaWidgetSpinMode():CodaWidgetMediumSpinMode();
+    cell.accessoryType=(current==stored)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
+    return cell;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [t deselectRowAtIndexPath:ip animated:YES];
+    if (ip.section>1) return;
+    if (ip.section==0) CodaWidgetMaterializeMediumSpinMode(); // 改小号前先冻结中号旧值,兜底
+    NSUserDefaults *d=CodaWidgetDefaults();
+    [d setInteger:(NSInteger[]){0,2,1}[ip.row] forKey:(ip.section==0?@"widgetSpinMode":@"widgetMediumSpinMode")];
+    [d synchronize];
+    CWBReloadWidgetTimelines();
+    [t reloadData];
+    // Stay on page: two groups + conditional switch are set together.
+}
+@end
+
+// v2.0 test fix: the 小组件背景 row needs UITableViewCellStyleValue1
+// (title + right detail + chevron), like the 自动播放 row. Registering
+// plain UITableViewCell for its id made dequeue...forIndexPath: return a
+// Default-style cell with no detailTextLabel; the old code then discarded
+// that dequeued cell and returned a hand-built Value1 cell instead. The
+// table displayed the blank dequeued cell (no text/detail/chevron, and
+// willDisplayCell's rounded card background landed on the other cell, so
+// the section's top corners were square). Registering this subclass makes
+// the dequeued cell itself Value1, so the returned cell is the dequeued
+// cell, exactly as every working row behaves.
+@interface CodaWidgetValue1Cell : UITableViewCell
+@end
+@implementation CodaWidgetValue1Cell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    return [super initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:reuseIdentifier];
+}
+@end
+
 @interface CodaPluginSettingsViewController : UITableViewController
 @property (nonatomic, strong) UISegmentedControl *styleSegmentedControl;
 // v1.26 (thirteenth pass): while YES, the "复制到剪贴板" row shows
 // "已复制" (restored to "复制到剪贴板" ~1.5s later).
 @property (nonatomic, assign) BOOL copyFeedbackShown;
+// 检查更新 row (below the repository row): in-flight guard
+// plus transient feedback text (正在检查… / 已是最新版本 /
+// 检查失败，请稍后再试); nil shows the plain 检查更新 title.
+@property (nonatomic, assign) BOOL updateCheckInFlight;
+@property (nonatomic, copy) NSString *updateFeedbackText;
+@property (nonatomic, assign) BOOL widgetCopyFeedbackShown;
+@property (nonatomic, assign) BOOL widgetClearFeedbackShown;
 @end
 
 @implementation CodaPluginSettingsViewController
 
 - (instancetype)init {
-    self = [super initWithStyle:UITableViewStyleGrouped];
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.27";
+    self.title = @"CodaTweak v2.4";
     return self;
 }
 
@@ -2207,19 +3090,102 @@ static NSString *CodaShortClassName(Class cls) {
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagSwitchCell"];
     // v1.26 (repo link): the plugin-repo link row at the very bottom.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaUpdateCheckCell"];
+    [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetBackgroundCell"];
+    [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetSpinCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogSwitchCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLyricsSwitchCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogClearCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogCopyCell"];
+    // Settings UI matched to Coda's native grouped settings:
+    // light-grey page, large-radius cards, hairline separators
+    // inset to the card content, generous row heights. Dynamic
+    // system colours keep dark mode correct automatically.
+    self.tableView.separatorInset = UIEdgeInsetsMake(0, 20, 0, 20);
+    self.tableView.rowHeight = 54;
+    if (@available(iOS 15.0, *)) {
+        self.tableView.sectionHeaderTopPadding = 18;
+    }
 }
+
+/// Large-radius card background for a cell, rounding only the
+/// outer corners of each section (first row top, last row
+/// bottom), like Coda's native grouped cards.
+- (void)tableView:(UITableView *)tableView
+  willDisplayCell:(UITableViewCell *)cell
+forRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSInteger rows = [tableView numberOfRowsInSection:indexPath.section];
+    CACornerMask corners = 0;
+    if (indexPath.row == 0) corners |= kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    if (indexPath.row == rows - 1) corners |= kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 24;
+    card.layer.maskedCorners = corners;
+    card.layer.masksToBounds = YES;
+    cell.backgroundView = card;
+    UIView *selected = [[UIView alloc] init];
+    selected.backgroundColor = [UIColor tertiarySystemFillColor];
+    selected.layer.cornerRadius = 24;
+    selected.layer.maskedCorners = corners;
+    selected.layer.masksToBounds = YES;
+    cell.selectedBackgroundView = selected;
+    cell.backgroundColor = [UIColor clearColor];
+    cell.contentView.backgroundColor = [UIColor clearColor];
+    // NOTE: do not hide the last row's separator with a huge
+    // left separatorInset (e.g. 10000): on current iOS the
+    // default cell layout also offsets textLabel by that
+    // inset, pushing centred titles （复制到剪贴板 / 检查更新）
+    // offscreen and leaving blank rows. Inset-grouped style
+    // already omits the separator below a section's last row.
+    cell.separatorInset = UIEdgeInsetsMake(0, 20, 0, 20);
+    cell.layoutMargins = UIEdgeInsetsMake(0, 20, 0, 20);
+    cell.preservesSuperviewLayoutMargins = NO;
+}
+
+// Section headers/footers intentionally use the system
+// default views (titleForHeader/FooterInSection only),
+// exactly as before the rounded-corner change, so their
+// font sizes/weights are unchanged. A custom 13pt
+// header/footer shrank them (user correction 2026-12-14:
+// only the corner radius may change).
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self refreshSegmentedControl];
-    // v1.26 (eighth pass): the log is current when the page opens.
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+    // v2.0 test fix (user video 2026-12-17): returning from the
+    // 小组件背景 submenu ghosted rows (duplicated 小组件背景 /
+    // 诊断日志 titles stacked). Reloading five sections one by
+    // one inside viewWillAppear ran during the pop transition,
+    // so the table rebuilt cells mid-animation and snapshots
+    // overlapped. Refresh once, after the transition finishes
+    // (immediately when not animated), with a single reloadData.
+    if (!animated) {
+        [self.tableView reloadData];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    id<UIViewControllerTransitionCoordinator> coordinator = self.transitionCoordinator;
+    if (coordinator) {
+        [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || context.isCancelled) return;
+            [strongSelf refreshSegmentedControl];
+            [strongSelf.tableView reloadData];
+        }];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf.tableView reloadData];
+        });
+    }
 }
 
 - (void)refreshSegmentedControl {
     CodaTweakManager *manager = [CodaTweakManager sharedManager];
     NSString *current = [manager readStyle];
-    NSInteger index = 2; // Safari default
+    NSInteger index = 0; // 原始版本 default
     if ([current isEqualToString:kStyleOriginal]) index = 0;
     else if ([current isEqualToString:kStyleScrollCollapse]) index = 1;
     else index = 2;
@@ -2235,21 +3201,32 @@ static NSString *CodaShortClassName(Class cls) {
 
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 6; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     // v1.26 (thirteenth pass): section 1 is now 4 rows — log text,
     // log switch, clear, copy to clipboard.
-    // v1.26 (repo link): section 2 is the repo link row, the very
-    // bottom of the panel.
+    // v1.26 (repo link): section 2 is the repo link row plus
+    // the 检查更新 row below it, at the very bottom.
     if (section == 0) return 1;
-    if (section == 1) return 4;
-    return 1;
+    if (section == 1) return 3; // 自动播放 + 底栏歌词显示 + 探索按钮搜索开关
+    // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
+    // 出来了): log preview row exists only while the switch is
+    // ON. Off = switch/clear/copy only, no log content shown
+    // (launch breadcrumb lines included), on every re-entry.
+    if (section == 2) return 3; // 小组件背景 + 播放转动 + 小组件歌词显示
+    // User 2026-12-17: 插件仓库 / 检查更新 below 小组件, above 诊断日志.
+    if (section == 3) return 2; // 插件仓库 + 检查更新
+    if (section == 4)
+        return [[CodaTweakManager sharedManager] diagLogEnabled] ? 4 : 3;
+    // Bottom card: 小组件日志开关 / 清空小组件日志 / 复制小组件日志.
+    return 3;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"底栏样式";
-    if (section == 1) return @"诊断日志";
+    if (section == 2) return @"小组件";
+    if (section == 4) return @"诊断日志";
     return nil;
 }
 
@@ -2257,7 +3234,7 @@ static NSString *CodaShortClassName(Class cls) {
     if (section == 0) {
         return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
     }
-    if (section == 1) {
+    if (section == 4) {
         // v1.26 (thirteenth pass): footer mentions the switch and the
         // copy button, so the section explains itself.
         return @"切后台回来、点胶囊后，打开这里截图发给开发者。关掉“诊断日志”就不再记新日志；“复制到剪贴板”把全部日志复制到剪贴板。";
@@ -2266,8 +3243,65 @@ static NSString *CodaShortClassName(Class cls) {
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 1) {
+    if (indexPath.section == 2) {
         if (indexPath.row == 0) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetBackgroundCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"小组件背景";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            NSInteger mode = CodaWidgetBackgroundMode();
+            cell.detailTextLabel.text = mode == 1 ? @"深色模式" : mode == 2 ? @"浅色模式" : mode == 3 ? @"融色模式" : @"跟随系统";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.accessoryView = nil;
+            return cell;
+        }
+        if (indexPath.row == 1) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetSpinCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"播放转动";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            NSInteger mode = CodaWidgetSpinMode();
+            NSInteger mMode = CodaWidgetMediumSpinMode();
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"小 %@ · 中 %@",
+                mode == 0 ? @"关闭" : mode == 2 ? @"常规" : @"稍快",
+                mMode == 0 ? @"关闭" : mMode == 2 ? @"常规" : @"稍快"];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.accessoryView = nil;
+            return cell;
+        }
+        if (indexPath.row == 2) {
+            // v2.2 test: 小组件歌词显示 switch, default OFF. On =
+            // widget title line follows the lock-screen lyric line;
+            // off = true song name, exactly as formal.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLyricsSwitchCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"小组件歌词显示";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.detailTextLabel.text = nil;
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            UISwitch *sw = (UISwitch *)cell.accessoryView;
+            if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+                sw = [[UISwitch alloc] init];
+                cell.accessoryView = sw;
+            }
+            [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+            [sw addTarget:self action:@selector(widgetLyricsSwitchChanged:)
+         forControlEvents:UIControlEventValueChanged];
+            sw.on = CodaWidgetLyricsEnabled();
+            return cell;
+        }
+    }
+    if (indexPath.section == 4) {
+        // Row mapping: preview row only when log ON; when OFF
+        // rows shift up (0=switch, 1=clear, 2=copy).
+        NSInteger diagRow = [[CodaTweakManager sharedManager] diagLogEnabled]
+            ? indexPath.row : indexPath.row + 1;
+        if (diagRow == 0) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             UILabel *label = (UILabel *)[cell.contentView viewWithTag:9001];
@@ -2280,16 +3314,16 @@ static NSString *CodaShortClassName(Class cls) {
                 label.translatesAutoresizingMaskIntoConstraints = NO;
                 [cell.contentView addSubview:label];
                 [NSLayoutConstraint activateConstraints:@[
-                    [label.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-                    [label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-                    [label.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
-                    [label.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
+                    [label.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+                    [label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
+                    [label.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:12],
+                    [label.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-12],
                 ]];
             }
             label.text = [[CodaTweakManager sharedManager] diagLogText];
             return cell;
         }
-        if (indexPath.row == 1) {
+        if (diagRow == 1) {
             // v1.26 (thirteenth pass): diagnostic-log on/off switch.
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagSwitchCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -2303,7 +3337,7 @@ static NSString *CodaShortClassName(Class cls) {
             sw.on = [[CodaTweakManager sharedManager] diagLogEnabled];
             return cell;
         }
-        if (indexPath.row == 3) {
+        if (diagRow == 3) {
             // v1.26 (thirteenth pass): copy the whole log to the
             // clipboard. Title is exactly "复制到剪贴板"; it flips
             // to "已复制" for ~1.5s after a tap (copyFeedbackShown).
@@ -2312,6 +3346,8 @@ static NSString *CodaShortClassName(Class cls) {
             cell.textLabel.text = self.copyFeedbackShown ? @"已复制" : @"复制到剪贴板";
             cell.textLabel.textAlignment = NSTextAlignmentCenter;
             cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
             return cell;
         }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
@@ -2319,11 +3355,66 @@ static NSString *CodaShortClassName(Class cls) {
         cell.textLabel.text = @"清空诊断日志";
         cell.textLabel.textAlignment = NSTextAlignmentCenter;
         cell.textLabel.textColor = [UIColor systemRedColor];
+        cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
-    if (indexPath.section == 2) {
-        // v1.26 (repo link): the plugin-repo link row, at the very
-        // bottom of the panel, below the diagnostic-log section.
+    if (indexPath.section == 5) {
+        if (indexPath.row == 0) {
+            // 小组件日志开关, bottom card with clear/copy (user 2026-12-17).
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogSwitchCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"小组件日志";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            UISwitch *sw = (UISwitch *)cell.accessoryView;
+            if (!sw || ![sw isKindOfClass:[UISwitch class]]) { sw = [[UISwitch alloc] init]; cell.accessoryView = sw; }
+            [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+            [sw addTarget:self action:@selector(widgetLogSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+            sw.on = CodaWidgetLogEnabled();
+            return cell;
+        }
+        if (indexPath.row == 1) {
+            // 清空小组件日志, below 小组件日志开关.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogClearCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = self.widgetClearFeedbackShown ? @"已清空小组件日志" : @"清空小组件日志";
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemRedColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.accessoryView = nil;
+            return cell;
+        }
+        if (indexPath.row == 2) {
+            // 复制小组件日志, last row of the panel.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogCopyCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = self.widgetCopyFeedbackShown ? @"已复制小组件日志" : @"复制小组件日志";
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.accessoryView = nil;
+            return cell;
+        }
+    }
+    if (indexPath.section == 3) {
+        if (indexPath.row == 1) {
+            // 检查更新 row, below the repository row. Same look
+            // as the repository row (centered, blue text); the
+            // title flips to transient feedback while checking
+            // / when already latest / on failure.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaUpdateCheckCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = self.updateFeedbackText ?: @"检查更新";
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+            return cell;
+        }
+        // v1.26 (repo link): the plugin-repo link row, below the
+        // 小组件 section and above the diagnostic-log section.
         // Same look as the copy/clear rows (centered, blue text);
         // tapping opens the repo in Safari (see didSelectRow).
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaRepoLinkCell" forIndexPath:indexPath];
@@ -2331,6 +3422,71 @@ static NSString *CodaShortClassName(Class cls) {
         cell.textLabel.text = @"插件仓库：github.com/meizijiu-18/CodaTweak";
         cell.textLabel.textAlignment = NSTextAlignmentCenter;
         cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        return cell;
+    }
+    if (indexPath.section == 1) {
+        if (indexPath.row == 2) {
+            // v1.35 test: 探索按钮搜索开关 (default OFF).
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaExploreSearchSwitchCell"];
+            if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                                      reuseIdentifier:@"CodaExploreSearchSwitchCell"];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"探索按钮搜索开关";
+            cell.detailTextLabel.text = @"探索页已在顶部时，点击底部探索弹出搜索输入";
+            cell.detailTextLabel.numberOfLines = 0;
+            cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            UISwitch *sw = (UISwitch *)cell.accessoryView;
+            if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+                sw = [[UISwitch alloc] init];
+                cell.accessoryView = sw;
+            }
+            [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+            [sw addTarget:self action:@selector(exploreTopSearchSwitchChanged:)
+         forControlEvents:UIControlEventValueChanged];
+            sw.on = [[CodaTweakManager sharedManager] exploreTopSearchEnabled];
+            return cell;
+        }
+        if (indexPath.row == 0) {
+            // Test (autoplay mode): selection row -> push list
+            // 关闭 / 首次进入自动播放 / 每次打开自动播放.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaAutoPlayModeCell"];
+            if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
+                                                      reuseIdentifier:@"CodaAutoPlayModeCell"];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"自动播放";
+            NSInteger mode = [[CodaTweakManager sharedManager] autoPlayMode];
+            cell.detailTextLabel.text = mode == 2 ? @"每次打开自动播放"
+                                      : mode == 1 ? @"首次进入自动播放" : @"关闭";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.accessoryView = nil;
+            return cell;
+        }
+        // Row 1: 底栏歌词显示 (default OFF). Caption is the
+        // subtitle inside this row, under the title (user
+        // 2026-12-16), not a section footer below the card.
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaLyricsSwitchCell"];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                                  reuseIdentifier:@"CodaLyricsSwitchCell"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = @"底栏歌词显示";
+        cell.detailTextLabel.text = @"只有滚动收缩和 Safari 风格才能显示歌词";
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        UISwitch *sw = (UISwitch *)cell.accessoryView;
+        if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+            sw = [[UISwitch alloc] init];
+            cell.accessoryView = sw;
+        }
+        [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+        [sw addTarget:self action:@selector(barLyricsSwitchChanged:)
+     forControlEvents:UIControlEventValueChanged];
+        sw.on = [[CodaTweakManager sharedManager] barLyricsEnabled];
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
@@ -2346,10 +3502,10 @@ static NSString *CodaShortClassName(Class cls) {
     if (seg.superview != cell.contentView) {
         [cell.contentView addSubview:seg];
         [NSLayoutConstraint activateConstraints:@[
-            [seg.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-            [seg.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+            [seg.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+            [seg.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
             [seg.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-            [seg.heightAnchor constraintEqualToConstant:32],
+            [seg.heightAnchor constraintEqualToConstant:38],
         ]];
     }
     [self refreshSegmentedControl];
@@ -2357,32 +3513,85 @@ static NSString *CodaShortClassName(Class cls) {
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0) return 56;
-    if (indexPath.row == 0) return UITableViewAutomaticDimension;
-    return 44;
+    if (indexPath.section == 0 && indexPath.row == 0) return 70;
+    if (indexPath.section == 1 && indexPath.row == 1) return 88; // title + subtitle
+    if (indexPath.section == 1 && indexPath.row == 2) return 88; // title + subtitle
+    if (indexPath.section == 4 && indexPath.row == 0 &&
+        [[CodaTweakManager sharedManager] diagLogEnabled])
+        return UITableViewAutomaticDimension;
+    return 56;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 1 && indexPath.row == 0) return 300;
-    return 56;
+    if (indexPath.section == 4 && indexPath.row == 0 &&
+        [[CodaTweakManager sharedManager] diagLogEnabled]) return 300;
+    return 70;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 1 && indexPath.row == 0) {
+        CodaAutoPlayModeViewController *vc = [[CodaAutoPlayModeViewController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
     if (indexPath.section == 2 && indexPath.row == 0) {
+        CodaWidgetBackgroundViewController *vc = [[CodaWidgetBackgroundViewController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
+    if (indexPath.section == 2 && indexPath.row == 1) {
+        CodaWidgetSpinViewController *vc = [[CodaWidgetSpinViewController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
+    if (indexPath.section == 5 && indexPath.row == 1) {
+        NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:CodaWidgetGroupID()];
+        if (dir) [[NSFileManager defaultManager] removeItemAtURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] error:nil];
+        self.widgetClearFeedbackShown = YES;
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:5] withRowAnimation:UITableViewRowAnimationNone];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf; if (!strongSelf) return;
+            strongSelf.widgetClearFeedbackShown = NO;
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:5] withRowAnimation:UITableViewRowAnimationNone];
+        });
+        return;
+    }
+    if (indexPath.section == 5 && indexPath.row == 2) {
+        NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:CodaWidgetGroupID()];
+        NSString *log = dir ? [NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] encoding:NSUTF8StringEncoding error:nil] : nil;
+        [UIPasteboard generalPasteboard].string = log.length ? log : @"(小组件日志为空)";
+        self.widgetCopyFeedbackShown = YES;
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:5] withRowAnimation:UITableViewRowAnimationNone];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf; if (!strongSelf) return;
+            strongSelf.widgetCopyFeedbackShown = NO;
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:5] withRowAnimation:UITableViewRowAnimationNone];
+        });
+        return;
+    }
+    if (indexPath.section == 3 && indexPath.row == 0) {
         // v1.26 (repo link): open the plugin repo in Safari. No
         // in-app webview, no confirmation dialog, no long press.
         NSURL *url = [NSURL URLWithString:@"https://github.com/meizijiu-18/CodaTweak"];
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
         return;
     }
-    if (indexPath.section == 1 && indexPath.row == 2) {
+    if (indexPath.section == 3 && indexPath.row == 1) {
+        [self checkForUpdates];
+        return;
+    }
+    NSInteger diagRow = [[CodaTweakManager sharedManager] diagLogEnabled]
+        ? indexPath.row : indexPath.row + 1;
+    if (indexPath.section == 4 && diagRow == 2) {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
         [manager.diagLogLines removeAllObjects];
         [manager diagLog:@"LOG cleared by user"];
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
     }
-    if (indexPath.section == 1 && indexPath.row == 3) {
+    if (indexPath.section == 4 && diagRow == 3) {
         // v1.26 (thirteenth pass): copy the WHOLE log (all lines,
         // not just the last 40 shown) to the system clipboard.
         // No file, no share sheet, no mail. The row flips to
@@ -2393,21 +3602,321 @@ static NSString *CodaShortClassName(Class cls) {
         [[UIPasteboard generalPasteboard] setString:text];
         [manager diagLog:@"LOG copied to clipboard (%lu lines)", (unsigned long)manager.diagLogLines.count];
         self.copyFeedbackShown = YES;
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             strongSelf.copyFeedbackShown = NO;
-            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
         });
     }
+}
+
+#pragma mark - Check for updates
+
+/// Numeric version components from a string like
+/// "CodaTweak v1.30" or tag "v1.31.2": first digit run with
+/// dots, split into integers. Empty when no digits found.
+- (NSArray<NSNumber *> *)versionComponentsFromString:(NSString *)string {
+    if (!string.length) return @[];
+    NSUInteger start = NSNotFound;
+    for (NSUInteger i = 0; i < string.length; i++) {
+        unichar c = [string characterAtIndex:i];
+        if (c >= '0' && c <= '9') { start = i; break; }
+    }
+    if (start == NSNotFound) return @[];
+    NSUInteger end = start;
+    while (end < string.length) {
+        unichar c = [string characterAtIndex:end];
+        if (!((c >= '0' && c <= '9') || c == '.')) break;
+        end++;
+    }
+    NSString *numeric = [string substringWithRange:NSMakeRange(start, end - start)];
+    NSMutableArray<NSNumber *> *components = [NSMutableArray array];
+    for (NSString *part in [numeric componentsSeparatedByString:@"."]) {
+        if (part.length) [components addObject:@([part integerValue])];
+    }
+    return components;
+}
+
+/// YES when candidate is numerically newer than current
+/// (component-wise, missing components count as 0).
+- (BOOL)version:(NSArray<NSNumber *> *)candidate
+    isNewerThan:(NSArray<NSNumber *> *)current {
+    NSUInteger count = MAX(candidate.count, current.count);
+    for (NSUInteger i = 0; i < count; i++) {
+        NSInteger c = i < candidate.count ? candidate[i].integerValue : 0;
+        NSInteger v = i < current.count ? current[i].integerValue : 0;
+        if (c != v) return c > v;
+    }
+    return NO;
+}
+
+/// Show transient feedback in the 检查更新 row, reverting
+/// to the plain title after ~2s (unless superseded).
+- (void)showUpdateFeedback:(NSString *)text {
+    self.updateFeedbackText = text;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
+                  withRowAnimation:UITableViewRowAnimationNone];
+    if (!text) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (![strongSelf.updateFeedbackText isEqualToString:text]) return;
+        strongSelf.updateFeedbackText = nil;
+        [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
+                            withRowAnimation:UITableViewRowAnimationNone];
+    });
+}
+
+/// 检查更新: query the latest CodaTweak release through
+/// several endpoints, in order, until one succeeds:
+///   1. jsDelivr package metadata (versions[0].version)
+///   2. github.com releases/latest redirect Location header
+///   3. api.github.com releases/latest (tag_name)
+/// api.github.com is unreachable from some phone networks
+/// (device report 2026-12-14: 检查失败 on v1.29), so it is
+/// only the final fallback. The version is compared
+/// numerically with the current plugin version (parsed from
+/// the settings title, e.g. v1.30 / v1.29). Newer: open the
+/// release page in Safari. Equal/older: 已是最新版本. All
+/// endpoints failing: brief failure text, no crash. Every
+/// endpoint result/failure is diag-logged.
+- (void)finishUpdateCheckWithVersion:(NSString *)version
+                              source:(NSString *)source
+                             current:(NSArray<NSNumber *> *)current {
+    self.updateCheckInFlight = NO;
+    NSArray<NSNumber *> *latest =
+        [self versionComponentsFromString:version];
+    if (!latest.count || !current.count) {
+        [[CodaTweakManager sharedManager]
+            diagLog:@"UPDATE check failed source=%@ version=%@ current=%@",
+            source ?: @"none", version ?: @"none",
+            self.title ?: @""];
+        [self showUpdateFeedback:@"检查失败，请稍后再试"];
+        return;
+    }
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSNumber *component in latest) {
+        [parts addObject:component.stringValue];
+    }
+    NSString *normalized = [parts componentsJoinedByString:@"."];
+    if ([self version:latest isNewerThan:current]) {
+        [[CodaTweakManager sharedManager]
+            diagLog:@"UPDATE available version=%@ source=%@ current=%@",
+            normalized, source ?: @"none", self.title ?: @""];
+        [self showUpdateFeedback:nil];
+        NSURL *page = [NSURL URLWithString:[NSString stringWithFormat:
+            @"https://github.com/meizijiu-18/CodaTweak/releases/tag/v%@",
+            normalized]];
+        [[UIApplication sharedApplication] openURL:page
+                                           options:@{}
+                                 completionHandler:nil];
+    } else {
+        [[CodaTweakManager sharedManager]
+            diagLog:@"UPDATE latest version=%@ source=%@ current=%@",
+            normalized, source ?: @"none", self.title ?: @""];
+        [self showUpdateFeedback:@"已是最新版本"];
+    }
+}
+
+- (void)tryUpdateEndpointAtIndex:(NSInteger)index
+                         current:(NSArray<NSNumber *> *)current {
+    if (index > 2) {
+        self.updateCheckInFlight = NO;
+        [[CodaTweakManager sharedManager]
+            diagLog:@"UPDATE check failed endpoints=3 current=%@",
+            self.title ?: @""];
+        [self showUpdateFeedback:@"检查失败，请稍后再试"];
+        return;
+    }
+    NSArray<NSString *> *sources =
+        @[@"jsdelivr", @"github-redirect", @"github-api"];
+    NSArray<NSString *> *urls = @[
+        @"https://data.jsdelivr.com/v1/packages/gh/meizijiu-18/CodaTweak",
+        @"https://github.com/meizijiu-18/CodaTweak/releases/latest",
+        @"https://api.github.com/repos/meizijiu-18/CodaTweak/releases/latest",
+    ];
+    NSString *source = sources[(NSUInteger)index];
+    NSMutableURLRequest *request = [NSMutableURLRequest
+        requestWithURL:[NSURL URLWithString:urls[(NSUInteger)index]]
+           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+       timeoutInterval:10.0];
+    [request setValue:@"CodaTweak" forHTTPHeaderField:@"User-Agent"];
+    if (index == 0) {
+        [request setValue:@"application/json"
+            forHTTPHeaderField:@"Accept"];
+    } else if (index == 2) {
+        [request setValue:@"application/vnd.github+json"
+            forHTTPHeaderField:@"Accept"];
+    }
+    NSURLSessionConfiguration *configuration =
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.timeoutIntervalForRequest = 10.0;
+    configuration.timeoutIntervalForResource = 15.0;
+    // Only the github.com endpoint needs redirect handling:
+    // stop at the 302 so the tag can be read from Location.
+    CodaUpdateRedirectDelegate *delegate = (index == 1)
+        ? [[CodaUpdateRedirectDelegate alloc] init] : nil;
+    __block NSURLSession *session = [NSURLSession
+        sessionWithConfiguration:configuration
+                        delegate:delegate
+                   delegateQueue:nil];
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [session
+        dataTaskWithRequest:request
+          completionHandler:^(NSData *data, NSURLResponse *response,
+                              NSError *error) {
+        [session finishTasksAndInvalidate];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            NSInteger status = 0;
+            NSDictionary *headers = nil;
+            if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+                status = http.statusCode;
+                headers = http.allHeaderFields;
+            }
+            if (error) {
+                [[CodaTweakManager sharedManager]
+                    diagLog:@"UPDATE endpoint=%@ failed status=%ld "
+                             "error=%@:%ld %@",
+                    source, (long)status, error.domain,
+                    (long)error.code,
+                    error.localizedDescription ?: @"none"];
+                [strongSelf tryUpdateEndpointAtIndex:index + 1
+                                              current:current];
+                return;
+            }
+            NSString *version = nil;
+            NSString *reason = nil;
+            if (index == 1) {
+                NSString *location = headers[@"Location"]
+                    ?: headers[@"location"];
+                NSString *marker = @"/releases/tag/";
+                NSRange markerRange =
+                    [location rangeOfString:marker];
+                if (status >= 300 && status < 400 &&
+                    markerRange.location != NSNotFound) {
+                    NSString *tail = [location substringFromIndex:
+                        markerRange.location + markerRange.length];
+                    version = [tail componentsSeparatedByString:@"/"]
+                        .firstObject;
+                    NSRange query = [version rangeOfCharacterFromSet:
+                        [NSCharacterSet characterSetWithCharactersInString:
+                            @"?#"]];
+                    if (query.location != NSNotFound) {
+                        version = [version substringToIndex:query.location];
+                    }
+                } else {
+                    reason = [NSString stringWithFormat:
+                        @"no redirect tag location=%@",
+                        location ?: @"none"];
+                }
+            } else if (status < 200 || status >= 300) {
+                reason = @"http status";
+            } else {
+                NSError *jsonError = nil;
+                id json = data.length
+                    ? [NSJSONSerialization JSONObjectWithData:data
+                                                      options:0
+                                                        error:&jsonError]
+                    : nil;
+                if (index == 0) {
+                    id versions = [json isKindOfClass:[NSDictionary class]]
+                        ? ((NSDictionary *)json)[@"versions"] : nil;
+                    id first = [versions isKindOfClass:[NSArray class]]
+                        ? ((NSArray *)versions).firstObject : nil;
+                    id value = [first isKindOfClass:[NSDictionary class]]
+                        ? ((NSDictionary *)first)[@"version"] : nil;
+                    if ([value isKindOfClass:[NSString class]]) {
+                        version = value;
+                    }
+                } else {
+                    id value = [json isKindOfClass:[NSDictionary class]]
+                        ? ((NSDictionary *)json)[@"tag_name"] : nil;
+                    if ([value isKindOfClass:[NSString class]]) {
+                        version = value;
+                    }
+                }
+                if (!version.length) {
+                    reason = [NSString stringWithFormat:
+                        @"parse jsonError=%@",
+                        jsonError.localizedDescription ?: @"none"];
+                }
+            }
+            if (![strongSelf versionComponentsFromString:version].count) {
+                [[CodaTweakManager sharedManager]
+                    diagLog:@"UPDATE endpoint=%@ failed status=%ld "
+                             "version=%@ reason=%@",
+                    source, (long)status, version ?: @"none",
+                    reason ?: @"invalid version"];
+                [strongSelf tryUpdateEndpointAtIndex:index + 1
+                                              current:current];
+                return;
+            }
+            [[CodaTweakManager sharedManager]
+                diagLog:@"UPDATE endpoint=%@ success status=%ld version=%@",
+                source, (long)status, version];
+            [strongSelf finishUpdateCheckWithVersion:version
+                                              source:source
+                                             current:current];
+        });
+    }];
+    [task resume];
+}
+
+- (void)checkForUpdates {
+    if (self.updateCheckInFlight) return;
+    self.updateCheckInFlight = YES;
+    [self showUpdateFeedback:@"正在检查…"];
+    NSArray<NSNumber *> *current =
+        [self versionComponentsFromString:self.title];
+    if (!current.count) {
+        self.updateCheckInFlight = NO;
+        [[CodaTweakManager sharedManager]
+            diagLog:@"UPDATE check failed current=%@",
+            self.title ?: @""];
+        [self showUpdateFeedback:@"检查失败，请稍后再试"];
+        return;
+    }
+    [self tryUpdateEndpointAtIndex:0 current:current];
 }
 
 /// v1.26 (thirteenth pass): the diagnostic-log switch. Off stops
 /// new lines (existing lines stay); on resumes recording.
 - (void)diagLogSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setDiagLogEnabled:sender.isOn];
+    // Preview row appears/disappears with the switch at once.
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:4]
+                  withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (void)widgetLyricsSwitchChanged:(UISwitch *)sender {
+    NSUserDefaults *d = CodaWidgetDefaults();
+    [d setBool:sender.isOn forKey:@"widgetLyricsEnabled"];
+    [d synchronize];
+    CWBReloadWidgetTimelines();
+}
+
+- (void)widgetLogSwitchChanged:(UISwitch *)sender {
+    NSUserDefaults *d = CodaWidgetDefaults();
+    [d setBool:sender.isOn forKey:@"widgetLogEnabled"];
+    [d synchronize];
+}
+
+/// v1.33 test (lyrics toggle): 底栏歌词显示 switch.
+- (void)barLyricsSwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setBarLyricsEnabled:sender.isOn];
+}
+
+/// v1.35 test: 探索按钮搜索开关 switch (default OFF).
+- (void)exploreTopSearchSwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setExploreTopSearchEnabled:sender.isOn];
 }
 
 #pragma mark - Style change
@@ -2462,6 +3971,22 @@ static NSString *CodaShortClassName(Class cls) {
         // is OFF.
         id diagEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kDiagLogEnabledDefaultsKey];
         manager.diagLogEnabled = diagEnabled ? [diagEnabled boolValue] : NO;
+        // v1.33 test (lyrics toggle): default OFF.
+        id lyricsEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kBarLyricsEnabledDefaultsKey];
+        manager.barLyricsEnabled = lyricsEnabled ? [lyricsEnabled boolValue] : NO;
+        // Test (autoplay mode): default 关闭; old bool ON -> 首次进入.
+        id autoPlayMode = [[NSUserDefaults standardUserDefaults] objectForKey:kAutoPlayModeDefaultsKey];
+        if (autoPlayMode) {
+            manager.autoPlayMode = MIN(MAX([autoPlayMode integerValue], 0), 2);
+        } else {
+            id oldAutoPlay = [[NSUserDefaults standardUserDefaults] objectForKey:kAutoPlayOnLaunchDefaultsKey];
+            manager.autoPlayMode = (oldAutoPlay && [oldAutoPlay boolValue]) ? 1 : 0;
+        }
+        // v1.35 test: default OFF.
+        id exploreSearch = [[NSUserDefaults standardUserDefaults] objectForKey:kExploreTopSearchDefaultsKey];
+        manager.exploreTopSearchEnabled = exploreSearch ? [exploreSearch boolValue] : NO;
+        manager.lastInfoElapsed = -1;
+        manager.realPlaybackAnchorElapsed = -1;
         manager.diagStartTime = CFAbsoluteTimeGetCurrent();
         manager.lastDiagSelectedIndex = -1;
         manager.lastDiagGetter = -99;
@@ -2583,7 +4108,7 @@ static NSString *CodaShortClassName(Class cls) {
         [style isEqualToString:kStyleSafari]) {
         return style;
     }
-    return kStyleSafari; // default
+    return kStyleOriginal; // default (user 2026-12-16: 默认原始)
 }
 
 /// Write a new bar style and apply it immediately. Ignores unknown
@@ -2619,12 +4144,32 @@ static NSString *CodaShortClassName(Class cls) {
     self.lastKnownPortrait = portrait;
     self.orientationKnown = YES;
     if (!portrait) {
+        // v1.32: landscape is completely untouched in all
+        // three styles (user report 2026-12-14: iOS 26
+        // landscape native bar flipped colour while
+        // scrolling). Clear every plugin appearance
+        // override and pending appearance window so no
+        // portrait verdict can leak into the native bar;
+        // appearance sampling/updating is portrait-gated
+        // below, so nothing re-applies it in landscape.
+        self.barHost.overrideUserInterfaceStyle =
+            UIUserInterfaceStyleUnspecified;
+        self.drawnHost.overrideUserInterfaceStyle =
+            UIUserInterfaceStyleUnspecified;
+        self.appearanceResumeUntil = 0;
+        self.appearancePageRefreshUntil = 0;
+        self.appearanceScrollFreezeUntil = 0;
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        [self diagLog:@"FG appearance landscape-untouched style=%@", style];
+        [self removeAllPluginHostsForLandscape:@"apply"];
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
         return;
     }
 
     if ([style isEqualToString:kStyleSafari]) {
+        [self teardownDrawnStyleWithReason:@"style-safari"];
         // Safari: the fork sets .never for every non-scrollCollapse
         // style; the tab bar is hidden here anyway, so minimizing
         // must be off.
@@ -2640,10 +4185,16 @@ static NSString *CodaShortClassName(Class cls) {
         // v10: the v8 "歌手 · 专辑" subtitle overlay is DELETED at
         // the user's request — nothing is overlaid on the accessory
         // any more in this style.
-        [self restoreStockBar];
-        CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
+        // v1.30: fully drawn bar (user direction 2026-12-14).
+        // Native tab bar + accessory stay hidden like Safari
+        // style; minimize behaviour is Never so the system does
+        // not also try to minimise the hidden bar. Collapse /
+        // expand is driven by scroll offset in the drawn module.
+        CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
+        [self applyDrawnStyle];
     } else {
         // original: stock bar, tab bar always visible.
+        [self teardownDrawnStyleWithReason:@"style-original"];
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
     }
@@ -2679,6 +4230,17 @@ static NSString *CodaShortClassName(Class cls) {
                                                   usingBlock:^(NSNotification *note) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.enabled) return;
+        // Test (autoplay mode 2 每次打开): foreground return
+        // auto-plays current song, once per return, any
+        // orientation. No-op for 关闭 / 首次进入.
+        [strongSelf scheduleAutoPlayForEntry:@"foreground"];
+        // Landscape: remove plugin hosts before the first
+        // visible frame, ahead of the dedupe below (apply's
+        // landscape branch sweeps + restores original state).
+        if (![strongSelf isPortraitInterface]) {
+            [strongSelf applyCurrentStyle];
+            return;
+        }
         // Dedupe: the foreground notification can fire twice
         // within ~0.3s per return. Ignore a repeat within 1s so
         // the 10s heartbeat window is not restarted and the log
@@ -2686,6 +4248,9 @@ static NSString *CodaShortClassName(Class cls) {
         if (CFAbsoluteTimeGetCurrent() - strongSelf.lastForegroundReturnTime < 1.0) return;
         strongSelf.lastForegroundReturnTime = CFAbsoluteTimeGetCurrent();
         [strongSelf diagLog:@"FG notification received"];
+        // liquidglass19: correct bar colour on the first
+        // visible frame after return (both styles).
+        [strongSelf appearanceResumeBurst];
         // v1.26 (thirteenth pass): tap the currently selected tab
         // button once, 0.4s after the return, so the UI is back
         // before the tap. The 1s dedupe above guarantees one
@@ -2693,11 +4258,43 @@ static NSString *CodaShortClassName(Class cls) {
         // foregroundAutoTapCurrentTab (scroll-collapse + portrait
         // only; other styles never fire).
         __weak typeof(strongSelf) weakTap = strongSelf;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            __strong typeof(weakTap) strongTap = weakTap;
-            if (strongTap) [strongTap foregroundAutoTapCurrentTab];
-        });
+        if ([[strongSelf readStyle] isEqualToString:kStyleScrollCollapse]) {
+            // v1.30 fully drawn: no simulated tap on return and
+            // no offset re-derivation — the collapsed/expanded
+            // state is sticky across background returns. Run now
+            // and again after layout settles (baseline reset).
+            [strongSelf drawnForegroundReturn];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(weakTap) strongTap = weakTap;
+                if (strongTap) [strongTap drawnForegroundReturn];
+            });
+        } else {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(weakTap) strongTap = weakTap;
+                if (strongTap) [strongTap foregroundAutoTapCurrentTab];
+            });
+        }
     }];
+    // v1.32: remove plugin hosts BEFORE the background
+    // snapshot is taken, so a landscape return never shows
+    // the plugin bar for even one frame. Portrait hosts are
+    // untouched (the sweep no-ops in portrait).
+    for (NSNotificationName name in @[
+            UIApplicationWillResignActiveNotification,
+            UIApplicationDidEnterBackgroundNotification]) {
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:name
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.enabled) return;
+            [strongSelf removeAllPluginHostsForLandscape:
+                [note.name isEqualToString:
+                    UIApplicationWillResignActiveNotification]
+                    ? @"resign-active" : @"background"];
+        }];
+    }
 }
 
 /// v1.26 (thirteenth pass): after a background return, tap the
@@ -2720,6 +4317,10 @@ static NSString *CodaShortClassName(Class cls) {
     }
     if (!self.enabled) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (self.drawnActive) {
+        [self diagLog:@"FG DRAWN auto-tap suppressed (fully drawn)"];
+        return;
+    }
     if (![self isPortraitInterface]) {
         [self diagLog:@"FG auto-tap skipped landscape"];
         return;
@@ -2898,8 +4499,461 @@ static NSString *CodaShortClassName(Class cls) {
     _diagLogEnabled = enabled;
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDiagLogEnabledDefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
-    if (enabled) [self traceStart];
-    else [self traceStop];
+    if (enabled) { [self traceStart]; }
+    else { [self traceStop]; }
+}
+
+/// v1.33 test (lyrics toggle): persist 底栏歌词显示 and refresh
+/// both bars at once so flipping it mid-song takes effect
+/// immediately.
+- (void)setBarLyricsEnabled:(BOOL)enabled {
+    _barLyricsEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBarLyricsEnabledDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG lyrics-toggle %@", enabled ? @"on" : @"off"];
+    [self refreshNowPlaying];
+    [self refreshDrawnNowPlaying];
+}
+
+/// Test (autoplay mode): persist selection 0=关闭 (default),
+/// 1=首次进入自动播放, 2=每次打开自动播放. Changing it does
+/// not play right away; it takes effect on the next entry.
+- (void)setAutoPlayMode:(NSInteger)mode {
+    _autoPlayMode = MIN(MAX(mode, 0), 2);
+    [[NSUserDefaults standardUserDefaults] setInteger:_autoPlayMode
+                                               forKey:kAutoPlayModeDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG autoplay-mode %ld", (long)_autoPlayMode];
+}
+
+/// v1.35 test: persist 探索按钮搜索开关 (default OFF).
+- (void)setExploreTopSearchEnabled:(BOOL)enabled {
+    _exploreTopSearchEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kExploreTopSearchDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG explore-top-search %@", enabled ? @"on" : @"off"];
+}
+
+/// v1.35 test: focus the Explore page search input. SwiftUI
+/// search fields surface as a UISearchBar or a UITextField
+/// (placeholder usually contains 搜索); search the selected
+/// tab's view tree for the first visible, enabled one and make
+/// it first responder so the keyboard/search input pops up.
+/// Logs what was found (or the counts when nothing was) so a
+/// device log can prove which surface Coda uses.
+- (BOOL)focusExploreSearchField:(NSString *)source {
+    UITabBarController *tabs = self.tabBarController;
+    UIView *root = tabs.selectedViewController.view;
+    if (!root) {
+        [self diagLog:@"FG explore-search no-root source=%@", source ?: @"-"];
+        return NO;
+    }
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    UISearchBar *searchBar = nil;
+    UITextField *searchField = nil;
+    NSInteger fields = 0, bars = 0;
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (!v.hidden && v.alpha > 0.01) {
+            if ([v isKindOfClass:[UISearchBar class]]) {
+                bars++;
+                if (!searchBar) searchBar = (UISearchBar *)v;
+            } else if ([v isKindOfClass:[UITextField class]]) {
+                UITextField *tf = (UITextField *)v;
+                fields++;
+                if (!searchField && tf.enabled &&
+                    ([tf.placeholder containsString:@"搜索"] ||
+                     [NSStringFromClass([tf class]) containsString:@"Search"]))
+                    searchField = tf;
+            }
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    UIView *target = searchBar ?: searchField;
+    if (!target) {
+        [self diagLog:@"FG explore-search no-field source=%@ bars=%ld fields=%ld",
+            source ?: @"-", (long)bars, (long)fields];
+        return NO;
+    }
+    BOOL ok = [target becomeFirstResponder];
+    [self diagLog:@"FG explore-search focus source=%@ class=%@ ok=%d bars=%ld fields=%ld",
+        source ?: @"-", NSStringFromClass([target class]), (int)ok,
+        (long)bars, (long)fields];
+    return ok;
+}
+
+/// Test (autoplay mode): one fire per entry. Launch fires for
+/// mode 1 and 2; foreground return fires only for mode 2
+/// (每次打开). Control-center pull-down is not a foreground
+/// return, so it never triggers this.
+- (void)scheduleAutoPlayForEntry:(NSString *)reason {
+    BOOL isLaunch = [reason isEqualToString:@"launch"];
+    if (self.autoPlayMode == 0) return;
+    if (!isLaunch && self.autoPlayMode != 2) return;
+    self.autoPlayEntryID += 1;
+    self.autoPlayAttempts = 0;
+    self.autoPlayFireCount = 0;
+    self.autoPlayFireElapsed = -1;
+    NSInteger entryID = self.autoPlayEntryID;
+    [self diagLog:@"FG autoplay armed reason=%@ mode=%ld entry=%ld",
+        reason, (long)self.autoPlayMode, (long)entryID];
+    [self autoPlayAttemptForEntry:entryID reason:reason];
+}
+
+- (void)autoPlayAttemptForEntry:(NSInteger)entryID reason:(NSString *)reason {
+    if (entryID != self.autoPlayEntryID || self.autoPlayMode == 0) return;
+    self.autoPlayAttempts += 1;
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    // Already REALLY playing: never toggle (that would pause).
+    // playIntentPlaying alone is not proof: pausing in Coda's
+    // own Now Playing page (or lock screen / headset) never
+    // goes through the plugin tap handler, so the intent stays
+    // YES while the song is paused — trusting it made every-
+    // open autoplay skip after a player-page pause. Real
+    // playback = rate > 0 after a real-playback write (the
+    // cold-start restore write says rate 1.0 for a paused
+    // track, so rate alone proves nothing either).
+    double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
+    // Foreground return: rate > 0 is real playback (a pause in
+    // the player page / lock screen / control center / headset
+    // disconnect writes rate 0; only the cold-launch restore
+    // write fakes rate 1.0, so launch still needs the
+    // real-playback-write proof). This also covers play
+    // started in the player page moments before entry, before
+    // seenRealPlaybackWrite could prove it — firing then
+    // would toggle-pause a playing song.
+    // v1.36 (autoplay latch): a FAILED fire leaves
+    // playLoading=YES forever (spinner only ends on elapsed
+    // advancing) with rate possibly stuck at 1.0. Trusting
+    // rate>0 on foreground then skipped every later entry —
+    // one failed autoplay latched all following ones until a
+    // manual play+pause cleared loading. A loading state
+    // older than 4s is a failed/stale load, never proof of
+    // playback: fall through to clear-stale + fire below.
+    NSTimeInterval entryLoadingAge = self.playLoadingSince ?
+        [[NSDate date] timeIntervalSinceDate:self.playLoadingSince] : 999;
+    BOOL staleLoading = self.playLoading && entryLoadingAge > 4.0;
+    BOOL forceAttempt = self.autoPlayForceNextAttempt;
+    self.autoPlayForceNextAttempt = NO;
+    BOOL reallyPlaying = rate > 0 && !staleLoading && !forceAttempt &&
+        (self.seenRealPlaybackWrite ||
+         ![reason isEqualToString:@"launch"]);
+    if (reallyPlaying) {
+        [self diagLog:@"FG autoplay skip already-playing reason=%@ attempts=%ld rate=%.2f seenReal=%d intent=%d loading=%d",
+            reason, (long)self.autoPlayAttempts, rate,
+            (int)self.seenRealPlaybackWrite,
+            (int)self.playIntentPlaying, (int)self.playLoading];
+        return;
+    }
+    if (self.playLoading) {
+        NSTimeInterval loadingAge = self.playLoadingSince ?
+            [[NSDate date] timeIntervalSinceDate:self.playLoadingSince] : 999;
+        if (loadingAge < 3.0 && self.autoPlayAttempts < 20) {
+            // A load the user just started may still land;
+            // firing now would hit tap-during-loading = pause.
+            // Wait and re-check instead.
+            [self diagLog:@"FG autoplay wait-loading reason=%@ attempts=%ld age=%.1f",
+                reason, (long)self.autoPlayAttempts, loadingAge];
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [weakSelf autoPlayAttemptForEntry:entryID reason:reason];
+            });
+            return;
+        }
+        // Stale spinner (paused in the player page while
+        // loading): clear it so the fire below is a play,
+        // not a tap-during-loading pause.
+        [self diagLog:@"FG autoplay clear-stale-loading reason=%@ age=%.1f rate=%.2f intent=%d fires=%ld",
+            reason, loadingAge, rate,
+            (int)self.playIntentPlaying, (long)self.autoPlayFireCount];
+        [self setPlayLoading:NO reason:@"autoplay-entry"];
+        self.playIntentPlaying = NO;
+        self.playPauseShowsPlaying = NO;
+    }
+    if (self.playIntentPlaying && rate <= 0) {
+        // External pause left the intent set; clear it so this
+        // entry (and the icon) start from paused.
+        [self diagLog:@"FG autoplay stale-intent cleared reason=%@ attempts=%ld",
+            reason, (long)self.autoPlayAttempts];
+        self.playIntentPlaying = NO;
+        self.playPauseShowsPlaying = NO;
+    }
+    NSString *title = self.cachedSongTitle;
+    if (title.length == 0) title = info[MPMediaItemPropertyTitle];
+    BOOL appActive = [UIApplication sharedApplication].applicationState == UIApplicationStateActive;
+    if (title.length > 0 && appActive) {
+        [self diagLog:@"FG autoplay fire reason=%@ title=%@ attempts=%ld",
+            reason, title, (long)self.autoPlayAttempts];
+        // Same path as tapping the bar play button (spinner,
+        // optimistic state, accessory/direct route).
+        self.playPauseShowsPlaying = NO;
+        self.autoPlayFireCount += 1;
+        self.autoPlayFireElapsed =
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] ?
+            [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] : -1;
+        [self handlePlayPauseTapWithSource:@"autoplay-entry"];
+        // v1.36: verify the fire actually landed. Still
+        // loading with frozen elapsed after 6s = failed fire;
+        // clear the latch and retry (max 2 fires per entry).
+        // Playing (loading ended / elapsed advanced) = done,
+        // never toggle again this entry.
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || entryID != strongSelf.autoPlayEntryID ||
+                strongSelf.autoPlayMode == 0) return;
+            NSDictionary *vinfo = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+            double vrate = [vinfo[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
+            double velapsed = vinfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] ?
+                [vinfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] : -1;
+            BOOL advanced = velapsed >= 0 && strongSelf.autoPlayFireElapsed >= 0 &&
+                velapsed > strongSelf.autoPlayFireElapsed + 0.4;
+            if (!strongSelf.playLoading || advanced) {
+                [strongSelf diagLog:@"FG autoplay verify-ok reason=%@ fires=%ld rate=%.2f elapsed=%.1f loading=%d",
+                    reason, (long)strongSelf.autoPlayFireCount, vrate, velapsed,
+                    (int)strongSelf.playLoading];
+                return;
+            }
+            [strongSelf diagLog:@"FG autoplay verify-failed reason=%@ fires=%ld rate=%.2f elapsed=%.1f fireElapsed=%.1f intent=%d",
+                reason, (long)strongSelf.autoPlayFireCount, vrate, velapsed,
+                strongSelf.autoPlayFireElapsed, (int)strongSelf.playIntentPlaying];
+            if (strongSelf.autoPlayFireCount >= 2) return;
+            [strongSelf setPlayLoading:NO reason:@"autoplay-verify-retry"];
+            strongSelf.playIntentPlaying = NO;
+            strongSelf.playPauseShowsPlaying = NO;
+            strongSelf.autoPlayForceNextAttempt = YES;
+            [strongSelf autoPlayAttemptForEntry:entryID reason:reason];
+        });
+        return;
+    }
+    if (self.autoPlayAttempts >= 20) {
+        [self diagLog:@"FG autoplay give-up no-song reason=%@ attempts=%ld title=%@ active=%d",
+            reason, (long)self.autoPlayAttempts, title ?: @"", appActive];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf autoPlayAttemptForEntry:entryID reason:reason];
+    });
+}
+
+/// v1.33 test (lyrics toggle): every MPNowPlayingInfoCenter
+/// write passes here first (swizzled setter, installed in the
+/// constructor before playback can start). Coda 0.1.8's
+/// lock-screen lyrics (NowPlayingManager.publishLyric /
+/// NowPlayingLyricsFormat.metadata(song:artist:lyric:)) rewrite
+/// title/artist with the current lyric line while duration,
+/// album and artwork stay the song's. The track-start write
+/// (updateMetadata: elapsed 0, no artwork yet, new duration /
+/// album) carries the true song data — cache that, and treat
+/// later title/artist changes on the same duration+album as
+/// lyric lines that must not reach the bar while the toggle is
+/// OFF. The cache is maintained regardless of the toggle so
+/// flipping OFF mid-song restores the song text at once.
+
+/// v2.2 test (scroll hitch fix): the legacy v1.37 publishWidgetInfo
+/// is REMOVED. WidgetBridge.writeInfo is the sole App Group
+/// publisher (title/artist/album/elapsed/duration/playing/stamp/
+/// coverName, lyricLine); the legacy path duplicated those writes
+/// and, every ~0.9s on the main thread, rendered the artwork at
+/// 500px, JPEG-encoded it, atomically rewrote cover.jpg (which the
+/// widget no longer reads -- it loads coverName) and called
+/// reloadAllTimelines. Device log 2026-12-20 proved the cost:
+/// nowPlayingWrite max 43-48ms once per second, hitch25/hitch50
+/// every second while scrolling, all other tasks ~0. Removing the
+/// duplicate publish changes no widget data, lyric suppression,
+/// true-song cache or lock-screen behaviour (the info dict still
+/// passes through untouched below).
+
+- (void)noteNowPlayingInfoWrite:(NSDictionary *)info {
+    if (![info isKindOfClass:[NSDictionary class]] || info.count == 0) {
+        self.cachedSongTitle = nil;
+        self.cachedSongArtist = nil;
+        self.cachedSongAlbum = nil;
+        self.cachedSongDuration = 0;
+        self.lastInfoElapsed = -1;
+        self.seenRealPlaybackWrite = NO;
+        self.realPlaybackAnchorElapsed = -1;
+        self.lastRawInfoTitle = nil;
+        self.lastRawInfoArtist = nil;
+        return;
+    }
+    NSString *title = info[MPMediaItemPropertyTitle];
+    if (![title isKindOfClass:[NSString class]] || title.length == 0) return;
+    NSString *artist = info[MPMediaItemPropertyArtist];
+    if (![artist isKindOfClass:[NSString class]]) artist = nil;
+    NSString *album = info[MPMediaItemPropertyAlbumTitle];
+    if (![album isKindOfClass:[NSString class]]) album = nil;
+    double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+    double elapsed = info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
+        ? [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] : -1;
+    BOOL hasArtwork = info[MPMediaItemPropertyArtwork] != nil;
+    BOOL titleChanged = ![title isEqualToString:self.lastRawInfoTitle ?: @""];
+    BOOL artistChanged = ![(artist ?: @"") isEqualToString:self.lastRawInfoArtist ?: @""];
+
+    NSString *reason = nil;
+    if (!self.cachedSongTitle) {
+        reason = @"first";
+    } else if (duration > 0 && self.cachedSongDuration > 0 &&
+               fabs(duration - self.cachedSongDuration) > 1.5) {
+        reason = @"duration";
+    } else if (album.length > 0 && self.cachedSongAlbum.length > 0 &&
+               ![album isEqualToString:self.cachedSongAlbum]) {
+        reason = @"album";
+    } else if (elapsed >= 0 && elapsed <= 1.0 && !hasArtwork &&
+               (titleChanged || artistChanged)) {
+        // Track-start write: elapsed reset and artwork not loaded
+        // yet. A seek back to 0 republishes the lyric WITH the
+        // artwork already in the info dict, so it cannot poison
+        // the cache through this branch.
+        reason = @"track-start";
+    }
+    if (reason) {
+        BOOL sameSong = [title isEqualToString:self.cachedSongTitle ?: @""] &&
+            [(artist ?: @"") isEqualToString:self.cachedSongArtist ?: @""] &&
+            [(album ?: @"") isEqualToString:self.cachedSongAlbum ?: @""];
+        self.cachedSongTitle = title;
+        self.cachedSongArtist = artist;
+        self.cachedSongAlbum = album;
+        if (duration > 0) self.cachedSongDuration = duration;
+        if (!sameSong) {
+            [self diagLog:@"FG lyrics-song-cache reason=%@ title=%@ artist=%@ album=%@ dur=%.0f elapsed=%.1f artwork=%d",
+                reason, title, artist ?: @"", album ?: @"",
+                duration, elapsed, hasArtwork];
+        }
+    } else if ((titleChanged || artistChanged) &&
+               (![title isEqualToString:self.cachedSongTitle ?: @""] ||
+                ![(artist ?: @"") isEqualToString:self.cachedSongArtist ?: @""])) {
+        // Same song (duration+album unchanged), text moved: a
+        // lyric line. Logged once per line; the bar resolver
+        // keeps showing the cached song while the toggle is OFF.
+        [self diagLog:@"FG lyrics-suppressed toggle=%@ rawTitle=%@ rawArtist=%@ keep=%@ elapsed=%.1f",
+            self.barLyricsEnabled ? @"on" : @"off",
+            title, artist ?: @"", self.cachedSongTitle ?: @"", elapsed];
+    }
+    // Cold-start guard evidence (see seenRealPlaybackWrite):
+    // anchor on the first rate>0 write past 0, prove playback
+    // when a later write's elapsed has advanced past it.
+    double writeRate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
+    if (writeRate > 0 && (elapsed > 0.01 ||
+        (self.playIntentPlaying && elapsed >= 0))) {
+        if (self.realPlaybackAnchorElapsed < 0) {
+            self.realPlaybackAnchorElapsed = elapsed;
+        } else if (!self.seenRealPlaybackWrite &&
+                   elapsed > self.realPlaybackAnchorElapsed + 0.4) {
+            self.seenRealPlaybackWrite = YES;
+            [self diagLog:@"FG play-state real-playback-write elapsed=%.1f anchor=%.1f",
+                elapsed, self.realPlaybackAnchorElapsed];
+        }
+    } else if (writeRate <= 0 || elapsed < 0 ||
+               (elapsed <= 0.01 && !self.playIntentPlaying)) {
+        // Pause / metadata / restore write: re-anchor next play.
+        if (!self.seenRealPlaybackWrite)
+            self.realPlaybackAnchorElapsed = -1;
+    }
+    self.lastRawInfoTitle = title;
+    self.lastRawInfoArtist = artist;
+    if (elapsed >= 0) self.lastInfoElapsed = elapsed;
+    // No publishWidgetInfo here: WidgetBridge.writeInfo publishes
+    // to the App Group (see removal note above).
+}
+
+/// v1.33 test (lyrics toggle): the ONLY title/artist/album
+/// source for both bars (Safari capsule + drawn players).
+/// Toggle ON: raw Now Playing text, exactly the pre-toggle
+/// behaviour (bar follows the lock-screen lyric). Toggle OFF:
+/// the cached song data whenever the cache matches the current
+/// duration; raw text only when there is no usable cache yet
+/// (e.g. first poll before any track-start write was seen).
+- (void)resolveBarMetadataFromInfo:(NSDictionary *)info
+                             title:(NSString **)outTitle
+                            artist:(NSString **)outArtist
+                             album:(NSString **)outAlbum {
+    NSString *rawTitle = info[MPMediaItemPropertyTitle];
+    NSString *rawArtist = info[MPMediaItemPropertyArtist];
+    NSString *rawAlbum = info[MPMediaItemPropertyAlbumTitle];
+    if (!self.barLyricsEnabled && self.cachedSongTitle.length > 0) {
+        double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+        BOOL durationMatches = duration <= 0 || self.cachedSongDuration <= 0 ||
+            fabs(duration - self.cachedSongDuration) <= 1.5;
+        if (durationMatches) {
+            if (outTitle) *outTitle = self.cachedSongTitle;
+            if (outArtist) *outArtist = self.cachedSongArtist;
+            if (outAlbum) *outAlbum = self.cachedSongAlbum;
+            return;
+        }
+    }
+    if (outTitle) *outTitle = rawTitle;
+    if (outArtist) *outArtist = rawArtist;
+    if (outAlbum) *outAlbum = rawAlbum;
+}
+
+/// v1.33 test (lyrics smooth): song-level identity for the bars,
+/// modelled on the lock-screen player — there the title follows
+/// the lyric line while the song (subtitle, artwork, transport)
+/// stays put, so a lyric line must never look like a track
+/// change. Identity therefore comes from the cached song data
+/// whenever the cache matches the current duration, whichever
+/// way the lyrics toggle is set; only with no usable cache does
+/// it fall back to the display text. Also returns the true song
+/// title (for the stale-rate guard / accessibility matching).
+- (NSString *)barSongIdentityForInfo:(NSDictionary *)info
+                        displayTitle:(NSString *)displayTitle
+                              artist:(NSString *)artist
+                               album:(NSString *)album
+                           songTitle:(NSString **)outSongTitle {
+    double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+    if (self.cachedSongTitle.length > 0) {
+        BOOL durationMatches = duration <= 0 || self.cachedSongDuration <= 0 ||
+            fabs(duration - self.cachedSongDuration) <= 1.5;
+        if (durationMatches) {
+            if (outSongTitle) *outSongTitle = self.cachedSongTitle;
+            return [NSString stringWithFormat:@"%@|%@|%@|%.0f",
+                self.cachedSongTitle, self.cachedSongArtist ?: @"",
+                self.cachedSongAlbum ?: @"",
+                duration > 0 ? duration : self.cachedSongDuration];
+        }
+    }
+    if (outSongTitle) *outSongTitle = displayTitle;
+    if (displayTitle.length == 0) return nil;
+    return [NSString stringWithFormat:@"%@|%@|%@|%.0f",
+        displayTitle, artist ?: @"", album ?: @"", duration];
+}
+
+/// v1.33 test (lyrics smooth): subtitle shown while a lyric line
+/// is the title. The lock screen shows "song · artist" there
+/// (that composite is exactly what Coda writes into the artist
+/// field for a lyric line), so use it as-is instead of appending
+/// the album again. Constant across lyric lines of one song, so
+/// its marquee is never restarted by a line change.
+- (NSString *)barSubtitleForDisplayTitle:(NSString *)title
+                                  artist:(NSString *)artist
+                                   album:(NSString *)album {
+    if (self.barLyricsEnabled && self.cachedSongTitle.length > 0 &&
+        title.length > 0 && ![title isEqualToString:self.cachedSongTitle] &&
+        artist.length > 0) {
+        return artist;
+    }
+    return [self subtitleForArtist:artist album:album];
+}
+
+/// v1.33 test (lyrics smooth): log a lyric-line-only update once
+/// per line (the shared last-display-title makes the second bar
+/// refresh in the same tick a no-op here).
+- (void)noteBarDisplayTitle:(NSString *)title songIdentity:(NSString *)identity {
+    BOOL changed = ![title isEqualToString:self.lastBarDisplayTitle ?: @""];
+    self.lastBarDisplayTitle = title;
+    if (changed && self.barLyricsEnabled &&
+        self.cachedSongTitle.length > 0 &&
+        ![title isEqualToString:self.cachedSongTitle]) {
+        [self diagLog:@"FG lyrics-smooth lyric-only title=%@ song=%@",
+            title, self.cachedSongTitle];
+    }
+    (void)identity;
 }
 
 /// The main VERTICAL scroll view of the currently selected tab —
@@ -3143,10 +5197,16 @@ static NSString *CodaShortClassName(Class cls) {
 /// moved >100pt since the last dump or the tab changed). This
 /// method only READS state — the collapse itself is still the
 /// native minimise, exactly as in v1.25.
+- (BOOL)modalCoveringBar {
+    UIViewController *presented = self.tabBarController.presentedViewController;
+    return presented != nil && !presented.isBeingDismissed;
+}
+
 - (void)diagLogScrollHeartbeat {
     if (![NSThread isMainThread]) return;
     if (!self.enabled) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (self.drawnActive) return;
     if (![self isPortraitInterface]) return;
     if (![self refreshTabBarController]) {
         [self diagLog:@"HB NO live controller"];
@@ -3239,12 +5299,12 @@ static NSString *CodaShortClassName(Class cls) {
     }
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if ([self modalCoveringBar]) return; // perf: sheet covers bar
     // v10: portrait only — never re-assert .onScrollDown in landscape.
     if (![self isPortraitInterface]) return;
-    NSInteger current = CodaGetTabBarMinimizeBehavior(self.tabBarController);
-    if (current != 2) {
-        CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
-    }
+    // v1.30 fully drawn: heartbeat maintenance for the drawn
+    // bar (native chrome stays hidden, behaviour stays Never).
+    [self maintainDrawnBar];
 }
 
 #pragma mark - Orientation (v10: portrait only)
@@ -3255,7 +5315,23 @@ static NSString *CodaShortClassName(Class cls) {
 /// signal — it tracks the interface orientation on iPhone
 /// reliably, including during rotation — with statusBarOrientation
 /// as a cross-check.
+- (BOOL)deviceIsLandscape {
+    UIDeviceOrientation d = [UIDevice currentDevice].orientation;
+    return d == UIDeviceOrientationLandscapeLeft ||
+           d == UIDeviceOrientationLandscapeRight;
+}
+
 - (BOOL)isPortraitInterface {
+    // v1.32 hard landscape sweep: on foreground return the
+    // window bounds can still carry the pre-background
+    // (portrait) size for the first frames while the
+    // interface is already landscape — the status-bar
+    // orientation is the earlier signal, so landscape
+    // there wins over a lagging window aspect.
+    UIInterfaceOrientation sb =
+        [UIApplication sharedApplication].statusBarOrientation;
+    if (sb == UIInterfaceOrientationLandscapeLeft ||
+        sb == UIInterfaceOrientationLandscapeRight) return NO;
     UIWindow *window = [self hostWindow] ?: [self keyWindow];
     if (window) {
         CGSize size = window.bounds.size;
@@ -3283,10 +5359,52 @@ static NSString *CodaShortClassName(Class cls) {
     }
     if (!self.enabled || !self.tabBarController) return;
     BOOL portrait = [self isPortraitInterface];
+    BOOL wasPortrait = self.orientationKnown ? self.lastKnownPortrait : portrait;
     if (self.orientationKnown && portrait == self.lastKnownPortrait) return;
     self.lastKnownPortrait = portrait;
     self.orientationKnown = YES;
+    if (portrait && !wasPortrait) {
+        // Rotated back to portrait: SwiftUI may have rebuilt the
+        // accessory (a new view) — drop the cached reference so
+        // the re-apply locates the CURRENT accessory, never a
+        // stale twin that is still in a window (the heartbeat's
+        // re-locate guard only fires when the cached view is
+        // gone/detached, so a stale twin would never be replaced).
+        self.accessoryView = nil;
+        self.passthroughTargetView = nil;
+    }
     [self applyCurrentStyle];
+    if (portrait && !wasPortrait) {
+        // v1.30 flash fix: the immediate apply above can run while
+        // SwiftUI is still re-laying out the portrait accessory
+        // (a new view, or transient frames that fail the locator's
+        // geometry/content checks), so hideAccessory finds nothing
+        // and the native bar appears at alpha 1 until the next
+        // re-apply — the flash after rotating back to portrait.
+        // Re-apply the Safari guard in a short burst so a rebuilt
+        // accessory is caught within ~0.1s of appearing instead of
+        // up to 0.5s later; maintainSafariBar is idempotent and
+        // portrait-gated, so a stale tick (rotated away again) is
+        // a harmless no-op. The 0.5s tick is the original safety
+        // net, retained.
+        __weak typeof(self) weakSelf = self;
+        const NSTimeInterval burstDelays[] = {0.1, 0.2, 0.35, 0.5};
+        for (int i = 0; i < 4; i++) {
+            NSTimeInterval d = burstDelays[i];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf diagLog:@"ROTFLASH burst t=%.2f acc=%@ accWin=%d tabHidden=%d",
+                    d,
+                    strongSelf.accessoryView ? NSStringFromClass([strongSelf.accessoryView class]) : @"nil",
+                    strongSelf.accessoryView.window ? 1 : 0,
+                    CodaIsTabBarHidden(strongSelf.tabBarController) ? 1 : 0];
+                [strongSelf maintainSafariBar];
+                [strongSelf maintainDrawnBar];
+            });
+        }
+    }
 }
 
 /// Orientation notifications land here; the actual work is in
@@ -3294,6 +5412,20 @@ static NSString *CodaShortClassName(Class cls) {
 /// so face-up / face-down device rotations are free).
 - (void)orientationDidChange:(NSNotification *)note {
     (void)note;
+    // Hard rule (user 2026-12-14): landscape adds NOTHING at
+    // the bottom — hide/remove everything plugin there. The
+    // device-orientation signal arrives BEFORE the interface
+    // rotation animation, while statusBarOrientation/window
+    // aspect still read portrait, so waiting for
+    // handleOrientationIfChanged left the plugin bar in the
+    // rotation transition snapshot overlapping the native
+    // landscape bar. Tear down now, before the animation.
+    if ([self deviceIsLandscape] && [self isPortraitInterface] &&
+        (self.drawnActive || self.barHost.superview ||
+         self.drawnHost.superview)) {
+        [self removeAllPluginHostsForLandscape:@"rotation-pre" force:YES];
+        [self diagLog:@"FG landscape rotation-pre teardown device-landscape"];
+    }
     [self handleOrientationIfChanged];
 }
 
@@ -3315,15 +5447,148 @@ static NSString *CodaShortClassName(Class cls) {
         [NSLayoutConstraint deactivateConstraints:self.barHostWindowConstraints];
         self.barHostWindowConstraints = nil;
     }
+    self.barHost.overrideUserInterfaceStyle =
+        UIUserInterfaceStyleUnspecified;
     [self.barHost removeFromSuperview];
     self.barHost = nil;
     self.barRow = nil;
-    // OVERLAP variant: a later rebuild gets a fresh host (gap 0),
-    // so forget the applied gap — otherwise the next
-    // updateSafariRowOverlap would see "no change" and never set
-    // the new host's gap.
-    self.lastOverlapGap = 0;
     [self stopNowPlayingTimer];
+}
+
+/// v1.32 hard landscape sweep (user 2026-12-14: "切后台底栏
+/// 还是会出现你自己的底栏重叠，给我移除不要出现"). The
+/// previous cleanup keyed off barHost/drawnActive flags, so a
+/// drawnHost still sitting in the window with drawnActive
+/// already NO was never swept, and nothing removed hosts
+/// before the background snapshot. Landscape means REMOVED
+/// from the superview — not hidden — for both hosts and any
+/// orphan CodaBarHostView twin, in every style. Portrait
+/// re-entry rebuilds/re-attaches through the normal apply
+/// paths. No-op in portrait; logs only when something was
+/// actually removed, so the 1s heartbeat sweep stays quiet.
+- (BOOL)isPluginClassView:(UIView *)view {
+    NSString *name = NSStringFromClass([view class]);
+    return [name isEqualToString:@"CodaPassthroughView"] ||
+           [name isEqualToString:@"CodaBarHostView"] ||
+           [name isEqualToString:@"CodaMarqueeLabel"] ||
+           view == self.barHost || view == self.drawnHost;
+}
+
+- (void)collectPluginRootsInView:(UIView *)view
+                            into:(NSMutableArray<UIView *> *)roots
+                          budget:(NSInteger *)budget {
+    if (!view || *budget <= 0) return;
+    for (UIView *sub in [view.subviews copy]) {
+        if (*budget <= 0) return;
+        (*budget)--;
+        if ([self isPluginClassView:sub]) {
+            [roots addObject:sub]; // root only; subtree goes with it
+            continue;
+        }
+        [self collectPluginRootsInView:sub into:roots budget:budget];
+    }
+}
+
+/// Hide/show the native tab bar AND its container ancestors
+/// (class name contains TabBar, below tabs.view). Portrait
+/// restore goes through restoreStockBar (original style);
+/// Safari/drawn portrait keep it hidden as before.
+- (void)setNativeTabBarChromeHidden:(BOOL)hidden {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) return;
+    UIView *v = tabs.tabBar;
+    while (v && v != tabs.view) {
+        if (v == tabs.tabBar ||
+            [NSStringFromClass([v class]) containsString:@"TabBar"]) {
+            if (v.hidden != hidden)
+                [self diagLog:@"FG native-tabbar %@ hidden=%d alpha=%.2f",
+                    NSStringFromClass([v class]), (int)hidden,
+                    hidden ? 0.0 : 1.0];
+            v.hidden = hidden;
+            v.alpha = hidden ? 0.0 : 1.0;
+        }
+        v = v.superview;
+    }
+}
+
+- (void)restoreNativeChromeForLandscape {
+    // Original landscape state (Coda 0.1.7 IOSMainWindow:
+    // NativeTabBarVisibility hidesBar:isPhoneLandscape —
+    // LandscapeChromeBar replaces the tab bar, accessory
+    // off): native tab bar stays HIDDEN. Unhiding it put
+    // its platter over the chrome bar's player (the
+    // landscape bottom overlap). Clear only what the
+    // plugin changed; alpha/hidden of the accessory stay
+    // Coda's (forcing it visible adds a second player).
+    UITabBarController *tabs = self.tabBarController;
+    if (tabs) {
+        // CodaSetTabBarHidden alone is ineffective here
+        // (log: tabBar hidden=0 alpha=1.00 at 0,356 despite
+        // it — SwiftUI re-shows): actually hide the tab bar
+        // and its container wrapper. Re-asserted on every
+        // sweep (apply/rotation/foreground/heartbeat).
+        CodaSetTabBarHidden(tabs, YES);
+        [self setNativeTabBarChromeHidden:YES];
+        tabs.tabBar.transform = CGAffineTransformIdentity;
+        tabs.tabBar.overrideUserInterfaceStyle =
+            UIUserInterfaceStyleUnspecified;
+        tabs.overrideUserInterfaceStyle =
+            UIUserInterfaceStyleUnspecified;
+    }
+    for (UIView *v in @[self.accessoryView ?: [NSNull null],
+                        self.drawnHiddenAccessory ?: [NSNull null],
+                        self.passthroughTargetView ?: [NSNull null]]) {
+        if (![v isKindOfClass:[UIView class]]) continue;
+        v.transform = CGAffineTransformIdentity;
+        v.layer.mask = nil;
+        v.userInteractionEnabled = YES;
+        v.overrideUserInterfaceStyle =
+            UIUserInterfaceStyleUnspecified;
+    }
+    [self restoreHiddenBottomViews];
+    self.accessoryView = nil;
+    self.passthroughTargetView = nil;
+    self.drawnHiddenAccessory = nil;
+    self.drawnAccessoryHiddenByUs = NO;
+}
+
+- (void)removeAllPluginHostsForLandscape:(NSString *)reason {
+    [self removeAllPluginHostsForLandscape:reason force:NO];
+}
+
+- (void)removeAllPluginHostsForLandscape:(NSString *)reason force:(BOOL)force {
+    if (!force && [self isPortraitInterface]) return;
+    BOOL wasDrawnActive = self.drawnActive;
+    if (wasDrawnActive) {
+        [self teardownDrawnStyleWithReason:
+            [NSString stringWithFormat:@"landscape-%@", reason]];
+    }
+    self.drawnActive = NO;
+    [self drawnStopDisplayLink];
+    [self removePluginBar];
+    // Recursive sweep of EVERY window: the previous pass only
+    // checked window top-level CodaBarHostView, so a drawn host
+    // (plain CodaPassthroughView) reparented below a modal
+    // container or inside another view survived it — the
+    // hosts-removed log fired yet the overlap stayed.
+    NSMutableArray<UIView *> *roots = [NSMutableArray array];
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        NSInteger budget = 8000;
+        [self collectPluginRootsInView:w into:roots budget:&budget];
+    }
+    // Cached hosts wherever they currently sit.
+    if (self.barHost.superview &&
+        ![roots containsObject:self.barHost])
+        [roots addObject:self.barHost];
+    if (self.drawnHost.superview &&
+        ![roots containsObject:self.drawnHost])
+        [roots addObject:self.drawnHost];
+    for (UIView *root in roots) [root removeFromSuperview];
+    [self restoreNativeChromeForLandscape];
+    if (roots.count || wasDrawnActive) {
+        [self diagLog:@"FG landscape hosts-removed reason=%@ roots=%lu active=%d",
+            reason, (unsigned long)roots.count, (int)wasDrawnActive];
+    }
 }
 
 /// Safari guard (1s heartbeat + every page appearance): while the
@@ -3342,8 +5607,14 @@ static NSString *CodaShortClassName(Class cls) {
         return;
     }
     if (!self.enabled || !self.tabBarController) return;
-    if (![[self readStyle] isEqualToString:kStyleSafari]) return;
+    // v1.30: this maintain path also serves the fully drawn
+    // scroll-collapse bar (same native hide + sweep machinery);
+    // Safari-only steps below are gated on !drawn.
     if (![self isPortraitInterface]) return;
+    BOOL drawn = self.drawnActive &&
+        [[self readStyle] isEqualToString:kStyleScrollCollapse];
+    if (!drawn && ![[self readStyle] isEqualToString:kStyleSafari]) return;
+    if ([self modalCoveringBar]) return; // perf: no full-tree sweeps under a sheet; viewDidAppear+heartbeat resume on exit
     UITabBarController *tabs = self.tabBarController;
     // v11: hide the tab bar UNCONDITIONALLY here. The old code only
     // set it when CodaIsTabBarHidden said NO, but that getter can
@@ -3351,36 +5622,37 @@ static NSString *CodaShortClassName(Class cls) {
     // the bar stayed visible under the capsules. Setting hidden on
     // an already-hidden bar is a visual no-op.
     CodaSetTabBarHidden(tabs, YES);
-    // OVERLAP variant (v1.27): the row must exist before the
-    // accessory is clipped — the clip's mask is computed from the
-    // capsule's frame, and the capsule must already be at the
-    // overlap position for the mask to cover the accessory.
-    if (!self.barHost) [self showBarRow];
-    // OVERLAP variant: position the row over the accessory at
-    // its real position (idempotent, logs only on change). The
-    // fix-#17 move is dead, so the accessory is never moved —
-    // the row moves to it instead.
-    [self updateSafariRowOverlap];
+    [self setNativeTabBarChromeHidden:YES];
     // v11/v15: retry the accessory hide when it was never located
     // or when the cached view is DETACHED from the window
     // (SwiftUI can rebuild the accessory and keep the old view
-    // alive but off-window). OVERLAP variant: the "hide" is now
-    // the CLIP to the capsule rect at the accessory's REAL
-    // position (alpha 1, no transform) — re-applied every tick
-    // (idempotent) so a SwiftUI rebuild is corrected within 1s;
-    // hideAccessory re-locates when the cached view is gone.
-    if (!self.accessoryView || !self.accessoryView.window) {
+    // alive but off-window). v1.27 fix #17: the "hide" is now the
+    // MOVE to the capsule (alpha 1, masked) — re-apply it every
+    // tick (idempotent) so a SwiftUI rebuild or a reset transform
+    // is corrected within 1s; hideAccessory re-locates when the
+    // cached view is gone.
+    if (drawn) {
+        // Drawn style: accessory hidden exactly (alpha 0,
+        // interaction off) — never positioned at a capsule.
+        [self drawnHideAccessoryWithTabs:tabs];
+    } else if (!self.accessoryView || !self.accessoryView.window) {
         [self hideAccessory];
     } else {
-        [self clipAccessoryToCapsule];
+        [self positionAccessoryAtCapsule];
     }
     // v1.27 fix #17 (swipe recovery): re-ensure the capsule's
     // window recognizers every tick (idempotent) — if a window
     // change ever dropped them, a swipe-up after returning from
     // Now Playing would be dead until the next install, and the
     // owner reported exactly that dead window.
-    [self ensureCapsuleWindowRecognizers];
-    [self refreshBarVisibility];
+    if (!drawn) {
+        [self ensureCapsuleWindowRecognizers];
+        if (!self.barHost) [self showBarRow];
+        [self refreshBarVisibility];
+        [self safariUpdateAppearance];
+    } else {
+        [self drawnRefreshZOrder];
+    }
     // v16: cold-start overlap — the steps above are piecemeal and
     // cannot recover when the cached accessoryView points at a
     // stale twin (in a window, so the v15 guard skips the
@@ -3398,7 +5670,7 @@ static NSString *CodaShortClassName(Class cls) {
     // and does nothing.
     BOOL overlapStillVisible = [self tabBarLooksVisible:tabs] ||
         [self hasVisibleAccessoryInView:tabs.view topContainer:tabs.view];
-    if (overlapStillVisible) {
+    if (!drawn && overlapStillVisible) {
         NSDate *now = [NSDate date];
         if (!self.lastSafariOverlapReapplyTime ||
             [now timeIntervalSinceDate:self.lastSafariOverlapReapplyTime] >= 3.0) {
@@ -3426,9 +5698,24 @@ static NSString *CodaShortClassName(Class cls) {
         return;
     }
     if (!self.enabled || !self.tabBarController) return;
+    if (![self isPortraitInterface]) return;
     if (!self.barHost) return;
-    if (![[self readStyle] isEqualToString:kStyleSafari] || ![self isPortraitInterface]) {
-        [self removePluginBar];
+    if (![[self readStyle] isEqualToString:kStyleSafari]) {
+        if (self.drawnActive) {
+            // Drawn style owns the bottom: drop a leaked Safari
+            // host WITHOUT restoring sweep-hidden native chrome
+            // (removePluginBar would un-hide it).
+            if (self.barHostWindowConstraints) {
+                [NSLayoutConstraint deactivateConstraints:self.barHostWindowConstraints];
+                self.barHostWindowConstraints = nil;
+            }
+            [self.barHost removeFromSuperview];
+            self.barHost = nil;
+            self.barRow = nil;
+            [self diagLog:@"FG DRAWN repair leaked-safari-host-removed"];
+        } else {
+            [self removePluginBar];
+        }
     }
 }
 
@@ -3437,9 +5724,21 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)restoreStockBar {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
+    // v1.32 landscape/original: native chrome traits are
+    // the system's alone — clear any override that could
+    // have reached the tab bar / accessory.
+    tabs.tabBar.overrideUserInterfaceStyle =
+        UIUserInterfaceStyleUnspecified;
+    tabs.overrideUserInterfaceStyle =
+        UIUserInterfaceStyleUnspecified;
 
     // Show the native tab bar again (no-op where the API is absent).
-    CodaSetTabBarHidden(tabs, NO);
+    // Landscape exception: original Coda hides it there
+    // (LandscapeChromeBar replaces it) — showing it overlaps.
+    BOOL landscape = ![self isPortraitInterface] ||
+        [self deviceIsLandscape];
+    CodaSetTabBarHidden(tabs, landscape ? YES : NO);
+    [self setNativeTabBarChromeHidden:landscape];
     // Move the accessory back on-screen AND visible again (Safari
     // sets alpha 0; the transform is identity since v7).
     // v1.27 fix #17: Safari now moves the accessory to the capsule
@@ -3449,6 +5748,8 @@ static NSString *CodaShortClassName(Class cls) {
     // passthrough graphics view gets the same reset (it may have
     // been moved on its own in the sibling case).
     if (self.accessoryView) {
+        self.accessoryView.overrideUserInterfaceStyle =
+            UIUserInterfaceStyleUnspecified;
         self.accessoryView.transform = CGAffineTransformIdentity;
         self.accessoryView.alpha = 1.0;
         self.accessoryView.layer.mask = nil;
@@ -3471,25 +5772,29 @@ static NSString *CodaShortClassName(Class cls) {
 #pragma mark - Safari style
 
 - (void)applySafariStyle {
+    if (![self isPortraitInterface] || [self deviceIsLandscape]) return;
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
 
     // 1. Hide the native tab bar (iOS 26 public API, runtime lookup).
-    if (!CodaIsTabBarHidden(tabs)) CodaSetTabBarHidden(tabs, YES);
+    // v1.30 flash fix: hide UNCONDITIONALLY, like maintainSafariBar
+    // (v11) — the getter can report YES while SwiftUI has
+    // re-rendered the bar back in during a rotation, so a
+    // conditional hide can miss it and the native bar flashes.
+    CodaSetTabBarHidden(tabs, YES);
 
-    // 2. Locate the mini-player bottom accessory (on cold start
-    // the capsule does not exist yet, so hideAccessory above
-    // could only alpha-0 it).
+    // 2. Position the mini-player bottom accessory at the
+    // capsule (fix #17; on cold start the capsule does not exist
+    // yet, so hideAccessory above could only alpha-0 it).
     [self hideAccessory];
 
     // 3. Show our three elements.
     [self showBarRow];
 
-    // OVERLAP variant: now that the capsule exists, clip the
-    // accessory to its rect at its real position (idempotent —
-    // a no-op when the hide above already clipped it). The clip
-    // positions the row over the accessory first.
-    [self clipAccessoryToCapsule];
+    // v1.27 fix #17: now that the capsule exists, position the
+    // accessory at its frame (idempotent — a no-op when the
+    // hide above already positioned it).
+    [self positionAccessoryAtCapsule];
 
     // 4. Keep the Now Playing display fresh.
     [self startNowPlayingTimer];
@@ -3499,17 +5804,14 @@ static NSString *CodaShortClassName(Class cls) {
 /// Locate the mini-player bottom accessory inside tabBarController.view
 /// and get it out of sight in Safari mode. v7–v16 hid it IN PLACE
 /// with alpha 0 (never translate it off-screen). v1.27 fix #17
-/// moved it to the capsule (transform) — dead: SwiftUI ignored a
-/// touch on the transformed view. OVERLAP variant: the accessory
-/// stays at its REAL position (alpha 1, masked to the capsule
-/// rect) and the ROW moves up to overlap it (clipAccessoryToCapsule
-/// positions the row first), so the passthrough hands SwiftUI a
-/// real touch at the accessory's real coordinates. If the capsule
-/// does not exist yet (cold start, bar row not built), fall back
-/// to alpha 0 until the next tick clips it. There is deliberately
-/// NO frosted mask (v3): the plugin hides the tab bar and the
-/// accessory; if the accessory cannot be located we do nothing
-/// and rely on the tab-bar hiding.
+/// moves it instead: positionAccessoryAtCapsule translates it
+/// down to the capsule's frame (alpha 1, masked to the capsule
+/// rect) so the passthrough can hand SwiftUI a real touch inside
+/// its bounds. If the capsule does not exist yet (cold start,
+/// bar row not built), fall back to alpha 0 until the next tick
+/// positions it. There is deliberately NO frosted mask (v3): the
+/// plugin hides the tab bar and the accessory; if the accessory
+/// cannot be located we do nothing and rely on the tab-bar hiding.
 - (void)hideAccessory {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
@@ -3521,7 +5823,7 @@ static NSString *CodaShortClassName(Class cls) {
     // window-visible notification).
     UIView *already = self.accessoryView;
     if (already && already.window) {
-        if (![self clipAccessoryToCapsule]) {
+        if (![self positionAccessoryAtCapsule]) {
             already.alpha = 0;
         }
         return;
@@ -3531,7 +5833,7 @@ static NSString *CodaShortClassName(Class cls) {
     UIView *found = [self locateAccessoryInView:container];
     if (found) {
         self.accessoryView = found;
-        if (![self clipAccessoryToCapsule]) {
+        if (![self positionAccessoryAtCapsule]) {
             found.alpha = 0;
         }
     }
@@ -3553,9 +5855,9 @@ static NSString *CodaShortClassName(Class cls) {
 /// plain UIButton/UIView.
 - (BOOL)isPluginOwnedView:(UIView *)view {
     if (!view) return NO;
-    if (view == self.barHost) return YES;
+    if (view == self.barHost || view == self.drawnHost) return YES;
     for (UIView *v = view; v; v = v.superview) {
-        if (v == self.barHost) return YES;
+        if (v == self.barHost || v == self.drawnHost) return YES;
         NSString *name = NSStringFromClass([v class]);
         if ([name isEqualToString:@"CodaPassthroughView"] ||
             [name isEqualToString:@"CodaBarHostView"]) return YES;
@@ -3575,6 +5877,40 @@ static NSString *CodaShortClassName(Class cls) {
     NSString *name = NSStringFromClass([view class]);
     return [name hasSuffix:@"_UITabBarPlatterView"] ||
            [name hasSuffix:@"_UITabBarItemPlatterView"];
+}
+
+/// v1.27 rotation bug: is this tab-bar container chrome, not the
+/// accessory? The _UITabBarContainerWrapperView (420x83, the tab
+/// bar's wrapper) passes the relaxed structural geometry (height
+/// 1-160) and its subtree holds no UITabBar (the tab bar is a
+/// sibling inside _UITabBarContainerView, not a child of the
+/// wrapper), so the relaxed tier returns it as the "accessory"
+/// after a rotation — and the move then masks the wrong view
+/// while the real accessory stays visible. The real accessory
+/// is _UITabAccessoryContainer ("TabAccessoryContainer", no
+/// "TabBarContainer" substring), so this check can never reject
+/// it. Every accessory locator and the move step must skip it.
+- (BOOL)isTabBarContainerChromeView:(UIView *)view {
+    if (!view) return NO;
+    NSString *name = NSStringFromClass([view class]);
+    return [name containsString:@"TabBarContainer"];
+}
+
+/// v1.30: is this view inside the tab bar controller's presented
+/// view controller (e.g. the Now Playing fullScreenCover)? The
+/// mini player is never inside a modal — it lives in tabs.view /
+/// the floating bar. The Now Playing volume slider IS inside the
+/// modal, and the window-wide locator can mistake it for the
+/// accessory (its frame matches: 297x32, wide, short,
+/// bottom-anchored — the v1.29-log proved it with the ACC line).
+/// Any view inside the modal must never be returned as the
+/// accessory, and its subtree must never be searched.
+- (BOOL)isInPresentedViewController:(UIView *)view {
+    if (!view) return NO;
+    UITabBarController *tabs = self.tabBarController;
+    UIViewController *presented = tabs.presentedViewController;
+    if (!presented || !presented.view) return NO;
+    return view == presented.view || [view isDescendantOfView:presented.view];
 }
 
 /// Recursive locate: walk the whole subtree of the tab bar
@@ -3597,6 +5933,10 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)locateAccessoryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
     for (UIView *sub in view.subviews) {
         if (!includeHidden && sub.hidden) continue;
+        // v1.27 rotation bug: never return tab-bar container
+        // chrome (the _UITabBarContainerWrapperView passes the
+        // relaxed geometry and holds no UITabBar in its subtree).
+        if ([self isTabBarContainerChromeView:sub]) continue;
         // v1.27: skip the plugin's own bar (its row matches the
         // accessory's geometry AND content) and skip platter
         // subtrees (the full platter matches both too). The old
@@ -3619,6 +5959,7 @@ static NSString *CodaShortClassName(Class cls) {
         // and the v17 sweep already skip scroll views for the
         // same reason; this locator was the only one that did not.
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([self isInPresentedViewController:sub]) continue;
         if ([self viewLooksLikeAccessory:sub inContainer:topContainer]) return sub;
         UIView *deeper = [self locateAccessoryFromView:sub topContainer:topContainer includeHidden:includeHidden];
         if (deeper) return deeper;
@@ -3718,6 +6059,9 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)locateAccessoryByGeometryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
     for (UIView *sub in view.subviews) {
         if (!includeHidden && sub.hidden) continue;
+        // v1.27 rotation bug: never return tab-bar container
+        // chrome (see locateAccessoryFromView).
+        if ([self isTabBarContainerChromeView:sub]) continue;
         // v1.27: same skips as the content locator — the plugin's
         // own bar, and platter subtrees. The tab bar itself is
         // searched now (an accessory nested inside it was
@@ -3731,6 +6075,7 @@ static NSString *CodaShortClassName(Class cls) {
         // tappability too, and must never be returned as the
         // accessory (see the note above).
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([self isInPresentedViewController:sub]) continue;
         if ([self viewLooksLikeAccessoryGeometry:sub inContainer:topContainer] &&
             [self subtreeContainsControlOrTapGesture:sub]) return sub;
         UIView *deeper = [self locateAccessoryByGeometryFromView:sub topContainer:topContainer includeHidden:includeHidden];
@@ -3872,7 +6217,7 @@ static NSString *CodaShortClassName(Class cls) {
         (*remaining)--;
         // Never touch the plugin's own host (it lives in the
         // host window, not tabs.view — guard by pointer anyway).
-        if (sub == self.barHost) continue;
+        if (sub == self.barHost || sub == self.drawnHost) continue;
         // v1.27 fix #17: never hide the accessory we deliberately
         // positioned at the capsule (alpha 1, masked) — it is not
         // chrome to hide, and hiding it would undo the move every
@@ -3915,7 +6260,7 @@ static NSString *CodaShortClassName(Class cls) {
 /// bar subtree entirely and could never reach an accessory
 /// nested there).
 - (BOOL)isBottomChrome:(UIView *)view inContainer:(UIView *)container {
-    if (!view || view == self.barHost) return NO;
+    if (!view || view == self.barHost || view == self.drawnHost) return NO;
     if ([view isKindOfClass:[UIScrollView class]]) return NO;
     CGRect frame = [self untransformedFrameOfView:view inContainer:container];
     CGFloat containerHeight = container.bounds.size.height;
@@ -3948,6 +6293,7 @@ static NSString *CodaShortClassName(Class cls) {
 #pragma mark - Bar row (three separate elements, beta2 design)
 
 - (void)showBarRow {
+    if (![self isPortraitInterface]) return;
     UIWindow *window = [self hostWindow];
     if (!window) return;
     if (!self.barHost) {
@@ -4018,6 +6364,7 @@ static NSString *CodaShortClassName(Class cls) {
     // live at once and break the row's layout (side buttons pressed
     // onto the capsule, v10 screenshot).
     if (self.barHost && self.barHost.superview == window) {
+        [self safariUpdateAppearance];
         [self refreshTabButtons];
         [self refreshBarVisibility];
         // v1.27 fix #16 (passthrough): window pan/tap for the
@@ -4053,6 +6400,7 @@ static NSString *CodaShortClassName(Class cls) {
         [self.barHost setNeedsLayout];
         [self.barHost layoutIfNeeded];
     }
+    [self safariUpdateAppearance];
     [self refreshTabButtons];
     [self refreshBarVisibility];
     // v1.27 fix #16 (passthrough): window pan/tap for the capsule.
@@ -4197,7 +6545,8 @@ static NSString *CodaShortClassName(Class cls) {
     cover.translatesAutoresizingMaskIntoConstraints = NO;
     cover.contentMode = UIViewContentModeScaleAspectFill;
     cover.clipsToBounds = YES;
-    cover.layer.cornerRadius = 6;
+    cover.layer.cornerRadius = 10;
+    cover.layer.cornerCurve = kCACornerCurveContinuous;
     cover.backgroundColor = [UIColor tertiarySystemFillColor];
     self.coverView = cover;
     [content addSubview:cover];
@@ -4235,7 +6584,12 @@ static NSString *CodaShortClassName(Class cls) {
 
     UIButton *playPause = [UIButton buttonWithType:UIButtonTypeSystem];
     playPause.translatesAutoresizingMaskIntoConstraints = NO;
-    [playPause setImage:[UIImage systemImageNamed:@"play.fill"] forState:UIControlStateNormal];
+    UIImageSymbolConfiguration *playPauseConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:14.5
+                                                        weight:UIImageSymbolWeightRegular];
+    [playPause setImage:[[UIImage systemImageNamed:@"play.fill"]
+                            imageByApplyingSymbolConfiguration:playPauseConfig]
+               forState:UIControlStateNormal];
     playPause.tintColor = [UIColor labelColor];
     [playPause addTarget:self action:@selector(playPauseTapped:) forControlEvents:UIControlEventTouchUpInside];
     [playPause setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
@@ -4243,13 +6597,13 @@ static NSString *CodaShortClassName(Class cls) {
     [content addSubview:playPause];
 
     [NSLayoutConstraint activateConstraints:@[
-        [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4],
         [cover.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
         [cover.widthAnchor constraintEqualToConstant:kCoverSize],
         [cover.heightAnchor constraintEqualToConstant:kCoverSize],
 
         [texts.leadingAnchor constraintEqualToAnchor:cover.trailingAnchor constant:8],
-        [texts.trailingAnchor constraintEqualToAnchor:playPause.leadingAnchor constant:-8],
+        [texts.trailingAnchor constraintEqualToAnchor:playPause.leadingAnchor constant:2],
         [texts.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
 
         [playPause.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
@@ -4507,6 +6861,15 @@ static NSString *CodaShortClassName(Class cls) {
         // v23: keep the two-finger long-press entry attached to
         // the current key window (recovers a window change).
         [strongSelf ensureTwoFingerLongPress];
+        // perf: while a sheet (Settings / Now Playing / plugin
+        // settings) covers the bar, the 1s full-tree maintenance
+        // only steals main-thread time from scrolling that sheet.
+        // Orientation still runs; the rest resumes on dismissal
+        // (viewDidAppear + next heartbeat).
+        if ([strongSelf modalCoveringBar]) {
+            [strongSelf handleOrientationIfChanged];
+            return;
+        }
         // v8 heartbeat: keep .onScrollDown in force while the style
         // is scrollCollapse (the app's re-render can reset it).
         [strongSelf maintainScrollCollapse];
@@ -4519,7 +6882,7 @@ static NSString *CodaShortClassName(Class cls) {
         // v10 heartbeat guards: orientation change (rotation),
         // the Safari bar staying in force, and a leaked bar row
         // in a non-Safari style being torn down.
-        [strongSelf handleOrientationIfChanged];
+        [strongSelf handleOrientationIfChanged]; [strongSelf removeAllPluginHostsForLandscape:@"heartbeat"];
         [strongSelf maintainSafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
     }];
@@ -4532,6 +6895,7 @@ static NSString *CodaShortClassName(Class cls) {
 /// turned ON (and at install when it is already ON). Main thread
 /// only — diagLog: drops off-thread calls, and the timer must live
 /// on the main run loop; an off-thread call is re-dispatched.
+
 - (void)traceStart {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self traceStart]; });
@@ -4788,7 +7152,10 @@ static NSString *CodaShortClassName(Class cls) {
     if (!bar) return NO;
     // Already there (added by an earlier poll)?
     for (UIView *sub in bar.subviews) {
-        if (sub.tag == 9001) return YES;
+        if (sub.tag == 9001) {
+            sub.tintColor = [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
+            return YES;
+        }
     }
     // A back button would be covered by a top-left subview —
     // never add on a pushed page (the controller path handles
@@ -4802,6 +7169,7 @@ static NSString *CodaShortClassName(Class cls) {
     UIButton *entry = [UIButton buttonWithType:UIButtonTypeSystem];
     entry.tag = 9001;
     [entry setTitle:@"x插件" forState:UIControlStateNormal];
+    entry.tintColor = [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
     entry.titleLabel.font = [UIFont systemFontOfSize:17];
     [entry addTarget:self action:@selector(settingsEntrySubviewButtonTapped:)
         forControlEvents:UIControlEventTouchUpInside];
@@ -4968,12 +7336,28 @@ static NSString *CodaShortClassName(Class cls) {
     }
     if (!self.enabled) return;
 
-    UIViewController *settingsVC = [self findSettingsViewController];
+    // perf: findSettingsViewController content-scans up to 5000
+    // views (incl. accessibilityLabel) per VC, overlapping
+    // subtrees, and this ran every 1s + every viewDidAppear —
+    // the settings-scroll stutter. Reuse the found controller
+    // while it is in a window; throttle negative searches.
+    UIViewController *settingsVC = self.cachedSettingsVC;
+    if (!settingsVC || !settingsVC.view.window) {
+        self.cachedSettingsVC = nil;
+        CFAbsoluteTime nowS = CFAbsoluteTimeGetCurrent();
+        if (nowS - self.lastSettingsSearchTime < 2.0 && ![self modalCoveringBar]) return; // sheet just opened: search now
+        self.lastSettingsSearchTime = nowS;
+        settingsVC = [self findSettingsViewController];
+        self.cachedSettingsVC = settingsVC;
+    }
     if (settingsVC) {
         UINavigationItem *navItem = settingsVC.navigationItem;
         BOOL hasButton = NO;
         for (UIBarButtonItem *item in navItem.leftBarButtonItems) {
-            if ([item.title isEqualToString:@"x插件"]) { hasButton = YES; break; }
+            if ([item.title isEqualToString:@"x插件"]) {
+                item.tintColor = [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
+                hasButton = YES; break;
+            }
         }
         if (!hasButton) {
             UIBarButtonItem *entry =
@@ -4981,6 +7365,7 @@ static NSString *CodaShortClassName(Class cls) {
                                                  style:UIBarButtonItemStylePlain
                                                 target:self
                                                 action:@selector(settingsEntryButtonTapped:)];
+            entry.tintColor = [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
             NSMutableArray<UIBarButtonItem *> *left =
                 [navItem.leftBarButtonItems mutableCopy] ?: [NSMutableArray array];
             [left addObject:entry];
@@ -5037,6 +7422,10 @@ static NSString *CodaShortClassName(Class cls) {
     if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
         [(UILongPressGestureRecognizer *)gestureRecognizer numberOfTouchesRequired] == 2) return YES;
     if ([touch.view isDescendantOfView:self.playPauseButton]) return NO;
+    if ([touch.view isDescendantOfView:self.drawnPrevButton] ||
+        [touch.view isDescendantOfView:self.drawnNextButton] ||
+        [touch.view isDescendantOfView:self.drawnExpandedPlayButton] ||
+        [touch.view isDescendantOfView:self.drawnPillPlayButton]) return NO;
     // v1.27 fix #16 (passthrough): the capsule's pan + tap now live
     // on the window, so they see EVERY touch in the window. Only
     // accept touches that begin inside the capsule's frame (by
@@ -5073,6 +7462,46 @@ static NSString *CodaShortClassName(Class cls) {
         CGPoint p = [touch locationInView:window];
         CGRect f = [capsule convertRect:capsule.bounds toView:window];
         if (!CGRectContainsPoint(f, p)) return NO;
+    }
+    // Drawn player window pan/tap (drawn12): accept only
+    // touches beginning inside the visible player rect
+    // (expanded player or compact pill; at the settled
+    // endpoints the hidden twin sits at the same morph rect,
+    // so checking both frames is exact), never on the
+    // transport buttons (they keep their own UIControl
+    // touches), scroll-collapse portrait only, and never
+    // while a modal is up — EXCEPT a modal already being
+    // dismissed, mirroring Safari fix #17: presentedView-
+    // Controller stays non-nil for the whole dismissal
+    // animation (~0.4s) and that window is exactly when the
+    // first swipe after closing Now Playing was eaten.
+    if ([self.drawnWindowPans containsObject:gestureRecognizer] ||
+        [self.drawnWindowTaps containsObject:gestureRecognizer]) {
+        if (!self.drawnActive) return NO;
+        if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return NO;
+        if (![self isPortraitInterface]) return NO;
+        UIViewController *presented = self.tabBarController.presentedViewController;
+        if (presented && !presented.isBeingDismissed) return NO;
+        UIWindow *window = touch.window ?: [self hostWindow];
+        if (!window || !self.drawnHost) return NO;
+        CGPoint p = [touch locationInView:window];
+        BOOL inside = NO;
+        for (UIView *player in @[self.drawnExpandedPlayer ?: [NSNull null],
+                                 self.drawnPill ?: [NSNull null]]) {
+            if (![player isKindOfClass:[UIView class]]) continue;
+            CGRect f = [player convertRect:player.bounds toView:window];
+            if (CGRectContainsPoint(f, p)) { inside = YES; break; }
+        }
+        if (!inside) return NO;
+        for (UIButton *button in @[self.drawnPrevButton ?: [NSNull null],
+                                   self.drawnNextButton ?: [NSNull null],
+                                   self.drawnExpandedPlayButton ?: [NSNull null],
+                                   self.drawnPillPlayButton ?: [NSNull null]]) {
+            if (![button isKindOfClass:[UIButton class]]) continue;
+            if (button.hidden || button.alpha < 0.01) continue;
+            CGRect f = [button convertRect:button.bounds toView:window];
+            if (CGRectContainsPoint(f, p)) return NO;
+        }
     }
     return YES;
 }
@@ -5307,19 +7736,19 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     return nil;
 }
 
-/// Is this view the accessory the OVERLAP variant leaves at its
-/// real position, covered by the row that moved up to it — the
-/// located container, the passthrough graphics view, or anything
-/// inside either? The v17 bottom sweep and the v16 overlap
-/// detector must skip it: it is alpha 1 BY DESIGN (clipped to
-/// the capsule rect, covered by the capsule), so treating it as
-/// "visible chrome to hide" or "overlap to re-apply" would undo
-/// the clip every heartbeat. A stale twin (a different accessory
-/// view) is NOT skipped — it is still detected and re-hidden.
-/// The last clause covers a graphics view that is a sibling of
-/// the container (fix #16 "no target"): it counts as positioned
-/// when it passes the mini-player frame check and its centre is
-/// inside the capsule's frame (the row moved up to overlap it).
+/// Is this view the accessory we deliberately positioned at the
+/// capsule (fix #17) — the located container, the passthrough
+/// graphics view, or anything inside either? The v17 bottom
+/// sweep and the v16 overlap detector must skip it: it is
+/// alpha 1 BY DESIGN (moved + masked, covered by the capsule),
+/// so treating it as "visible chrome to hide" or "overlap to
+/// re-apply" would undo the move every heartbeat. A stale twin
+/// (a different accessory view) is NOT skipped — it is still
+/// detected and re-hidden. The last clause covers a graphics
+/// view that is a sibling of the container (fix #16 "no
+/// target"): it counts as positioned when it passes the
+/// mini-player frame check and its centre is inside the
+/// capsule's frame (the move put it there).
 - (BOOL)isPositionedAccessoryView:(UIView *)view {
     if (!view) return NO;
     if (view == self.accessoryView || view == self.passthroughTargetView) return YES;
@@ -5337,42 +7766,40 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     return NO;
 }
 
-/// OVERLAP variant (v1.27): clip the native mini-player
-/// accessory to the capsule rect WITHOUT moving it. Fix #17
-/// moved the accessory DOWN to the capsule with a transform —
-/// dead: the touch was delivered to the moved view but SwiftUI
-/// ignored it (its gesture area follows SwiftUI layout
-/// coordinates, not the UIKit transform; the owner's trace
-/// build proved the same on her own phone — passthrough found
-/// the graphics view at the tap point and the touch was
-/// delivered, verify still nowPlaying=0). So the accessory
-/// stays at its REAL layout position (identity transform,
-/// alpha 1) and the ROW moves up to overlap it
-/// (updateSafariRowOverlap, called first below so the mask is
-/// computed from the capsule at its overlap position); the
-/// passthrough then hands SwiftUI a real touch at the
-/// accessory's real coordinates. Which view is clipped depends
-/// on the structure, decided at runtime: if the graphics view
-/// lives INSIDE the container, the container is clipped (the
-/// graphics view follows, and its effective alpha follows the
-/// container's); if it is a SIBLING, the graphics view is
-/// clipped on its own (the container stays put at alpha 0,
-/// invisible). Alpha is 1 — an alpha-0 touch is unproven, and
-/// alpha 1 removes that unknown. The parts sticking out
-/// sideways past the narrower capsule are clipped by a layer
-/// mask to the capsule rect (a mask affects rendering only,
-/// never touch delivery), so nothing of the native bar shows
-/// beside the capsule. Idempotent: if the transform / alpha /
-/// mask already match, it is a no-op (the 1s heartbeat calls
-/// it every tick). SwiftUI may rebuild the accessory; the
-/// heartbeat re-applies the clip within one tick. Never
+/// v1.27 fix #17: move the native mini-player accessory DOWN to
+/// the capsule's frame, so a real finger tap on the capsule lands
+/// inside the accessory and the passthrough forwarding hands
+/// SwiftUI a touch it accepts. Fix #16 failed on the 15 Pro
+/// (iOS 26.4): the accessory sits at y=711–763 while the capsule
+/// (and the tap) is at y≈775–824 — ~37pt apart, no overlap — so
+/// a forwarded touch fell outside the graphics view's bounds and
+/// SwiftUI ignored it. The move is a transform (never a frame
+/// change — SwiftUI owns layout; a transform does not fight it),
+/// centre-aligned on the capsule: the accessory keeps its own
+/// width (it is wider than the capsule) and only its centre
+/// moves. Which view moves depends on the structure, decided at
+/// runtime: if the graphics view lives INSIDE the container, the
+/// container moves (the graphics view follows, and its effective
+/// alpha follows the container's); if it is a SIBLING, the
+/// graphics view moves on its own (the container stays put at
+/// alpha 0, invisible). Alpha is 1 — an alpha-0 touch is
+/// unproven (the owner's fix-#16 tap went slow: passthrough
+/// missed, 0.4s verify + accessibility fallback), and alpha 1
+/// removes that unknown. The parts sticking out sideways past
+/// the capsule are clipped by a layer mask to the capsule rect
+/// (a mask affects rendering only, never touch delivery), so
+/// nothing of the native bar shows beside the capsule.
+/// Idempotent: if the transform / alpha / mask already match,
+/// it is a no-op (the 1s heartbeat calls it every tick).
+/// SwiftUI may rebuild the accessory or reset the transform;
+/// the heartbeat re-applies the move within one tick. Never
 /// touches the tab bar itself — the accessory and the tab bar
-/// are siblings. Returns YES when the accessory is clipped.
+/// are siblings. Returns YES when the accessory is positioned.
 /// When the capsule does not exist yet (cold start, bar row not
 /// built), returns NO and the caller falls back to alpha 0.
-- (BOOL)clipAccessoryToCapsule {
+- (BOOL)positionAccessoryAtCapsule {
     if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self clipAccessoryToCapsule]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [self positionAccessoryAtCapsule]; });
         return NO;
     }
     if (!self.enabled || !self.tabBarController) return NO;
@@ -5383,9 +7810,45 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!capsule || !window) return NO;
     [window layoutIfNeeded];
     UIView *acc = self.accessoryView;
+    // v1.27 rotation bug: the cached accessory may be tab-bar
+    // container chrome (the _UITabBarContainerWrapperView, cached
+    // by the relaxed structural tier after a rotation). It is in
+    // a window, so the nil/detached check below would trust it —
+    // and the move would mask the wrong view while the real
+    // accessory stays visible (the rotation log: acc=wrapper,
+    // "no graphics view", then a move of the wrapper). Reject it
+    // and re-locate; never move/mask it.
+    if (acc && acc.window && [self isTabBarContainerChromeView:acc]) {
+        [self diagLog:@"TAP move rejecting chrome acc=%@ (re-locating)", NSStringFromClass([acc class])];
+        self.accessoryView = nil;
+        self.passthroughTargetView = nil;
+        acc = nil;
+    }
     if (!acc || !acc.window) {
         acc = [self ensureAccessoryView];
+        if (acc && [self isTabBarContainerChromeView:acc]) {
+            // The locator still returned chrome — fall back to
+            // the frame tier, which found the real container in
+            // the rotation log (378x48 @y=773) and rejects the
+            // 83pt-tall wrapper by height.
+            [self diagLog:@"TAP move locate returned chrome acc=%@ (frame-tier fallback)", NSStringFromClass([acc class])];
+            self.accessoryView = nil;
+            self.passthroughTargetView = nil;
+            acc = [self locateAccessoryByFrameInWindow:window];
+            if (acc) {
+                self.accessoryView = acc;
+                [self writeAccessoryBreadcrumb:acc];
+            }
+        }
         if (!acc || !acc.window) return NO;
+        if ([self isTabBarContainerChromeView:acc]) {
+            self.accessoryView = nil;
+            return NO;
+        }
+        // Fresh accessory: the cached graphics target was
+        // searched from the old (possibly wrong) acc — re-search
+        // from this one.
+        self.passthroughTargetView = nil;
     }
     // The capsule and the accessory must be in the same window —
     // convertRect: across windows is meaningless, and the barHost
@@ -5397,51 +7860,64 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // it may be a sibling of the container, fix #16 "no target").
     UIView *graphics = [self passthroughTargetViewInWindow:window];
     if (!graphics || !graphics.window) {
+        // No graphics view to move — hide the accessory CONTAINER
+        // itself (alpha 0) so it never shows, even when the
+        // graphics view cannot be found. acc was validated above,
+        // so it is the real container here, never a wrapper. The
+        // next tick restores alpha 1 and moves it once the
+        // graphics view is found.
+        if (acc.alpha != 0.0) { acc.alpha = 0.0; }
+        if (acc.layer.mask) { acc.layer.mask = nil; }
         // Throttled: the heartbeat calls this every second, and a
         // missing graphics view must not flood the ring log.
         static NSTimeInterval lastNoGraphicsLog = 0;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (now - lastNoGraphicsLog > 5.0) {
             lastNoGraphicsLog = now;
-            [self diagLog:@"TAP clip no graphics view (acc=%@)", NSStringFromClass([acc class])];
+            [self diagLog:@"TAP move no graphics view (acc=%@) — hiding container alpha=0", NSStringFromClass([acc class])];
         }
         return NO;
     }
-    // OVERLAP variant: position the row over the accessory FIRST,
-    // so the mask below is computed from the capsule at its
-    // overlap position (not the default bottom position, which
-    // would give an empty mask rect and leave the accessory
-    // unclipped). Idempotent — a no-op once the row is placed.
-    [self updateSafariRowOverlap];
     BOOL insideContainer = [graphics isDescendantOfView:acc];
     UIView *mover = insideContainer ? acc : graphics;
-    // OVERLAP variant: NO transform. The accessory stays at its
-    // REAL layout position — fix #17 proved SwiftUI ignores a
-    // touch on a transformed view (its gesture area follows
-    // SwiftUI layout coordinates, not the UIKit transform). The
-    // row moved up to overlap it instead (updateSafariRowOverlap
-    // above), so the passthrough hands SwiftUI a real touch at
-    // the accessory's real coordinates. Clear any stale
-    // transform (e.g. from the fix-#17 build, if the dylib was
-    // swapped without a relaunch — never expected, but a stale
-    // transform would silently break the tap).
+    // The mover's ORIGINAL frame (transform-independent — its
+    // centre never moves under a transform), so the offset is
+    // computed from where SwiftUI laid it out, not from where a
+    // previous move left it.
     CGRect capsuleFrame = [capsule convertRect:capsule.bounds toView:window];
     if (capsuleFrame.size.width <= 0 || capsuleFrame.size.height <= 0) return NO;
+    CGRect origFrame = [self untransformedFrameOfView:mover inContainer:window];
+    CGFloat dx = CGRectGetMidX(capsuleFrame) - CGRectGetMidX(origFrame);
+    CGFloat dy = CGRectGetMidY(capsuleFrame) - CGRectGetMidY(origFrame);
+    CGAffineTransform expected = CGAffineTransformMakeTranslation(dx, dy);
+    CGAffineTransform current = mover.transform;
+    BOOL transformOK = (fabs(current.a - 1.0) < 0.01 && fabs(current.d - 1.0) < 0.01 &&
+                        fabs(current.b) < 0.01 && fabs(current.c) < 0.01 &&
+                        fabs(current.tx - dx) < 0.5 && fabs(current.ty - dy) < 0.5);
     BOOL changed = NO;
-    if (!CGAffineTransformIsIdentity(mover.transform)) {
-        mover.transform = CGAffineTransformIdentity;
-        changed = YES;
-    }
+    if (!transformOK) { mover.transform = expected; changed = YES; }
     if (mover.alpha != 1.0) { mover.alpha = 1.0; changed = YES; }
     // Mask rect: the capsule's frame in the mover's local
-    // coordinates (no transform, so the conversion is direct),
-    // clamped to the mover's bounds.
+    // coordinates (the transform is already applied, so the
+    // conversion accounts for it), clamped to the mover's bounds.
     CGRect maskRect = [capsule convertRect:capsule.bounds toView:mover];
     maskRect = CGRectIntersection(maskRect, mover.bounds);
     BOOL maskOK = NO;
     if (!CGRectIsEmpty(maskRect) && [mover.layer.mask isKindOfClass:[CAShapeLayer class]]) {
         CAShapeLayer *oldMask = (CAShapeLayer *)mover.layer.mask;
-        if (oldMask.path) {
+        // Rotation can change the mover's bounds while the mask
+        // layer keeps its old frame — the path alone is not enough
+        // to judge the mask: a stale frame renders the (correct)
+        // path at the wrong place, so the accessory peeks out
+        // beside the capsule after rotating back to portrait
+        // (the transform survives, the mask does not). The frame
+        // must match the mover's bounds too.
+        CGRect oldFrame = oldMask.frame;
+        BOOL frameOK = (fabs(oldFrame.origin.x - mover.bounds.origin.x) < 0.5 &&
+                        fabs(oldFrame.origin.y - mover.bounds.origin.y) < 0.5 &&
+                        fabs(oldFrame.size.width - mover.bounds.size.width) < 0.5 &&
+                        fabs(oldFrame.size.height - mover.bounds.size.height) < 0.5);
+        if (frameOK && oldMask.path) {
             CGRect oldRect = CGPathGetBoundingBox(oldMask.path);
             maskOK = (fabs(oldRect.origin.x - maskRect.origin.x) < 0.5 &&
                       fabs(oldRect.origin.y - maskRect.origin.y) < 0.5 &&
@@ -5451,6 +7927,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
     if (!CGRectIsEmpty(maskRect) && !maskOK) {
         CAShapeLayer *mask = [CAShapeLayer layer];
+        // Set the frame explicitly: a mask layer created with only
+        // a path has a zero frame, and a bounds change (rotation)
+        // leaves a stale frame behind, so the mask renders at the
+        // wrong place and the accessory peeks out. The frame pins
+        // the path to the mover's local coordinates.
+        mask.frame = mover.bounds;
         mask.path = [UIBezierPath bezierPathWithRect:maskRect].CGPath;
         mover.layer.mask = mask;
         changed = YES;
@@ -5458,7 +7940,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (insideContainer) {
         // The graphics view follows the container — make sure it
         // carries no stale transform of its own (a previous
-        // sibling-case clip) and no mask of its own.
+        // sibling-case move) and no mask of its own.
         if (!CGAffineTransformIsIdentity(graphics.transform)) {
             graphics.transform = CGAffineTransformIdentity;
             changed = YES;
@@ -5478,71 +7960,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         if (acc.layer.mask) { acc.layer.mask = nil; changed = YES; }
     }
     if (!changed) return YES;
-    [self diagLog:@"TAP accessory clipped %@ %@ alpha=1 mask=(%.0f,%.0f,%.0fx%.0f) (no move)",
+    [self diagLog:@"TAP accessory moved %@ %@ dx=%.0f dy=%.0f alpha=1 mask=(%.0f,%.0f,%.0fx%.0f)",
         NSStringFromClass([mover class]),
         insideContainer ? @"(container, graphics inside)" : @"(graphics sibling)",
-        maskRect.origin.x, maskRect.origin.y, maskRect.size.width, maskRect.size.height];
+        dx, dy, maskRect.origin.x, maskRect.origin.y, maskRect.size.width, maskRect.size.height];
     return YES;
-}
-
-/// OVERLAP variant (v1.27): position the Safari row over the
-/// native accessory at its REAL position, so a capsule tap is
-/// forwarded to the accessory at its real coordinates and
-/// SwiftUI accepts it. Fix #17 moved the ACCESSORY down to the
-/// capsule with a transform — dead: the touch was delivered
-/// but SwiftUI ignored it (its gesture area follows SwiftUI
-/// layout coordinates, not the UIKit transform). This does the
-/// opposite: the accessory is never moved (clipAccessoryToCapsule
-/// only clips it), and the ROW moves up to it. Capsule centre =
-/// accessory centre, from the accessory's frame found at
-/// runtime (the cached accessoryView; the frame rules are the
-/// same as the locator's, so it works on all phones — the
-/// owner's is 378x48 @y=773, the 15 Pro's 351x48 @y=713). The
-/// bottom area (where the tab bar was) stays empty — the
-/// accepted look tradeoff. Called from the 1s heartbeat and
-/// from clipAccessoryToCapsule (before its mask); idempotent,
-/// logs only on change. Falls back to the default bottom
-/// position (gap 0) when the accessory cannot be found, so the
-/// row is still usable on cold start.
-- (void)updateSafariRowOverlap {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self updateSafariRowOverlap]; });
-        return;
-    }
-    if (!self.enabled || !self.tabBarController) return;
-    if (![[self readStyle] isEqualToString:kStyleSafari]) return;
-    if (![self isPortraitInterface]) return;
-    CodaBarHostView *host = self.barHost;
-    UIView *capsule = self.middleCapsule;
-    if (!host || !capsule || !capsule.window) return;
-    UIWindow *window = capsule.window;
-    CGFloat gap = 0;
-    CGRect accFrame = CGRectZero;
-    UIView *acc = self.accessoryView;
-    if (acc && acc.window == window) {
-        accFrame = [self untransformedFrameOfView:acc inContainer:window];
-        if (accFrame.size.height >= 30.0 && accFrame.size.height <= 80.0 &&
-            accFrame.size.width >= window.bounds.size.width * 0.5) {
-            CGFloat rowBottom = CGRectGetMidY(accFrame) + kBarHeight / 2.0;
-            gap = window.bounds.size.height - rowBottom;
-            gap = MAX(gap, kBarBottomMin);
-            gap = MIN(gap, window.bounds.size.height - kBarHeight - 1.0);
-        } else {
-            accFrame = CGRectZero;
-        }
-    }
-    if (fabs(gap - self.lastOverlapGap) < 0.5) return;
-    self.lastOverlapGap = gap;
-    host.overlapBottomGap = gap;
-    [host setNeedsLayout];
-    [host layoutIfNeeded];
-    if (gap > 0) {
-        [self diagLog:@"ROW overlap acc %.0fx%.0f @y=%.0f gap=%.0f",
-            accFrame.size.width, accFrame.size.height,
-            accFrame.origin.y, gap];
-    } else {
-        [self diagLog:@"ROW overlap off (no accessory), default bottom"];
-    }
 }
 
 /// Install the capsule's pan + tap on the window (one pair per live
@@ -5607,22 +8029,21 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 /// Window tap detector (fix #16): the capsule's tap was already
 /// forwarded to the native mini player by hitTest, so this only
-/// finds out whether it worked. On fire, wait 0.4s (long enough
-/// for the sheet to present — presentedViewController is set
-/// synchronously at presentation start) and verify: if Now
-/// Playing is open, do nothing; if not, run the existing fallback
-/// chain (openNowPlayingAtPoint: reveal → direct hit → tap
-/// gesture → widest button → accessibility). That keeps the
-/// owner's phone working through the accessibility route even if
-/// the passthrough ever misses on it. A tap must never start
-/// playback or change a track — the fallback only ever opens Now
-/// Playing.
+/// finds out whether it worked. LATENCY FIX (v1.27 publisher-send):
+/// try the publisher-send FIRST, synchronously — it is the route
+/// that works on all phones, and the key-path setter flips the flag
+/// synchronously, so a getter re-read confirms it immediately with
+/// no 0.4s wait. If it opened Now Playing (or the passthrough
+/// already did), return. If not, fall back to the existing chain
+/// immediately (openNowPlayingAtPoint:, publisher-send first, then
+/// reveal → direct hit → tap gesture → widest button →
+/// accessibility). A tap must never start playback or change a
+/// track — the fallback only ever opens Now Playing.
 - (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap {
     if (tap.state != UIGestureRecognizerStateEnded) return;
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleSafari]) return;
     if (![self isPortraitInterface]) return;
-    if (self.passthroughFallbackPending) return;
     if (self.revealRetryPending) return;
     UIWindow *window = (UIWindow *)tap.view;
     if (![window isKindOfClass:[UIWindow class]]) window = [self hostWindow];
@@ -5630,35 +8051,94 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CGPoint pointInWindow = [tap locationInView:window];
     [self diagLog:@"TAP passthrough tap at (%.0f,%.0f) style=safari acc=%p",
         pointInWindow.x, pointInWindow.y, self.accessoryView];
-    self.passthroughFallbackPending = YES;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        strongSelf.passthroughFallbackPending = NO;
-        UITabBarController *tabs = strongSelf.tabBarController;
-        if (!tabs) return;
-        BOOL open = [strongSelf isNowPlayingOpen];
-        UIViewController *top = [strongSelf topViewController];
-        [strongSelf diagLog:@"TAP verify nowPlaying=%d top=%@ presented=%@",
-            (int)open,
-            top ? CodaShortClassName([top class]) : @"-",
-            tabs.presentedViewController ? CodaShortClassName([tabs.presentedViewController class]) : @"-"];
-        if (open) return;
-        if (![[strongSelf readStyle] isEqualToString:kStyleSafari]) return;
-        if (![strongSelf isPortraitInterface]) return;
-        [strongSelf diagLog:@"TAP passthrough no open, fallback"];
-        [strongSelf openNowPlayingAtPoint:pointInWindow];
-    });
+    // Publisher-send first: if the passthrough already opened it,
+    // the flag is set and there is nothing to do; if the closure
+    // flips it, Now Playing opens immediately — no 0.4s wait.
+    if ([self isShowNowPlayingFlagSet]) {
+        [self diagLog:@"TAP already open (passthrough), skip"];
+        return;
+    }
+    if ([self openNowPlayingViaPublisherSend]) {
+        [self diagLog:@"TAP OK via publisher-send (first)"];
+        [self scheduleNowPlayingVerify];
+        return;
+    }
+    // Publisher-send did not open it — fall back immediately (no
+    // 0.4s wait). openNowPlayingAtPoint: tries publisher-send first
+    // again (harmless — the guards fail fast if unresolvable) and
+    // then the other routes in their previous order.
+    [self diagLog:@"TAP publisher-send first failed, fallback now"];
+    [self openNowPlayingAtPoint:pointInWindow];
+}
+
+/// v1.31: cancel the Now Playing dismissal shrink-back the
+/// moment the user interacts (tab tap / swipe-up to explore).
+/// The shrink (0.92 scale + 0.55 alpha, animated alongside the
+/// dismissal) is meant to be revealed growing back as the sheet
+/// leaves; if the user switches tab immediately after exit the
+/// still-running animation reads as a shrink-blur flicker
+/// (user report 2026-12-14; waiting a moment = animation done
+/// = no flicker). Pin identity/alpha with animations removed.
+- (void)cancelDismissalShrinkForInteraction:(NSString *)reason {
+    if (!self.dismissalTransitionInFlight) return;
+    self.dismissalShrinkGeneration++;
+    self.dismissalTransitionInFlight = NO;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self.barRow.layer removeAllAnimations];
+    self.barRow.transform = CGAffineTransformIdentity;
+    self.barRow.alpha = 1.0;
+    [CATransaction commit];
+    [self diagLog:@"FG safari dismissal-shrink cancelled reason=%@",
+        reason ?: @"-"];
 }
 
 - (void)swipeUpToExplore {
+    [self cancelDismissalShrinkForInteraction:@"swipe-up-explore"];
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
     // custom fix: from the resident bar over Now Playing, swipe-up
     // leaves the player and lands on explore.
     [self dismissNowPlayingCoverIfNeeded];
-    if (tabs.selectedIndex == 1) return;
+    if (tabs.selectedIndex == 1) {
+        // v1.35 test (user 2026-12-16): already on 探索 — swipe up
+        // on the bar returns the page to its top instead of doing
+        // nothing. Pushed stack pops to root first (native
+        // re-tap behaviour); otherwise animate the main scroll
+        // view to -adjustedContentInset.top.
+        UIViewController *vc = tabs.selectedViewController;
+        UINavigationController *nav =
+            [vc isKindOfClass:[UINavigationController class]]
+                ? (UINavigationController *)vc
+                : vc.navigationController;
+        if (nav && nav.viewControllers.count > 1) {
+            [self diagLog:@"FG safari swipe-up-top pop-to-root depth=%ld",
+                (long)nav.viewControllers.count];
+            [nav popToRootViewControllerAnimated:YES];
+            return;
+        }
+        UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+        if (!scroll) {
+            [self diagLog:@"FG safari swipe-up-top no-scroll"];
+            return;
+        }
+        CGFloat topOffset = -scroll.adjustedContentInset.top;
+        if (self.exploreTopSearchEnabled &&
+            scroll.contentOffset.y <= topOffset + 1) {
+            // Already at the top: pop the search input instead.
+            [self diagLog:@"FG safari swipe-up-top at-top search=1 offY=%.0f",
+                scroll.contentOffset.y];
+            [self focusExploreSearchField:@"safari-swipe-up"];
+            return;
+        }
+        [self diagLog:@"FG safari swipe-up-top fromOffY=%.0f topOffY=%.0f insetTop=%.0f",
+            scroll.contentOffset.y, topOffset,
+            scroll.adjustedContentInset.top];
+        [scroll setContentOffset:CGPointMake(scroll.contentOffset.x,
+                                              topOffset)
+                        animated:YES];
+        return;
+    }
     tabs.selectedIndex = 1;
     [self refreshTabButtons];
 }
@@ -5684,6 +8164,20 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // Remember the direction so the next track change slides that way.
     self.slideNext = left;
     self.slidePending = YES;
+    self.slidePendingSince = [NSDate date];
+    // New track may load slowly: spinner until it really plays.
+    self.playPauseShowsPlaying = YES;
+    self.playIntentPlaying = YES;
+    [self setPlayLoading:YES reason:left ? @"swipe-next" : @"swipe-prev"];
+    // Poll early for the new metadata: the info-center title often
+    // lags the track change, and the 0.5s post-action refresh / 1s
+    // timer would fire the slide late. These one-shot checks are
+    // harmless if the title hasn't changed yet (refreshNowPlaying
+    // keeps slidePending until it does, or it times out).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [self refreshNowPlaying]; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [self refreshNowPlaying]; });
     [self performPlayerAction:left ? 2 : 1];
 }
 
@@ -5696,16 +8190,44 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)selectTab:(NSInteger)index {
+    [self cancelDismissalShrinkForInteraction:@"tab-tap"];
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
     // custom fix: side buttons stay resident over Now Playing; tapping
     // one exits the player to that tab.
     [self dismissNowPlayingCoverIfNeeded];
     if (tabs.selectedIndex == index) {
-        // Reselect: pop to root, like the fork's popToRoot.
+        // v1.35 (user 2026-12-16): Safari side buttons
+        // (推荐/音乐库) re-tapped on their own page must return
+        // to the top, like native re-tap. Previously this only
+        // popped a pushed stack and did nothing at the root, so
+        // a scrolled root page never went back up. Same route
+        // as the v1.35 explore swipe-up-top: pushed stack pops
+        // to root first, otherwise animate the main scroll view
+        // to -adjustedContentInset.top.
         UIViewController *vc = tabs.selectedViewController;
-        if ([vc isKindOfClass:[UINavigationController class]]) {
-            [(UINavigationController *)vc popToRootViewControllerAnimated:YES];
+        UINavigationController *nav =
+            [vc isKindOfClass:[UINavigationController class]]
+                ? (UINavigationController *)vc
+                : vc.navigationController;
+        if (nav && nav.viewControllers.count > 1) {
+            [self diagLog:@"FG safari reselect-top pop-to-root sel=%ld depth=%ld",
+                (long)index, (long)nav.viewControllers.count];
+            [nav popToRootViewControllerAnimated:YES];
+        } else {
+            UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+            if (!scroll) {
+                [self diagLog:@"FG safari reselect-top no-scroll sel=%ld",
+                    (long)index];
+            } else {
+                CGFloat topOffset = -scroll.adjustedContentInset.top;
+                [self diagLog:@"FG safari reselect-top sel=%ld fromOffY=%.0f topOffY=%.0f insetTop=%.0f",
+                    (long)index, scroll.contentOffset.y, topOffset,
+                    scroll.adjustedContentInset.top];
+                [scroll setContentOffset:CGPointMake(scroll.contentOffset.x,
+                                                      topOffset)
+                                animated:YES];
+            }
         }
     } else {
         tabs.selectedIndex = index;
@@ -5713,8 +8235,244 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [self refreshTabButtons];
 }
 
+/// Spinner overlay for a play button while loading: a medium
+/// activity indicator centred where the icon sits, coloured
+/// with the button tint (appearance-aware via the same tint
+/// updates that colour the icon). The button stays tappable —
+/// tapping during loading pauses (user requirement).
+- (UIActivityIndicatorView *)playSpinnerForButton:(UIButton *)button {
+    if (!button) return nil;
+    for (UIView *sub in button.subviews) {
+        if ([sub isKindOfClass:[UIActivityIndicatorView class]])
+            return (UIActivityIndicatorView *)sub;
+    }
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    spinner.hidesWhenStopped = YES;
+    spinner.userInteractionEnabled = NO;
+    spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    [button addSubview:spinner];
+    [NSLayoutConstraint activateConstraints:@[
+        [spinner.centerXAnchor constraintEqualToAnchor:button.centerXAnchor],
+        [spinner.centerYAnchor constraintEqualToAnchor:button.centerYAnchor],
+    ]];
+    return spinner;
+}
+
+/// Render the shared play state on all three buttons (Safari
+/// capsule, drawn expanded, drawn pill): loading = spinner,
+/// no icon; playing = pause icon; paused = play icon.
+- (void)applyPlayButtonState {
+    NSArray<UIButton *> *buttons = @[
+        self.playPauseButton ?: (UIButton *)[NSNull null],
+        self.drawnExpandedPlayButton ?: (UIButton *)[NSNull null],
+        self.drawnPillPlayButton ?: (UIButton *)[NSNull null]];
+    for (id obj in buttons) {
+        if (![obj isKindOfClass:[UIButton class]]) continue;
+        UIButton *button = obj;
+        UIActivityIndicatorView *spinner = [self playSpinnerForButton:button];
+        if (self.playLoading) {
+            [button setImage:nil forState:UIControlStateNormal];
+            spinner.color = button.tintColor;
+            [spinner startAnimating];
+        } else {
+            [spinner stopAnimating];
+            BOOL drawn = (button != self.playPauseButton);
+            NSString *symbol = self.playPauseShowsPlaying
+                ? @"pause.fill" : @"play.fill";
+            UIImage *image = [UIImage systemImageNamed:symbol];
+            // Smaller glyph only; every button frame (tap area)
+            // stays exactly as before.
+            UIImageSymbolConfiguration *config =
+                [UIImageSymbolConfiguration
+                    configurationWithPointSize:(drawn ? 15.5 : 14.5)
+                                        weight:UIImageSymbolWeightRegular];
+            image = [image imageByApplyingSymbolConfiguration:config];
+            [button setImage:image forState:UIControlStateNormal];
+        }
+    }
+}
+
+/// Enter/leave the loading state. Entering starts a 0.25s poll
+/// so the spinner hands over to the pause icon promptly once
+/// playback really starts; leaving stops it. No timeout: a
+/// slow song keeps the spinner until it plays or the user
+/// taps to pause (user requirement).
+- (void)setPlayLoading:(BOOL)loading reason:(NSString *)reason {
+    if (self.playLoading == loading) { [self applyPlayButtonState]; return; }
+    self.playLoading = loading;
+    self.playLoadingSince = loading ? [NSDate date] : nil;
+    [self diagLog:@"FG play-state %@ reason=%@",
+        loading ? @"loading" : @"loading-end", reason];
+    [self.playLoadingPollTimer invalidate];
+    self.playLoadingPollTimer = nil;
+    if (loading) {
+        self.playLoadingPollTimer = [NSTimer
+            scheduledTimerWithTimeInterval:0.25
+                                    target:self
+                                  selector:@selector(playLoadingPollTick)
+                                  userInfo:nil
+                                   repeats:YES];
+    }
+    [self applyPlayButtonState];
+}
+
+- (void)playLoadingPollTick {
+    if (!self.playLoading) {
+        [self.playLoadingPollTimer invalidate];
+        self.playLoadingPollTimer = nil;
+        return;
+    }
+    [self refreshNowPlaying];
+    if (self.drawnActive) [self refreshDrawnNowPlaying];
+}
+
+/// Shared sync verdict from refreshNowPlaying /
+/// refreshDrawnNowPlaying. While loading, only REAL playback
+/// (rate > 0 and elapsed advancing between syncs) ends the
+/// spinner — a not-yet-playing sync keeps it, never reverting
+/// to the play icon (the reported flip-flop). Outside loading
+/// the previous grace-window behaviour is unchanged.
+- (void)notePlaybackSyncRatePlaying:(BOOL)ratePlaying
+                            playing:(BOOL)playing
+                            elapsed:(NSNumber *)elapsedNum
+                       titleChanged:(BOOL)titleChanged
+                           identity:(NSString *)identity {
+    double elapsed = elapsedNum ? [elapsedNum doubleValue] : -1;
+    double prevElapsed = self.playSyncLastElapsed;
+    BOOL elapsedAdvanced = NO;
+    if (elapsed >= 0) {
+        if (prevElapsed >= 0 && elapsed > prevElapsed + 0.02)
+            elapsedAdvanced = YES;
+        self.playSyncLastElapsed = elapsed;
+    }
+    // liquidglass22: new track identity = a song was tapped,
+    // the queue auto-advanced, or a swipe/transport landed.
+    // First identity after launch only records (stale leftover
+    // metadata must not spin). A changed identity is playback
+    // intent by itself — even from paused, tapping a song
+    // means play it — so unless audio is already really
+    // advancing, enter loading now; never show the play icon
+    // and flip to pause when the load finishes.
+    BOOL identityChanged = identity.length > 0 &&
+        self.lastTrackIdentity.length > 0 &&
+        ![identity isEqualToString:self.lastTrackIdentity];
+    if (identity.length > 0) self.lastTrackIdentity = identity;
+    if (identityChanged) {
+        // v1.32 pause audit: metadata identity can settle
+        // (album/duration arriving) right after an explicit
+        // pause tap; that must not resurrect the loading
+        // spinner / playing intent the user just cancelled.
+        // A real song tap later (outside this window, or
+        // with rate already playing) still spins as before.
+        if (!self.playIntentPlaying && !ratePlaying &&
+            self.hasOptimisticPlayPause &&
+            self.optimisticPlayPauseTime &&
+            [[NSDate date] timeIntervalSinceDate:
+                self.optimisticPlayPauseTime] < 2.5) {
+            [self diagLog:@"FG play-state identity-after-pause ignored identity=%@", identity];
+            self.playPauseShowsPlaying = NO;
+            [self applyPlayButtonState];
+            return;
+        }
+        self.playIntentPlaying = YES;
+        // Elapsed from the previous track proves nothing about
+        // this one; require a fresh advance to end loading.
+        self.playSyncLastElapsed = elapsed;
+        elapsedAdvanced = NO;
+        if (!self.playLoading) {
+            // Always spin on first sight of a new track: rate
+            // can read 1.0 and the stale-rate guard can call it
+            // playing while elapsed is still frozen at 0 during
+            // the load — that is exactly the reported flip.
+            // The 0.25s poll ends the spinner as soon as
+            // elapsed really advances, so a fast song only
+            // spins briefly, like native.
+            self.playPauseShowsPlaying = YES;
+            [self diagLog:@"FG play-state track-change inferred identity=%@ rate=%d elapsed=%.1f",
+                identity, (int)ratePlaying, elapsed];
+            [self setPlayLoading:YES reason:@"track-change"];
+            return;
+        }
+    }
+    // Same track restarted (tapping the current song again):
+    // elapsed fell back near zero while rate stopped and
+    // playback was intended/showing. Seek-while-playing keeps
+    // rate > 0, seek-while-paused has no intent — neither spins.
+    if (!self.playLoading && !identityChanged && !ratePlaying &&
+        (self.playIntentPlaying || self.playPauseShowsPlaying) &&
+        prevElapsed > 2.0 && elapsed >= 0 && elapsed < 2.0 &&
+        elapsed < prevElapsed - 2.0) {
+        self.playPauseShowsPlaying = YES;
+        [self diagLog:@"FG play-state restart inferred prev=%.1f elapsed=%.1f",
+            prevElapsed, elapsed];
+        [self setPlayLoading:YES reason:@"song-tap"];
+        return;
+    }
+    if (self.playLoading) {
+        if (ratePlaying && elapsedAdvanced && self.seenRealPlaybackWrite) {
+            NSTimeInterval waited = self.playLoadingSince ?
+                [[NSDate date] timeIntervalSinceDate:self.playLoadingSince] : 0;
+            [self diagLog:@"FG play-state playing detected waited=%.1fs", waited];
+            self.hasOptimisticPlayPause = NO;
+            self.playPauseShowsPlaying = YES;
+            self.playIntentPlaying = YES;
+            [self setPlayLoading:NO reason:@"playing"];
+        }
+        // else: still loading — keep the spinner.
+        return;
+    }
+    BOOL graceActive = self.hasOptimisticPlayPause &&
+        self.optimisticPlayPauseTime &&
+        [[NSDate date] timeIntervalSinceDate:self.optimisticPlayPauseTime] < 1.5;
+    if (!graceActive || playing == self.playPauseShowsPlaying) {
+        self.hasOptimisticPlayPause = NO;
+        self.playPauseShowsPlaying = playing;
+        if (playing) self.playIntentPlaying = YES;
+        [self applyPlayButtonState];
+    }
+}
+
+/// One tap handler for all three play buttons.
+/// paused -> loading spinner + toggle; loading -> pause
+/// directly (play icon, spinner cancelled); playing -> pause.
+- (void)handlePlayPauseTapWithSource:(NSString *)source {
+    if (self.playLoading) {
+        [self diagLog:@"FG play-state tap-during-loading pause src=%@", source];
+        self.playIntentPlaying = NO;
+        self.playPauseShowsPlaying = NO;
+        self.hasOptimisticPlayPause = YES;
+        self.optimisticPlayPauseTime = [NSDate date];
+        [self setPlayLoading:NO reason:@"tap-pause"];
+        [self performPlayerAction:0];
+        return;
+    }
+    if (self.playPauseShowsPlaying) {
+        self.playIntentPlaying = NO;
+        self.playPauseShowsPlaying = NO;
+        self.hasOptimisticPlayPause = YES;
+        self.optimisticPlayPauseTime = [NSDate date];
+        [self applyPlayButtonState];
+        [self performPlayerAction:0];
+        return;
+    }
+    self.playIntentPlaying = YES;
+    self.playPauseShowsPlaying = YES;
+    self.hasOptimisticPlayPause = YES;
+    self.optimisticPlayPauseTime = [NSDate date];
+    [self setPlayLoading:YES reason:source];
+    [self performPlayerAction:0];
+}
+
 - (void)playPauseTapped:(id)sender {
-    [self performPlayerAction:0]; // toggle play/pause
+    [self handlePlayPauseTapWithSource:@"safari-tap"];
+}
+
+/// Kept for existing callers: icon state now renders through
+/// applyPlayButtonState (spinner wins while loading).
+- (void)setPlayPauseButtonPlaying:(BOOL)playing {
+    self.playPauseShowsPlaying = playing;
+    [self applyPlayButtonState];
 }
 
 /// action: 0 = toggle play/pause, 1 = previous, 2 = next.
@@ -5840,13 +8598,108 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 ///  UIKit's real hitTest — the real front-to-back order — instead
 ///  of hit-testing the accessory's own subtree. The older routes
 ///  remain as fallbacks.
+///
+/// LATENCY FIX: read the showNowPlaying flag synchronously (getter
+/// only, never a setter). YES when the flag is already set — Now
+/// Playing is opening or open, so no tap route needs to run. NO
+/// when it cannot be read (resolution / singleton failure) — the
+/// caller then runs the routes as usual.
+- (BOOL)isShowNowPlayingFlagSet {
+    if (!CodaResolvePlayerAddresses()) return NO;
+    id svc = CodaPlayerServiceInstance();
+    if (!svc || !CodaIsValidPlayerService(svc)) return NO;
+    uintptr_t getterAddr = CodaResolveShowNowPlayingAddress();
+    if (getterAddr == 0) return NO;
+    return CodaPlayerShowNowPlaying(getterAddr, svc);
+}
+/// PUBLISHER-SEND TEST BUILD (v1.27, option 4 — FIRST in the Safari
+/// tap chain, latency fix): set PlayerService.showNowPlaying = true by
+/// calling the native mini player's own tap closure. The closure is
+/// the app's Button action for the mini player; calling it runs the
+/// exact code path the native tap runs (key-path set -> value update
+/// + CurrentValueSubject emit -> SwiftUI presents Now Playing).
+/// Only runs when the getter currently reads false (if already true,
+/// there is nothing to do). Returns YES only when the getter reads
+/// true immediately after the call (synchronous verify — the
+/// key-path setter updates the value synchronously, so no 0.4s wait
+/// is needed); returns NO (and logs why) if the direct path is
+/// unavailable, the singleton is unverified, the getter cannot be
+/// resolved, the flag is already true, or the closure cannot be
+/// resolved — or if the flag still reads false after the call, in
+/// which case the caller falls back to the other routes immediately.
+/// Main thread only (PlayerService is @MainActor); the tap chain is
+/// main-thread only. The closure is called as a plain C function: it
+/// is a () -> Void Swift closure whose context arrives in x0 (the C
+/// first-argument register), and it reads the PlayerService from [x0]
+/// — so a C call passing the context box in x0 is exactly what it
+/// expects. Do NOT use the Swift trampolines here: they force x0=0 /
+/// self into x20, which would hand the closure a null context and
+/// crash on [x0]. The context box is a stack buffer [PlayerService,
+/// 0]; the closure only reads [x0] synchronously and never passes
+/// the box onward, so it cannot be retained past the call. A wrong
+/// calling convention here crashes — that is the known risk of this
+/// test build; the .ips will show the closure as the frame.
+- (BOOL)openNowPlayingViaPublisherSend {
+    if (!CodaResolvePlayerAddresses()) {
+        [self diagLog:@"TAP publisher send skipped (no direct path)"];
+        return NO;
+    }
+    id svc = CodaPlayerServiceInstance();
+    if (!svc || !CodaIsValidPlayerService(svc)) {
+        [self diagLog:@"TAP publisher send skipped (bad singleton)"];
+        return NO;
+    }
+    uintptr_t getterAddr = CodaResolveShowNowPlayingAddress();
+    if (getterAddr == 0) {
+        [self diagLog:@"TAP publisher send skipped (no getter)"];
+        return NO;
+    }
+    if (CodaPlayerShowNowPlaying(getterAddr, svc)) {
+        [self diagLog:@"TAP publisher send skipped (already open)"];
+        return NO;
+    }
+    uintptr_t closureAddr = CodaResolveMiniPlayerSetClosureAddress();
+    if (closureAddr == 0) {
+        [self diagLog:@"TAP publisher send skipped (no closure)"];
+        return NO;
+    }
+    void *box[2];
+    box[0] = (__bridge void *)svc;
+    box[1] = NULL;
+    [self diagLog:@"TAP publisher send showNowPlaying=true closure=%p", (void *)closureAddr];
+    typedef void (*MiniPlayerSetClosureFn)(void *);
+    MiniPlayerSetClosureFn fn = (MiniPlayerSetClosureFn)closureAddr;
+    fn((void *)box);
+    // LATENCY FIX: verify synchronously — the key-path setter updates
+    // the value synchronously, so the getter must read true right
+    // away. YES means Now Playing is opening; the caller stops here.
+    // NO (flag still false) means the closure did not flip it; the
+    // caller falls back to the other routes immediately (no 0.4s wait).
+    if (CodaPlayerShowNowPlaying(getterAddr, svc)) {
+        [self diagLog:@"TAP publisher send verified showNowPlaying=1"];
+        return YES;
+    }
+    [self diagLog:@"TAP publisher send called but flag still 0"];
+    return NO;
+}
+
 - (void)openNowPlayingAtPoint:(CGPoint)pointInWindow {
     // v1.26 (eighth pass, diagnostic only): the routes and their
     // order are v1.25 exactly — only the outcome is logged (which
     // route fired, or all routes failed + bottom-zone dump), plus
     // a 0.35s verify line saying whether Now Playing opened.
+    // LATENCY FIX (v1.27 publisher-send): the publisher-send runs
+    // FIRST now (it is the route that works on all phones, verified
+    // synchronously inside the call); the other routes are fallbacks
+    // in their previous order. If the flag is already set (the
+    // passthrough already worked), there is nothing to do.
     NSString *route = nil;
-    if ([self openNowPlayingViaRevealAtPoint:pointInWindow]) route = @"reveal";
+    if ([self isShowNowPlayingFlagSet]) {
+        [self diagLog:@"TAP already open, skip chain"];
+        return;
+    }
+    if ([self openNowPlayingViaPublisherSend]) route = @"publisher-send";
+    else if ([self openNowPlayingViaRevealAtPoint:pointInWindow]) route = @"reveal";
     else if (self.revealRetryPending) {
         // v1.27 (third pass): a delayed reveal retry is in flight
         // (tab bar still visible). The retry logs TAP OK / FAILED
@@ -5950,10 +8803,15 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     for (UIView *sub in view.subviews) {
         if (*remaining <= 0) break;
         (*remaining)--;
+        // v1.27 rotation bug: never return tab-bar container
+        // chrome (see locateAccessoryFromView) — belt and braces,
+        // the 30-80pt height rule already rejects the 83pt wrapper.
+        if ([self isTabBarContainerChromeView:sub]) continue;
         if ([self isPluginOwnedView:sub]) continue;
         if ([self isPlatterView:sub]) continue;
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
         if ([sub isKindOfClass:[UITabBar class]]) continue;
+        if ([self isInPresentedViewController:sub]) continue;
         CGRect frame = [self untransformedFrameOfView:sub inContainer:topContainer];
         CGFloat bottomGap = tabBarTop - CGRectGetMaxY(frame);
         if (bottomGap >= -1.0 && bottomGap <= 24.0 &&
@@ -5994,10 +8852,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (tabBarTop <= 0) tabBarTop = window.bounds.size.height - 83.0;
     CGFloat bottomGap = tabBarTop - CGRectGetMaxY(frame);
     if (bottomGap >= -1.0 && bottomGap <= 24.0) return YES;
-    // OVERLAP variant (v1.27): the capsule now overlaps the
-    // accessory at its real position (the row moved up to it),
-    // so a graphics view centred on the capsule is the native
-    // mini player at its real coordinates — accept it when its
+    // v1.27 fix #17: the accessory may have been MOVED down to
+    // the capsule frame (positionAccessoryAtCapsule) — its
+    // transformed frame then sits ~37–63pt below the tab-bar top,
+    // so the original-position check above fails. A moved
+    // accessory is centred on the capsule: accept it when its
     // centre lies inside the capsule's frame. (The capsule is
     // plugin-owned and excluded above, and song rows live in
     // scroll views, so no other _UIGraphicsView of this size can
@@ -6066,10 +8925,18 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// subtree contains a UITabBar.
 - (UIView *)findBottomAnchoredBarInView:(UIView *)view topContainer:(UIView *)topContainer {
     for (UIView *sub in view.subviews) {
+        // v1.27 rotation bug: never return tab-bar container
+        // chrome — the _UITabBarContainerWrapperView (420x83)
+        // passes the relaxed geometry (height 1-160) and holds
+        // no UITabBar in its subtree, so without this skip the
+        // structural tier returns it as the "accessory" after a
+        // rotation and the move masks the wrong view.
+        if ([self isTabBarContainerChromeView:sub]) continue;
         if ([self isPluginOwnedView:sub]) continue;
         if ([self isPlatterView:sub]) continue;
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
         if ([sub isKindOfClass:[UITabBar class]]) continue;
+        if ([self isInPresentedViewController:sub]) continue;
         if ([self diagViewLooksLikeAccessoryRelaxedGeometry:sub inContainer:topContainer] &&
             ![self diagSubtreeContainsTabBar:sub]) return sub;
         UIView *deeper = [self findBottomAnchoredBarInView:sub topContainer:topContainer];
@@ -6272,7 +9139,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             [strongSelf diagLog:@"TAP reveal retry aborted (no window)"];
             return;
         }
-        if (![[strongSelf readStyle] isEqualToString:kStyleSafari] || ![strongSelf isPortraitInterface]) {
+        if ((![[strongSelf readStyle] isEqualToString:kStyleSafari] && !strongSelf.drawnActive) || ![strongSelf isPortraitInterface]) {
             // Style / orientation changed mid-wait — the
             // style-switch path already restores the stock bar;
             // do not touch the tab bar here.
@@ -6293,6 +9160,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         // guarded on revealRetryPending now, so this is belt and
         // braces — and it covers any other path that unhid it.)
         if (strongSelf.barHost) strongSelf.barHost.hidden = YES;
+        if (strongSelf.drawnHost) strongSelf.drawnHost.hidden = YES;
         UIView *retryAccessory = [strongSelf locateAccessoryInView:retryTabs.view];
         if (!retryAccessory) retryAccessory = [strongSelf locateAccessoryByGeometryInView:retryTabs.view];
         if (!retryAccessory) retryAccessory = [strongSelf locateAccessoryInMainWindow];
@@ -6399,6 +9267,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         }
     }
     if (self.barHost) self.barHost.hidden = capsuleWasHidden;
+    if (self.drawnActive && self.drawnHost) self.drawnHost.hidden = NO;
 }
 
 /// v1.27 fix #4: is this view part of the tab bar's own chrome
@@ -6940,6 +9809,1105 @@ static void collectAccessibleElementsInView(UIView *view,
     return CGRectZero;
 }
 
+
+#pragma mark - Page luminance appearance (liquidglass18)
+
+/// Sample the page's own luminance (window rendered at
+/// 6% scale with both plugin hosts hidden, rows 5%-85%
+/// so chrome/accessory areas do not vote). Native iOS 26
+/// chrome adapts to content luminance; trait sources do
+/// not: in system dark on a light page (user video
+/// 2026-12-14, beige playlist page) window/scroll/tab
+/// traits flip-flopped dark/light and any-Dark-wins kept
+/// both plugin bars dark grey with white icons while the
+/// original bar went light. Luminance is the page
+/// verdict; traits are only the fallback when sampling
+/// fails. Throttled to one render per 0.4s.
+- (CGFloat)pageLuminanceSampled:(BOOL *)outOK {
+    if (outOK) *outOK = NO;
+    // v1.32: never sample (window render) in landscape.
+    if (![self isPortraitInterface]) return -1;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.appearanceSampleTime > 0 &&
+        now - self.appearanceSampleTime < 0.4 &&
+        now >= self.appearanceResumeUntil &&
+        now >= self.appearancePageRefreshUntil) {
+        if (outOK) *outOK = YES;
+        return self.appearanceLuminance;
+    }
+    UIWindow *window = [self hostWindow];
+    if (!window || window.bounds.size.width < 10) return -1;
+    CGFloat scale = 0.06;
+    CGSize size = CGSizeMake(window.bounds.size.width * scale,
+                             window.bounds.size.height * scale);
+    BOOL barHidden = self.barHost.layer.hidden;
+    BOOL drawnHidden = self.drawnHost.layer.hidden;
+    self.barHost.layer.hidden = YES;
+    self.drawnHost.layer.hidden = YES;
+    UIGraphicsBeginImageContextWithOptions(size, YES, 1.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGContextScaleCTM(ctx, scale, scale);
+    [window.layer renderInContext:ctx];
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    self.barHost.layer.hidden = barHidden;
+    self.drawnHost.layer.hidden = drawnHidden;
+    CGImageRef cg = img.CGImage;
+    if (!cg) return -1;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (w < 4 || h < 4) return -1;
+    NSMutableData *data = [NSMutableData dataWithLength:w * h * 4];
+    CGContextRef bmp = CGBitmapContextCreate(
+        data.mutableBytes, w, h, 8, w * 4,
+        CGColorSpaceCreateDeviceRGB(),
+        (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    if (!bmp) return -1;
+    CGContextDrawImage(bmp, CGRectMake(0, 0, w, h), cg);
+    CGContextRelease(bmp);
+    const uint8_t *px = data.bytes;
+    // v1.32 test1: median luminance, not mean. Colourful
+    // cards scrolling through the sampled rows dragged
+    // the mean across the verdict thresholds (iOS 26
+    // flip report); the median tracks the page's own
+    // background and ignores minority card colours.
+    long hist[256] = {0};
+    long count = 0, darkCount = 0, lightCount = 0;
+    size_t y0 = (size_t)(h * 0.02), y1 = (size_t)(h * 0.98);
+    // v1.32 dark-mode fix (iOS 26 report 2026-12-14):
+    // a dark page with one large light album card made
+    // the whole-page dominant bin read light, so the
+    // drawn bar flipped white on dark pages. Judge the
+    // page BACKGROUND instead: pixels in the left/right
+    // margin strips (page bg shows there, cards are
+    // inset) vote in hist; whole-page dark/light pixel
+    // fractions gate the verdict in the resolver.
+    size_t margin = w / 12; if (margin < 1) margin = 1;
+    for (size_t y = y0; y < y1; y++) {
+        for (size_t x = 0; x < w; x++) {
+            const uint8_t *p = px + (y * w + x) * 4;
+            int lumByte = (int)(0.2126 * p[0] +
+                                0.7152 * p[1] +
+                                0.0722 * p[2]);
+            if (lumByte < 0) lumByte = 0;
+            if (lumByte > 255) lumByte = 255;
+            if (lumByte <= 64) darkCount++;
+            if (lumByte >= 150) lightCount++;
+            if (x < margin || x >= w - margin)
+                hist[lumByte]++;
+            count++;
+        }
+    }
+    if (!count) return -1;
+    self.appearanceDarkFrac =
+        (CGFloat)darkCount / (CGFloat)count;
+    self.appearanceLightFrac =
+        (CGFloat)lightCount / (CGFloat)count;
+    // v1.31 whole-page verdict (user: judge the whole
+    // page's overall light/dark, not the bar area):
+    // dominant background = smoothed histogram mode
+    // over the full page height (hosts hidden above).
+    // Scrolling cards/text are minority colours and
+    // cannot drag the mode across thresholds the way
+    // a mean/median over content could.
+    long binCount[32] = {0};
+    for (int i = 0; i < 256; i++) binCount[i / 8] += hist[i];
+    int bestBin = 0; long bestScore = -1;
+    for (int b = 0; b < 32; b++) {
+        long score = binCount[b] * 2 +
+            (b > 0 ? binCount[b - 1] : 0) +
+            (b < 31 ? binCount[b + 1] : 0);
+        if (score > bestScore) { bestScore = score; bestBin = b; }
+    }
+    CGFloat result = ((CGFloat)bestBin * 8.0 + 4.0) / 255.0;
+    // liquidglass20: a black sample (lum < 0.10) taken
+    // during the resume window is the window rendered
+    // before its first real frame (user log 2026-12-14:
+    // resume lum=0.04 -> dark, then lum=0.93 -> light).
+    // Do not cache it, so the next burst phase re-samples
+    // instead of the throttle replaying the black frame.
+    if (result < 0.10 &&
+        now < self.appearanceResumeUntil) {
+        if (outOK) *outOK = YES;
+        return result;
+    }
+    self.appearanceLuminance = result;
+    self.appearanceSampleTime = now;
+    if (outOK) *outOK = YES;
+    return self.appearanceLuminance;
+}
+
+/// Selected tab's navigation-stack depth (0 = unknown).
+/// SwiftUI NavigationStack pushes raise the UIKit nav
+/// depth, so this distinguishes a real push/pop from a
+/// same-page scroll-view identity hop.
+- (NSInteger)appearanceCurrentNavDepth {
+    UITabBarController *tabs = self.tabBarController;
+    UIViewController *sel = tabs.selectedViewController;
+    if (!sel) return 0;
+    // Selected tab may be the nav controller itself, a
+    // hosting controller inside it, or a hosting
+    // controller containing the SwiftUI stack's nav
+    // controller as a child — check all three, take the
+    // deepest stack found.
+    NSInteger best = 0;
+    NSMutableArray<UIViewController *> *queue =
+        [NSMutableArray arrayWithObject:sel];
+    if (sel.navigationController)
+        [queue addObject:sel.navigationController];
+    NSUInteger seen = 0;
+    while (queue.count > 0 && seen < 64) {
+        UIViewController *vc = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        seen++;
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            NSInteger d = (NSInteger)
+                ((UINavigationController *)vc).viewControllers.count;
+            if (d > best) best = d;
+        }
+        [queue addObjectsFromArray:vc.childViewControllers];
+    }
+    return best;
+}
+
+/// Shared appearance verdict for drawn + Safari hosts.
+/// Luminance first (light >= 0.60, dark <= 0.40, middle
+/// band keeps the current style — hysteresis), traits
+/// only as fallback. A flip must persist 0.25s before it
+/// applies (navigation transitions flip traits and
+/// content briefly; logs showed dark/light flip-flop).
+/// First resolve (current unspecified) applies at once.
+- (UIUserInterfaceStyle)resolvePageAppearanceCurrent:
+        (UIUserInterfaceStyle)current
+        scroll:(UIScrollView *)scroll
+        accessory:(UIView *)accessory
+        detail:(NSString **)outDetail {
+    UITabBarController *tabs = self.tabBarController;
+    UIWindow *window = [self hostWindow];
+    UIUserInterfaceStyle winStyle = window ?
+        window.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle scrollStyle = scroll ?
+        scroll.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle accStyle = accessory ?
+        accessory.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle tabStyle = tabs ?
+        tabs.tabBar.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    // liquidglass22 modal freeze: any presented modal on the
+    // tab controller or the selected tab's stack (Now
+    // Playing, settings, ...) freezes the verdict at the
+    // pre-modal value. presentedViewController stays
+    // non-nil through the whole dismissal, so the exit
+    // animation is covered too; sampling resumes on the
+    // first resolve after it clears, with the sample cache
+    // invalidated so the page underneath is re-read at once.
+    BOOL modalUp = tabs.presentedViewController != nil ||
+        tabs.selectedViewController.presentedViewController != nil;
+    // System light/dark toggled in-app (see property
+    // note): window trait change opens the immediate
+    // recolour window + delayed rechecks, bypassing
+    // scroll freeze/hold and modal-exit grace for this
+    // finite window only; afterwards same-page freeze
+    // resumes exactly as before. While a modal is up
+    // the freeze is untouched and exit refreshes.
+    if (winStyle != UIUserInterfaceStyleUnspecified) {
+        BOOL traitChanged =
+            self.appearanceLastWindowStyle !=
+                UIUserInterfaceStyleUnspecified &&
+            winStyle != self.appearanceLastWindowStyle;
+        if (traitChanged) {
+            CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
+            [self diagLog:@"FG appearance trait-change "
+                "%ld->%ld modal=%d keep=%ld",
+                (long)self.appearanceLastWindowStyle,
+                (long)winStyle, (int)modalUp, (long)current];
+            if (modalUp) {
+                self.appearanceTraitChangedWhileModal = YES;
+            } else {
+                // Freeze at the new style until genuine
+                // navigation (see property note); cancel
+                // pending recheck probes so none can land
+                // later and re-open judgement on this page.
+                self.appearanceModalExitGraceUntil = 0;
+                self.appearanceTraitRefreshUntil = 0;
+                self.appearanceTraitFreezeStyle = winStyle;
+                self.appearanceTraitFreezeNavDepth =
+                    [self appearanceCurrentNavDepth];
+                self.appearanceTraitFreezeSelectedIndex =
+                    tabs ? tabs.selectedIndex : -1;
+                self.appearanceRecheckGeneration++;
+                self.appearancePageRefreshUntil = 0;
+                self.appearanceScrollFreezeUntil = 0;
+                self.appearanceScrollFrozen = NO;
+                self.appearanceSampleTime = 0;
+                self.appearancePendingStyle =
+                    UIUserInterfaceStyleUnspecified;
+                [self diagLog:@"FG appearance trait-freeze "
+                    "keep=%ld depth=%ld sel=%ld",
+                    (long)winStyle,
+                    (long)self.appearanceTraitFreezeNavDepth,
+                    (long)self.appearanceTraitFreezeSelectedIndex];
+            }
+        }
+        self.appearanceLastWindowStyle = winStyle;
+    }
+    if (modalUp && current != UIUserInterfaceStyleUnspecified) {
+        if (!self.appearanceModalFrozen) {
+            self.appearanceRecheckGeneration++;
+            self.appearanceModalFrozen = YES;
+            self.appearanceModalAnchorNavDepth =
+                [self appearanceCurrentNavDepth];
+            [self diagLog:@"FG appearance modal-freeze keep=%ld "
+                "depth=%ld", (long)current,
+                (long)self.appearanceModalAnchorNavDepth];
+        }
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        if (outDetail) *outDetail = @"src=modal-freeze";
+        return current;
+    }
+    if (!modalUp && self.appearanceModalFrozen) {
+        // v1.33: modal exit is NOT a page change — the
+        // page underneath is the same page, so keep the
+        // pre-modal verdict and do not open the immediate
+        // recolour window. Close any window a dismissal
+        // will-appear opened, re-anchor identity to the
+        // (possibly recreated) scroll view so its hop is
+        // not read as a page change, and freeze same-page
+        // scrolling from here.
+        CFAbsoluteTime nowM = CFAbsoluteTimeGetCurrent();
+        self.appearanceModalFrozen = NO;
+        self.appearanceModalExitTime = nowM;
+        NSInteger depthM = [self appearanceCurrentNavDepth];
+        BOOL traitWhileModal =
+            self.appearanceTraitChangedWhileModal;
+        self.appearanceTraitChangedWhileModal = NO;
+        if (self.appearanceModalAnchorNavDepth > 0 &&
+            depthM > 0 &&
+            depthM != self.appearanceModalAnchorNavDepth) {
+            // Destination was pushed before this resolve:
+            // genuine navigation, not same-page exit.
+            // Recolour immediately from the new page; any
+            // trait freeze ends here too.
+            self.appearanceModalExitGraceUntil = 0;
+            self.appearanceTraitFreezeStyle =
+                UIUserInterfaceStyleUnspecified;
+            self.appearancePageRefreshUntil = nowM + 0.6;
+            self.appearanceScrollFreezeUntil = 0;
+            self.appearanceSampleTime = 0;
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            [self diagLog:@"FG appearance modal-exit-nav "
+                "depth=%ld->%ld refresh=1 trait=%d",
+                (long)self.appearanceModalAnchorNavDepth,
+                (long)depthM, (int)traitWhileModal];
+            [self scheduleAppearanceDelayedRecheck:
+                @"modal-exit-nav"];
+            // fall through to normal sampling below
+        } else if (traitWhileModal &&
+                   winStyle != UIUserInterfaceStyleUnspecified) {
+            // Theme toggled inside the modal (Coda settings
+            // sheet), back on the same page: freeze at the
+            // new style until genuine navigation, exactly
+            // like a non-modal trait change.
+            self.appearanceTraitFreezeStyle = winStyle;
+            self.appearanceTraitFreezeNavDepth = depthM;
+            self.appearanceTraitFreezeSelectedIndex =
+                tabs ? tabs.selectedIndex : -1;
+            self.appearanceRecheckGeneration++;
+            self.appearanceModalExitGraceUntil = nowM + 1.0;
+            self.appearancePageRefreshUntil = 0;
+            self.appearanceScrollFreezeUntil = 0;
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            if (scroll != nil) {
+                self.appearanceLastScroll = scroll;
+                self.appearanceLastOffset = scroll.contentOffset;
+            }
+            if (tabs && tabs.selectedIndex >= 0)
+                self.appearanceLastSelectedIndex = tabs.selectedIndex;
+            self.appearancePageIdentityKnown = YES;
+            [self diagLog:@"FG appearance trait-freeze "
+                "keep=%ld depth=%ld sel=%ld modal-exit",
+                (long)winStyle, (long)depthM,
+                (long)self.appearanceTraitFreezeSelectedIndex];
+            if (outDetail) *outDetail = @"src=trait-freeze";
+            return winStyle;
+        } else {
+        if (depthM > 0)
+            self.appearanceModalAnchorNavDepth = depthM;
+        self.appearanceRecheckGeneration++;
+        self.appearanceModalExitGraceUntil = nowM + 1.0;
+        self.appearancePageRefreshUntil = 0;
+        self.appearanceScrollFreezeUntil = nowM + 1.2;
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        if (scroll != nil) {
+            self.appearanceLastScroll = scroll;
+            self.appearanceLastOffset = scroll.contentOffset;
+        }
+        if (tabs && tabs.selectedIndex >= 0)
+            self.appearanceLastSelectedIndex = tabs.selectedIndex;
+        self.appearancePageIdentityKnown = YES;
+        [self diagLog:@"FG appearance modal-exit keep=%ld "
+            "freeze=1 grace=1.0 scroll=%p sel=%ld",
+            (long)current, scroll,
+            (long)(tabs ? tabs.selectedIndex : -1)];
+        if (outDetail) *outDetail = @"src=modal-exit-keep";
+        return current;
+        }
+    }
+    // Trait freeze gate (see property note): hold the
+    // new-mode verdict on this page no matter what
+    // scrolling / identity hops / will-appear bursts do;
+    // only a tab switch or nav-depth push/pop is genuine
+    // navigation and ends it with a normal page-change
+    // judgement.
+    if (self.appearanceTraitFreezeStyle !=
+            UIUserInterfaceStyleUnspecified) {
+        NSInteger selTF = tabs ? tabs.selectedIndex : -1;
+        NSInteger depthTF = [self appearanceCurrentNavDepth];
+        BOOL tabNavTF = selTF >= 0 &&
+            self.appearanceTraitFreezeSelectedIndex >= 0 &&
+            selTF != self.appearanceTraitFreezeSelectedIndex;
+        BOOL depthNavTF =
+            self.appearanceTraitFreezeNavDepth > 0 &&
+            depthTF > 0 &&
+            depthTF != self.appearanceTraitFreezeNavDepth;
+        if (tabNavTF || depthNavTF) {
+            CFAbsoluteTime nowTF = CFAbsoluteTimeGetCurrent();
+            [self diagLog:@"FG appearance trait-freeze end "
+                "reason=%@ depth=%ld->%ld sel=%ld->%ld",
+                tabNavTF ? @"tab" : @"nav",
+                (long)self.appearanceTraitFreezeNavDepth,
+                (long)depthTF,
+                (long)self.appearanceTraitFreezeSelectedIndex,
+                (long)selTF];
+            self.appearanceTraitFreezeStyle =
+                UIUserInterfaceStyleUnspecified;
+            self.appearanceModalExitGraceUntil = 0;
+            self.appearancePageRefreshUntil = nowTF + 0.6;
+            self.appearanceScrollFreezeUntil = 0;
+            self.appearanceSampleTime = 0;
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            [self scheduleAppearanceDelayedRecheck:
+                @"trait-freeze-end"];
+            // fall through to normal sampling below
+        } else {
+            if (scroll != nil) {
+                self.appearanceLastScroll = scroll;
+                self.appearanceLastOffset = scroll.contentOffset;
+            }
+            if (selTF >= 0)
+                self.appearanceLastSelectedIndex = selTF;
+            self.appearancePageIdentityKnown = YES;
+            self.appearanceLastResolveTime =
+                CFAbsoluteTimeGetCurrent();
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            if (outDetail) *outDetail = @"src=trait-freeze";
+            return self.appearanceTraitFreezeStyle;
+        }
+    }
+    // v1.32 test1 scroll freeze (see property note):
+    // never re-judge colour from content scrolling under
+    // the bar. A new scroll view (page push / tab
+    // switch) is not frozen, so entering a light/dark
+    // page still adapts; foreground resume and modal
+    // exit bypass via their own paths.
+    {
+        CFAbsoluteTime nowF = CFAbsoluteTimeGetCurrent();
+        BOOL resumingF = nowF < self.appearanceResumeUntil;
+        // Page change = new scroll-view identity or tab
+        // switch since the last resolve. That refreshes
+        // detection immediately (user: same-page scroll
+        // must not change colour, changing page must
+        // refresh at once); same-scroll scrolling below
+        // stays frozen exactly as before.
+        NSInteger selectedF = tabs ? tabs.selectedIndex : -1;
+        UIScrollView *lastScrollF = self.appearanceLastScroll;
+        BOOL scrollActiveF =
+            (scroll != nil &&
+             (scroll.isDragging || scroll.isDecelerating ||
+              scroll.panGestureRecognizer.state ==
+                  UIGestureRecognizerStateBegan ||
+              scroll.panGestureRecognizer.state ==
+                  UIGestureRecognizerStateChanged)) ||
+            // v1.33: identity can hop to a nested scroll
+            // view that is not itself dragging while the
+            // previous one is — that hop is mid-scroll,
+            // not a page change.
+            (lastScrollF != nil && lastScrollF != scroll &&
+             (lastScrollF.isDragging ||
+              lastScrollF.isDecelerating ||
+              lastScrollF.panGestureRecognizer.state ==
+                  UIGestureRecognizerStateBegan ||
+              lastScrollF.panGestureRecognizer.state ==
+                  UIGestureRecognizerStateChanged));
+        // v1.31 (iOS 26 still flipping while scrolling):
+        // main-scroll identity can hop between nested
+        // scroll views mid-scroll, and each hop opened
+        // the page-refresh bypass — colour flipped while
+        // scrolling despite the freeze. Identity change
+        // only counts as a page change when not actively
+        // scrolling; real push/pop/tab changes also fire
+        // willAppear/tab-switch refreshes.
+        BOOL tabChangedF = selectedF >= 0 &&
+            self.appearancePageIdentityKnown &&
+            selectedF != self.appearanceLastSelectedIndex;
+        if (tabChangedF)
+            self.appearanceModalExitGraceUntil = 0;
+        BOOL inModalGraceF =
+            nowF < self.appearanceModalExitGraceUntil;
+        // v1.33 re-issue: album/artist tapped inside Now
+        // Playing pushes AFTER dismissal, inside grace.
+        // Nav-depth change = genuine push/pop; end grace
+        // and recolour now. Same-page scrolling never
+        // changes depth, so the iOS 26 exit freeze holds.
+        NSInteger depthF = [self appearanceCurrentNavDepth];
+        BOOL modalNavF = inModalGraceF &&
+            self.appearanceModalAnchorNavDepth > 0 &&
+            depthF > 0 &&
+            depthF != self.appearanceModalAnchorNavDepth;
+        if (modalNavF) {
+            [self diagLog:@"FG appearance modal-exit-nav "
+                "depth=%ld->%ld refresh=1",
+                (long)self.appearanceModalAnchorNavDepth,
+                (long)depthF];
+            self.appearanceModalExitGraceUntil = 0;
+            inModalGraceF = NO;
+        }
+        BOOL pageChanged = self.appearancePageIdentityKnown &&
+            (modalNavF ||
+             ((scroll != nil && self.appearanceLastScroll != nil &&
+               scroll != self.appearanceLastScroll) &&
+              !scrollActiveF && !inModalGraceF) ||
+             tabChangedF);
+        if (selectedF >= 0)
+            self.appearanceLastSelectedIndex = selectedF;
+        if (scroll != nil || selectedF >= 0)
+            self.appearancePageIdentityKnown = YES;
+        if (pageChanged) {
+            self.appearancePageRefreshUntil = nowF + 0.6;
+            self.appearanceScrollFreezeUntil = 0;
+            self.appearanceSampleTime = 0;
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            [self diagLog:@"FG appearance page-change refresh "
+                "reason=identity sel=%ld scroll=%p keep=%ld",
+                (long)selectedF, scroll, (long)current];
+            [self scheduleAppearanceDelayedRecheck:@"identity"];
+        }
+        BOOL pageRefreshingF =
+            nowF < self.appearancePageRefreshUntil;
+        BOOL sameScroll = scroll != nil &&
+            scroll == self.appearanceLastScroll;
+        BOOL offsetMoving = sameScroll &&
+            self.appearanceLastResolveTime > 0 &&
+            nowF - self.appearanceLastResolveTime < 2.0 &&
+            (fabs(scroll.contentOffset.x -
+                  self.appearanceLastOffset.x) > 30.0 ||
+             fabs(scroll.contentOffset.y -
+                  self.appearanceLastOffset.y) > 30.0);
+        BOOL scrolling = scroll != nil &&
+            (scroll.isDragging || scroll.isDecelerating ||
+             scroll.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateBegan ||
+             scroll.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateChanged ||
+             offsetMoving);
+        if (scroll != nil) {
+            self.appearanceLastScroll = scroll;
+            self.appearanceLastOffset = scroll.contentOffset;
+        }
+        self.appearanceLastResolveTime = nowF;
+        if (scrolling && nowF < self.appearanceModalExitGraceUntil)
+            self.appearanceModalExitGraceUntil = nowF + 1.5;
+        if (scrolling && !resumingF && !pageRefreshingF &&
+            current != UIUserInterfaceStyleUnspecified) {
+            self.appearanceScrollFreezeUntil = nowF + 1.2;
+        }
+        if (!resumingF && !pageRefreshingF &&
+            current != UIUserInterfaceStyleUnspecified &&
+            nowF < self.appearanceScrollFreezeUntil) {
+            if (!self.appearanceScrollFrozen) {
+                self.appearanceScrollFrozen = YES;
+                [self diagLog:@"FG appearance scroll-freeze "
+                    "keep=%ld dragging=%d decel=%d moving=%d",
+                    (long)current,
+                    (int)(scroll && scroll.isDragging),
+                    (int)(scroll && scroll.isDecelerating),
+                    (int)offsetMoving];
+            }
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            if (outDetail)
+                *outDetail = @"src=scroll-freeze";
+            return current;
+        }
+        if (self.appearanceScrollFrozen) {
+            self.appearanceScrollFrozen = NO;
+            self.appearanceSampleTime = 0;
+            [self diagLog:@"FG appearance scroll-freeze end "
+                "keep=%ld", (long)current];
+        }
+    }
+    BOOL sampled = NO;
+    CGFloat lum = [self pageLuminanceSampled:&sampled];
+    BOOL resuming =
+        CFAbsoluteTimeGetCurrent() < self.appearanceResumeUntil;
+    BOOL pageRefreshing =
+        CFAbsoluteTimeGetCurrent() <
+            self.appearancePageRefreshUntil;
+    // liquidglass20: black/unrendered samples must never
+    // flip the verdict. During resume the window can
+    // render black before its first real frame
+    // (lum ~0.04 in the user log), and liquidglass19
+    // applied that instantly as a dark verdict, so in
+    // light mode the bar flashed dark then light. Same
+    // guard when the window is hidden or a modal covers
+    // the page. A genuinely near-black page sampled
+    // normally (visible, no modal, not resuming) still
+    // counts as dark.
+    BOOL blackIgnored = NO;
+    if (sampled && lum < 0.10 &&
+        (resuming || !window || window.hidden ||
+         tabs.presentedViewController != nil)) {
+        sampled = NO;
+        blackIgnored = YES;
+        [self diagLog:@"FG appearance black-sample ignored "
+            "lum=%.2f resuming=%d keep=%ld",
+            lum, resuming, (long)current];
+    }
+    UIUserInterfaceStyle verdict = current;
+    NSString *src = blackIgnored ? @"black-ignore" : @"keep";
+    // v1.32 test1: wider hysteresis band (was
+    // 0.60/0.40) so colourful pages sit in the keep
+    // band instead of crossing a threshold.
+    // Asymmetric gates: light only on a genuinely
+    // light page (light margin background AND most of
+    // the page light AND little dark), so a dark page
+    // with light cards can never flip the bar white;
+    // dark when the margin background is dark or a
+    // large share of the page is dark.
+    BOOL traitRefreshing =
+        CFAbsoluteTimeGetCurrent() <
+            self.appearanceTraitRefreshUntil &&
+        winStyle != UIUserInterfaceStyleUnspecified;
+    if (sampled && traitRefreshing) {
+        // New window style wins unless the page background
+        // is strongly opposite (see property note).
+        BOOL strongLight = lum >= 0.75 &&
+            self.appearanceLightFrac >= 0.35;
+        BOOL strongDark = lum <= 0.25 &&
+            self.appearanceDarkFrac >= 0.35;
+        if (winStyle == UIUserInterfaceStyleLight && strongDark) {
+            verdict = UIUserInterfaceStyleDark;
+        } else if (winStyle == UIUserInterfaceStyleDark && strongLight) {
+            verdict = UIUserInterfaceStyleLight;
+        } else {
+            verdict = winStyle;
+        }
+        src = @"trait-refresh";
+    } else if (sampled && lum >= 0.60 &&
+        self.appearanceLightFrac >= 0.30 &&
+        self.appearanceDarkFrac <= 0.45) {
+        // Symmetric gates (v1.33 re-issue): margin-strip
+        // background luminance decides; whole-page fractions
+        // only gate. The old dark gate (darkFrac alone)
+        // flipped light pages with dark cards back to dark
+        // during scroll-time rechecks, with no symmetric
+        // path back to light.
+        verdict = UIUserInterfaceStyleLight; src = @"lum";
+    } else if (sampled && lum <= 0.40 &&
+               self.appearanceDarkFrac >= 0.30 &&
+               self.appearanceLightFrac <= 0.45) {
+        verdict = UIUserInterfaceStyleDark; src = @"lum";
+    } else if (sampled && pageRefreshing && lum < 0.50 &&
+               self.appearanceDarkFrac >= 0.55 &&
+               self.appearanceLightFrac <= 0.25) {
+        verdict = UIUserInterfaceStyleDark; src = @"lum-strong";
+    } else if (sampled && pageRefreshing && lum > 0.50 &&
+               self.appearanceLightFrac >= 0.55 &&
+               self.appearanceDarkFrac <= 0.25) {
+        verdict = UIUserInterfaceStyleLight; src = @"lum-strong";
+    } else if (!sampled &&
+               current != UIUserInterfaceStyleUnspecified &&
+               (resuming || pageRefreshing || blackIgnored)) {
+        // Resume with no sample yet (window not rendered):
+        // keep the preserved verdict, never flip to the
+        // trait/system default for the first frames.
+        verdict = current;
+        src = blackIgnored ? @"black-ignore" : @"resume-keep";
+    } else if (!sampled) {
+        // Trait fallback: page-light beats window-dark
+        // (dark-mode light page), page-dark beats
+        // window-light (light-mode dark page).
+        BOOL pageLight = scrollStyle == UIUserInterfaceStyleLight ||
+            accStyle == UIUserInterfaceStyleLight ||
+            tabStyle == UIUserInterfaceStyleLight;
+        BOOL pageDark = scrollStyle == UIUserInterfaceStyleDark ||
+            accStyle == UIUserInterfaceStyleDark ||
+            tabStyle == UIUserInterfaceStyleDark;
+        if (winStyle == UIUserInterfaceStyleDark && pageLight &&
+            tabStyle != UIUserInterfaceStyleDark) {
+            verdict = UIUserInterfaceStyleLight;
+        } else if (pageDark) {
+            verdict = UIUserInterfaceStyleDark;
+        } else if (pageLight) {
+            verdict = UIUserInterfaceStyleLight;
+        } else {
+            verdict = winStyle == UIUserInterfaceStyleDark
+                ? UIUserInterfaceStyleDark
+                : UIUserInterfaceStyleLight;
+        }
+        src = @"trait";
+    }
+    if (outDetail) {
+        *outDetail = [NSString stringWithFormat:
+            @"lum=%.2f darkF=%.2f lightF=%.2f src=%@ win=%ld scroll=%ld acc=%ld tab=%ld",
+            sampled ? lum : -1.0, self.appearanceDarkFrac,
+            self.appearanceLightFrac, src, (long)winStyle,
+            (long)scrollStyle, (long)accStyle, (long)tabStyle];
+    }
+    // v1.31 hard rule (iOS 26 scrolling flips): outside
+    // the page-change immediate window and foreground
+    // resume, the verdict NEVER changes — same-page
+    // scrolling, however colourful, cannot flip the
+    // bar. Only page/tab/modal/foreground changes open
+    // those windows. (Sustain path below now only
+    // reachable if a future caller re-opens it.)
+    if (!resuming && !pageRefreshing &&
+        current != UIUserInterfaceStyleUnspecified &&
+        verdict != current) {
+        static CFAbsoluteTime lastHoldLog = 0;
+        CFAbsoluteTime nowH = CFAbsoluteTimeGetCurrent();
+        if (nowH - lastHoldLog > 2.0) {
+            lastHoldLog = nowH;
+            [self diagLog:@"FG appearance hold keep=%ld "
+                "would=%ld lum=%.2f src=%@ scroll-freeze",
+                (long)current, (long)verdict,
+                sampled ? lum : -1.0, src];
+        }
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        if (outDetail)
+            *outDetail = @"src=scroll-freeze-hold";
+        return current;
+    }
+    if (resuming || pageRefreshing ||
+        current == UIUserInterfaceStyleUnspecified ||
+        verdict == current) {
+        if (pageRefreshing && verdict != current &&
+            verdict != UIUserInterfaceStyleUnspecified) {
+            [self diagLog:@"FG appearance page-change flip "
+                "%ld->%ld lum=%.2f src=%@ immediate",
+                (long)current, (long)verdict,
+                sampled ? lum : -1.0, src];
+        }
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        return verdict == UIUserInterfaceStyleUnspecified
+            ? UIUserInterfaceStyleLight : verdict;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.appearancePendingStyle != verdict) {
+        self.appearancePendingStyle = verdict;
+        self.appearancePendingSince = now;
+        return current;
+    }
+    // v1.32 test1: 0.8s sustain (was 0.25s) — a flip
+    // must hold after scrolling settles, not just
+    // between two heartbeat samples.
+    if (now - self.appearancePendingSince >= 0.8) {
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        [self diagLog:@"FG appearance flip %ld->%ld "
+            "lum=%.2f src=%@ sustain=0.8",
+            (long)current, (long)verdict,
+            sampled ? lum : -1.0, src];
+        return verdict;
+    }
+    return current;
+}
+
+/// liquidglass19: foreground-resume appearance burst.
+/// The last verdict (drawnAppearanceStyle /
+/// safariAppearanceStyle) is preserved across background
+/// and never reset; here we only re-sample luminance
+/// immediately (first frame) and again at +0.1/+0.25s,
+/// applying instantly with no sustain delay, so the bar
+/// colour is already correct when it becomes visible.
+- (void)appearanceResumeSample:(NSString *)phase {
+    self.appearanceSampleTime = 0;
+    NSString *style = [self readStyle];
+    if ([style isEqualToString:kStyleScrollCollapse]) {
+        [self drawnUpdateAppearance];
+    } else if ([style isEqualToString:kStyleSafari]) {
+        [self safariUpdateAppearance];
+    }
+    [self diagLog:@"FG appearance resume phase=%@ dt=%.2fs "
+        "drawn=%ld safari=%ld lum=%.2f",
+        phase,
+        CFAbsoluteTimeGetCurrent() - self.appearanceResumeStart,
+        (long)self.drawnAppearanceStyle,
+        (long)self.safariAppearanceStyle,
+        self.appearanceLuminance];
+}
+
+- (void)appearanceResumeBurst {
+    if (![self isPortraitInterface]) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    self.appearanceResumeStart = now;
+    // liquidglass20: window covers the 0.5s retry phase
+    // so black samples stay ignored until a valid one
+    // lands.
+    self.appearanceResumeUntil = now + 0.8;
+    self.appearancePendingStyle = UIUserInterfaceStyleUnspecified;
+    [self appearanceResumeSample:@"0"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.1 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf appearanceResumeSample:@"0.1"];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.25 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf appearanceResumeSample:@"0.25"];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.5 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf appearanceResumeSample:@"0.5"];
+    });
+}
+
+/// Page-change appearance refresh: open the immediate
+/// window and re-sample now / +0.15 / +0.35s (push/pop
+/// transitions render the new page over ~0.35s, so the
+/// later phases read the settled page; each phase is
+/// unthrottled and bypasses freeze + sustain in the
+/// resolver). While a modal is up the phases skip, so
+/// Now Playing's own colour is never sampled; modal
+/// exit re-opens the window in the resolver.
+- (void)appearanceDelayedRecheckProbe:(NSUInteger)generation
+                                delay:(double)delay
+                               reason:(NSString *)reason
+                                retry:(NSInteger)retry {
+    if (generation != self.appearanceRecheckGeneration) return;
+    if (![self isPortraitInterface]) return;
+    UITabBarController *tabs = self.tabBarController;
+    if (tabs.presentedViewController != nil ||
+        tabs.selectedViewController.presentedViewController != nil)
+        return;
+    if (CFAbsoluteTimeGetCurrent() <
+            self.appearanceModalExitGraceUntil)
+        return;
+    // Trait freeze: a probe must never re-open judgement
+    // on the frozen page (probes deferred by scrolling
+    // landing after the old finite window were the flip).
+    if (self.appearanceTraitFreezeStyle !=
+            UIUserInterfaceStyleUnspecified)
+        return;
+    // v1.33 re-issue: a probe landing mid-scroll samples
+    // cards, not the page background, and could flip the
+    // verdict the immediate window just settled (iOS 26
+    // dark->light flipped back while scrolling). Defer
+    // the probe until scrolling settles (bounded).
+    UIScrollView *ms = [self mainScrollViewForSelectedTab];
+    BOOL scrollingNow = ms != nil &&
+        (ms.isDragging || ms.isDecelerating ||
+         ms.panGestureRecognizer.state ==
+             UIGestureRecognizerStateBegan ||
+         ms.panGestureRecognizer.state ==
+             UIGestureRecognizerStateChanged);
+    if (scrollingNow && retry < 4) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.8 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            [weakSelf appearanceDelayedRecheckProbe:generation
+                                              delay:delay
+                                             reason:reason
+                                              retry:retry + 1];
+        });
+        return;
+    }
+    CFAbsoluteTime nowR = CFAbsoluteTimeGetCurrent();
+    self.appearancePageRefreshUntil = nowR + 0.35;
+    self.appearanceScrollFreezeUntil = 0;
+    self.appearanceSampleTime = 0;
+    self.appearancePendingStyle =
+        UIUserInterfaceStyleUnspecified;
+    [self diagLog:@"FG appearance delayed-recheck "
+        "delay=%.1f reason=%@ keep=%ld retry=%ld",
+        delay, reason ?: @"-",
+        (long)self.sharedAppearanceStyle, (long)retry];
+    [self updateSharedBarAppearance];
+}
+
+- (void)scheduleAppearanceDelayedRecheck:(NSString *)reason {
+    NSUInteger generation = ++self.appearanceRecheckGeneration;
+    __weak typeof(self) weakSelf = self;
+    for (NSNumber *delay in @[@1.2, @2.4]) {
+        double d = [delay doubleValue];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(d * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            [weakSelf appearanceDelayedRecheckProbe:generation
+                                              delay:d
+                                             reason:reason
+                                              retry:0];
+        });
+    }
+}
+
+- (void)appearancePageChangeRefresh:(NSString *)reason {
+    if (![self isPortraitInterface]) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    // Trait freeze: will-appear bursts on the frozen page
+    // (lazy hosting controllers while scrolling) must not
+    // re-open the immediate window. A tab switch or a
+    // nav-depth change is genuine navigation: end the
+    // freeze and refresh normally.
+    if (self.appearanceTraitFreezeStyle !=
+            UIUserInterfaceStyleUnspecified) {
+        UITabBarController *tabsTF = self.tabBarController;
+        NSInteger selTF = tabsTF ? tabsTF.selectedIndex : -1;
+        NSInteger depthTF = [self appearanceCurrentNavDepth];
+        BOOL genuineTF =
+            [reason isEqualToString:@"tab-switch"] ||
+            (selTF >= 0 &&
+             self.appearanceTraitFreezeSelectedIndex >= 0 &&
+             selTF != self.appearanceTraitFreezeSelectedIndex) ||
+            (self.appearanceTraitFreezeNavDepth > 0 &&
+             depthTF > 0 &&
+             depthTF != self.appearanceTraitFreezeNavDepth);
+        if (!genuineTF) {
+            static CFAbsoluteTime lastTFLog = 0;
+            if (now - lastTFLog > 2.0) {
+                lastTFLog = now;
+                [self diagLog:@"FG appearance trait-freeze "
+                    "suppress refresh reason=%@ keep=%ld",
+                    reason ?: @"-",
+                    (long)self.appearanceTraitFreezeStyle];
+            }
+            return;
+        }
+        [self diagLog:@"FG appearance trait-freeze end "
+            "reason=%@ depth=%ld->%ld sel=%ld->%ld",
+            reason ?: @"-",
+            (long)self.appearanceTraitFreezeNavDepth,
+            (long)depthTF,
+            (long)self.appearanceTraitFreezeSelectedIndex,
+            (long)selTF];
+        self.appearanceTraitFreezeStyle =
+            UIUserInterfaceStyleUnspecified;
+    }
+    // v1.33: dismissal will-appear bursts (and lazy
+    // hosting controllers appearing while scrolling
+    // after Now Playing exit) must not re-open the
+    // immediate recolour window on the same page.
+    // A real tab switch always refreshes and ends grace.
+    if ([reason isEqualToString:@"tab-switch"]) {
+        self.appearanceModalExitGraceUntil = 0;
+    } else if (now < self.appearanceModalExitGraceUntil &&
+               self.appearanceModalAnchorNavDepth > 0 &&
+               [self appearanceCurrentNavDepth] > 0 &&
+               [self appearanceCurrentNavDepth] !=
+                   self.appearanceModalAnchorNavDepth) {
+        // Genuine push/pop after modal exit (album/artist
+        // from Now Playing): never suppress.
+        [self diagLog:@"FG appearance modal-exit-nav "
+            "depth=%ld->%ld refresh=1 reason=%@",
+            (long)self.appearanceModalAnchorNavDepth,
+            (long)[self appearanceCurrentNavDepth],
+            reason ?: @"-"];
+        self.appearanceModalExitGraceUntil = 0;
+    } else if (now < self.appearanceModalExitGraceUntil) {
+        UIScrollView *ls = self.appearanceLastScroll;
+        BOOL scrollingNow = ls != nil &&
+            (ls.isDragging || ls.isDecelerating ||
+             ls.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateBegan ||
+             ls.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateChanged);
+        if (scrollingNow ||
+            now - self.appearanceModalExitTime < 1.0) {
+            static CFAbsoluteTime lastGraceLog = 0;
+            if (now - lastGraceLog > 2.0) {
+                lastGraceLog = now;
+                [self diagLog:@"FG appearance modal-exit grace "
+                    "suppress refresh reason=%@ scrolling=%d",
+                    reason ?: @"-", (int)scrollingNow];
+            }
+            return;
+        }
+    }
+    // Coalesce: one push fires willAppear on several
+    // nested controllers; one burst covers them all.
+    if (now - self.appearancePageRefreshLastTrigger < 0.12 &&
+        now < self.appearancePageRefreshUntil) return;
+    self.appearancePageRefreshLastTrigger = now;
+    self.appearancePageRefreshUntil = now + 0.6;
+    self.appearanceScrollFreezeUntil = 0;
+    self.appearancePendingStyle = UIUserInterfaceStyleUnspecified;
+    [self diagLog:@"FG appearance page-change refresh reason=%@",
+        reason ?: @"-"];
+    __weak typeof(self) weakSelf = self;
+    void (^phase)(void) = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        UITabBarController *tabs = strongSelf.tabBarController;
+        if (tabs.presentedViewController != nil ||
+            tabs.selectedViewController.presentedViewController != nil)
+            return;
+        strongSelf.appearanceSampleTime = 0;
+        NSString *style = [strongSelf readStyle];
+        if ([style isEqualToString:kStyleScrollCollapse]) {
+            [strongSelf drawnUpdateAppearance];
+        } else if ([style isEqualToString:kStyleSafari]) {
+            [strongSelf safariUpdateAppearance];
+        }
+    };
+    phase();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.15 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), phase);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.35 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), phase);
+    [self scheduleAppearanceDelayedRecheck:reason];
+}
+
+#pragma mark - Safari appearance mirroring
+
+/// Resolve the interface style the Safari bar should wear:
+/// the same any-Dark-wins page verdict as the drawn bar
+/// (drawnResolveAppearanceStyle). The Safari host sits on
+/// the window and inherits its light traits, so over a dark
+/// page in light mode its glass rendered washed-out white
+/// with dark content (user report 2026-12-14: Safari style
+/// has the same light-mode whiteness the drawn bar had).
+/// Page-side sources: current tab's main scroll view, the
+/// located native accessory, the native tab bar.
+- (UIUserInterfaceStyle)safariResolveAppearanceStyle:(NSString **)outDetail {
+    UIUserInterfaceStyle current = self.sharedAppearanceStyle !=
+        UIUserInterfaceStyleUnspecified ? self.sharedAppearanceStyle
+        : self.safariAppearanceStyle;
+    return [self resolvePageAppearanceCurrent:current
+        scroll:[self mainScrollViewForSelectedTab]
+        accessory:self.accessoryView detail:outDetail];
+}
+
+/// Border CGColors do not re-resolve on trait change; walk
+/// the Safari row's glass views (side buttons + capsule)
+/// and refresh them for the resolved style.
+- (void)safariRefreshGlassBordersInView:(UIView *)view
+                                 border:(CGColorRef)border {
+    if ([view isKindOfClass:[UIVisualEffectView class]]) {
+        view.layer.borderColor = border;
+    }
+    for (UIView *sub in view.subviews) {
+        [self safariRefreshGlassBordersInView:sub border:border];
+    }
+}
+
+/// Fresh glass effect per visual-effect view on a verdict
+/// flip, so the material re-resolves atomically with the
+/// explicit foregrounds in both directions.
+- (void)safariRefreshGlassEffectsInView:(UIView *)view {
+    if ([view isKindOfClass:[UIVisualEffectView class]] &&
+        ((UIVisualEffectView *)view).effect != nil) {
+        ((UIVisualEffectView *)view).effect = CodaFreshGlassEffect();
+    }
+    for (UIView *sub in view.subviews) {
+        [self safariRefreshGlassEffectsInView:sub];
+    }
+}
+
+/// Apply the resolved style to the Safari host (glass +
+/// dynamic colours follow the override) with explicit
+/// foregrounds like the drawn bar: white content over a
+/// dark page in light mode. Light pages and system dark
+/// mode keep the original colours exactly. Appearance
+/// only — geometry, gestures and the selected accent are
+/// untouched. Change-only: no work and no log unless the
+/// style actually flips. Re-resolved on maintain (1s
+/// heartbeat + page appearance), showBarRow and the 1s
+/// Now Playing refresh, so page pushes flip it promptly.
+- (void)safariUpdateAppearance {
+    if (![self isPortraitInterface]) return;
+    if (!self.barHost || self.drawnActive) return;
+    if (![[self readStyle] isEqualToString:kStyleSafari]) return;
+    [self updateSharedBarAppearance];
+}
+
+/// Single shared verdict (Safari player logic) applied to
+/// every bar element atomically: Safari side buttons +
+/// capsule player, drawn expanded player + bottom tab
+/// bar + collapsed capsule/pill. Resolved once here;
+/// no element re-resolves on its own path/timing, so
+/// same-page scrolling cannot flip one element while
+/// another holds (iOS 26 side-button report), and a
+/// page change flips all together immediately.
+- (void)updateSharedBarAppearance {
+    if (![self isPortraitInterface]) return;
+    NSString *detail = nil;
+    UIUserInterfaceStyle style =
+        [self safariResolveAppearanceStyle:&detail];
+    BOOL changed = style != self.sharedAppearanceStyle;
+    self.sharedAppearanceStyle = style;
+    self.safariAppearanceStyle = style;
+    self.drawnAppearanceStyle = style;
+    if (self.barHost && !self.drawnActive &&
+        [[self readStyle] isEqualToString:kStyleSafari])
+        [self applySafariAppearanceStyle:style detail:detail];
+    if (self.drawnHost)
+        [self applyDrawnAppearanceStyle:style detail:detail];
+    if (changed)
+        [self diagLog:@"FG appearance shared-safari-player "
+            "verdict=%ld %@", (long)style, detail ?: @""];
+}
+
+- (void)applySafariAppearanceStyle:(UIUserInterfaceStyle)style
+                            detail:(NSString *)detail {
+    BOOL changed = self.barHost.overrideUserInterfaceStyle != style;
+    self.safariAppearanceStyle = style;
+    self.barHost.overrideUserInterfaceStyle = style;
+    BOOL dark = (style == UIUserInterfaceStyleDark);
+    // liquidglass18: foreground follows the resolved page
+    // style both ways (dark page in light mode: white;
+    // light page in dark mode: dark). labelColor under
+    // the host override resolves the same; explicit
+    // white/black keeps it unambiguous.
+    UIColor *primary = dark ? [UIColor whiteColor]
+                            : [UIColor blackColor];
+    UIColor *secondary = dark
+        ? [UIColor colorWithWhite:1.0 alpha:0.65]
+        : [UIColor colorWithWhite:0.0 alpha:0.55];
+    self.titleMarquee.textColor = primary;
+    self.subtitleMarquee.textColor = secondary;
+    self.playPauseButton.tintColor = primary;
+    UITraitCollection *traits =
+        [UITraitCollection traitCollectionWithUserInterfaceStyle:style];
+    CGColorRef border = [[UIColor separatorColor]
+        resolvedColorWithTraitCollection:traits].CGColor;
+    [self safariRefreshGlassBordersInView:self.barRow border:border];
+    if (changed) [self safariRefreshGlassEffectsInView:self.barRow];
+    [self refreshTabButtons];
+    if (changed)
+        [self diagLog:@"FG SAFARI appearance %@ %@",
+            dark ? @"dark" : @"light", detail ?: @""];
+}
+
 #pragma mark - Tab button highlight
 
 - (void)applyTabIconAtIndex:(NSInteger)index
@@ -6955,11 +10923,6 @@ static void collectAccessibleElementsInView(UIView *view,
         [button setImage:image forState:UIControlStateNormal];
         return;
     }
-    // No usable tab-bar artwork (missing or fully transparent): fall
-    // back to a symbol rather than leaving a blank circle. Only swap
-    // when the button has no image or is showing the fallback already
-    // is unnecessary — set it whenever we land here with a changed
-    // source, and remember the fallback as applied to avoid churn.
     UIImage *fallback = [UIImage systemImageNamed:fallbackName];
     if (fallback && *appliedImage != fallback) {
         *appliedImage = fallback;
@@ -6986,10 +10949,23 @@ static void collectAccessibleElementsInView(UIView *view,
     if (!tabs) return;
     NSInteger selected = tabs.selectedIndex;
     UIColor *accent = [self accentColor];
+    // Page dark in light mode (Safari appearance mirroring):
+    // unselected side icons go white like native over dark
+    // glass. Light pages and system dark mode keep the
+    // original secondary colour exactly.
+    // liquidglass18: unselected follows resolved page
+    // style (white on dark page, dark grey on light page
+    // even in system dark).
+    UIColor *unselected =
+        (self.sharedAppearanceStyle != UIUserInterfaceStyleUnspecified
+            ? self.sharedAppearanceStyle
+            : self.safariAppearanceStyle) == UIUserInterfaceStyleDark
+        ? [UIColor whiteColor]
+        : [UIColor colorWithWhite:0.0 alpha:0.55];
     self.homeButton.tintColor =
-        (selected == 0) ? accent : [UIColor secondaryLabelColor];
+        (selected == 0) ? accent : unselected;
     self.libraryButton.tintColor =
-        (selected == 2) ? accent : [UIColor secondaryLabelColor];
+        (selected == 2) ? accent : unselected;
     // Icons: keep them in sync with the app's own tab bar (v4). The
     // tab-bar items may not have existed when the row was first built,
     // so re-read them here; only swap when the image actually changed.
@@ -7017,11 +10993,14 @@ static void collectAccessibleElementsInView(UIView *view,
 
 - (void)startNowPlayingTimer {
     [self stopNowPlayingTimer];
+    __weak typeof(self) weakSelfNP = self;
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                      target:self
-                                                    selector:@selector(refreshNowPlaying)
-                                                    userInfo:nil
-                                                     repeats:YES];
+                                                     repeats:YES
+                                                       block:^(NSTimer *t) {
+        __strong typeof(weakSelfNP) strongSelf = weakSelfNP;
+        if (!strongSelf) { [t invalidate]; return; }
+        [strongSelf refreshNowPlaying];
+    }];
     self.nowPlayingTimer = timer;
 }
 
@@ -7031,21 +11010,70 @@ static void collectAccessibleElementsInView(UIView *view,
 }
 
 - (void)refreshNowPlaying {
+    if (self.drawnActive) [self refreshDrawnNowPlaying];
     if (!self.barHost) return;
     NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
-    NSString *title = info[MPMediaItemPropertyTitle];
+    // v1.33 test (lyrics toggle): resolved song text (toggle
+    // OFF) or raw Now Playing text (toggle ON) — see
+    // resolveBarMetadataFromInfo:.
+    NSString *title = nil;
+    NSString *artist = nil;
+    NSString *album = nil;
+    [self resolveBarMetadataFromInfo:info title:&title artist:&artist album:&album];
     if (title.length == 0) title = @"未在播放";
-    NSString *artist = info[MPMediaItemPropertyArtist];
-    NSString *album = info[MPMediaItemPropertyAlbumTitle];
-    NSString *subtitle = [self subtitleForArtist:artist album:album];
-
-    BOOL trackChanged = ![title isEqualToString:self.lastTrackTitle ?: @""];
-    BOOL slide = trackChanged && self.slidePending;
+    NSString *subtitle = [self barSubtitleForDisplayTitle:title artist:artist album:album];
+    // v1.33 test (lyrics smooth): track change is judged on the
+    // SONG identity, not the display title — with lyrics ON the
+    // title is a lyric line and changes every few seconds, which
+    // used to crossfade the whole capsule and re-enter the
+    // loading spinner per line. A lyric-only change now falls
+    // into the plain applyText path: title text swaps in place,
+    // subtitle/cover/transport are untouched.
+    NSString *songTitle = nil;
+    NSString *songIdentity = [self barSongIdentityForInfo:info
+                                             displayTitle:title
+                                                   artist:artist
+                                                    album:album
+                                                songTitle:&songTitle];
+    BOOL trackChanged = songIdentity.length > 0 &&
+        self.lastBarSongIdentity.length > 0 &&
+        ![songIdentity isEqualToString:self.lastBarSongIdentity];
+    if (songIdentity.length > 0) self.lastBarSongIdentity = songIdentity;
+    [self noteBarDisplayTitle:title songIdentity:songIdentity];
+    // Swipe slide: the new track's metadata may not have arrived
+    // yet when this refresh runs (the track is still loading), so
+    // do NOT consume slidePending on a refresh where the title
+    // hasn't changed — that is what lost the slide (the flag was
+    // cleared at +0.5s, and the later title change only crossfaded,
+    // so the swipe felt like a snap). Keep waiting until the title
+    // actually changes, then slide; time out after
+    // kSlidePendingTimeout so a later unrelated track change never
+    // slides. The old content stays visible while waiting, so the
+    // capsule is never empty.
+    BOOL slide = NO;
     BOOL slideLeft = self.slideNext;
-    self.slidePending = NO;
-    self.lastTrackTitle = title;
+    if (self.slidePending) {
+        if (trackChanged) {
+            slide = YES;
+            self.slidePending = NO;
+            self.slidePendingSince = nil;
+        } else {
+            NSTimeInterval waited = self.slidePendingSince ?
+                [[NSDate date] timeIntervalSinceDate:self.slidePendingSince] : 0;
+            if (waited > kSlidePendingTimeout) {
+                self.slidePending = NO;
+                self.slidePendingSince = nil;
+                [self diagLog:@"SLIDE timeout (no new title in %.1fs)", waited];
+            }
+            // else: metadata not ready yet — keep slidePending; the
+            // next refresh will check again.
+        }
+    }
+    self.lastTrackTitle = songTitle.length > 0 ? songTitle : title;
 
     void (^applyText)(void) = ^{
+        // Marquee setText already no-ops on identical text, so an
+        // unchanged subtitle keeps its scroll position/offset.
         self.titleMarquee.text = title;
         self.subtitleMarquee.text = subtitle;
     };
@@ -7087,12 +11115,24 @@ static void collectAccessibleElementsInView(UIView *view,
         applyText();
     }
 
+    // v1.33 test (lyrics smooth): artwork belongs to the song,
+    // not the lyric line — only (re)set it when this surface has
+    // not shown this song's cover yet. Reassigning a freshly
+    // rendered image every refresh flickered the whole player.
     MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
     if (artwork) {
-        UIImage *image = [artwork imageWithSize:CGSizeMake(60, 60)];
-        if (image) self.coverView.image = image;
-    } else {
+        if (![songIdentity isEqualToString:self.lastSafariCoverIdentity ?: @""] ||
+            !self.coverView.image) {
+            UIImage *image = [artwork imageWithSize:CGSizeMake(60, 60)];
+            if (image) {
+                self.coverView.image = image;
+                self.lastSafariCoverIdentity = songIdentity;
+            }
+        }
+    } else if (self.coverView.image &&
+               ![songIdentity isEqualToString:self.lastSafariCoverIdentity ?: @""]) {
         self.coverView.image = nil;
+        self.lastSafariCoverIdentity = songIdentity;
     }
     NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];
     BOOL ratePlaying = rate && [rate doubleValue] > 0.0;
@@ -7109,30 +11149,40 @@ static void collectAccessibleElementsInView(UIView *view,
     // takes its object from x20, not x0, so the call crashed the
     // app on launch. Deleted; never call a Swift getter address
     // for the icon again.)
-    NSString *rawTitle = info[MPMediaItemPropertyTitle];
+    // v1.33 test (lyrics smooth): stale-rate guard keys on the
+    // song title, not the lyric line.
+    NSString *rawTitle = ((NSString *)info[MPMediaItemPropertyTitle]).length > 0
+        ? (songTitle.length > 0 ? songTitle : title) : nil;
     BOOL hasRealTitle = rawTitle.length > 0;
-    BOOL playing = NO;
-    if (ratePlaying && hasRealTitle) {
-        BOOL titleChanged = gCodaLastRawTitle != nil && ![rawTitle isEqualToString:gCodaLastRawTitle];
-        NSNumber *elapsedNum = info[MPNowPlayingInfoPropertyElapsedPlaybackTime];
-        BOOL elapsedAdvanced = NO;
-        if (elapsedNum) {
-            double elapsed = [elapsedNum doubleValue];
-            if (gCodaLastElapsed >= 0 && elapsed > gCodaLastElapsed) elapsedAdvanced = YES;
-            gCodaLastElapsed = elapsed;
-        }
-        if (titleChanged || elapsedAdvanced) gCodaSeenRealPlayback = YES;
-        playing = gCodaSeenRealPlayback;
-        // Only track the title while rate > 0: a title change that
-        // happens while paused must still count as "changed" when
-        // the user presses play afterwards.
-        gCodaLastRawTitle = [rawTitle copy];
+    // v1.33: rate is only trusted after a real-playback write
+    // (elapsed advancing in writes); Coda's restore write says
+    // rate 1.0 for a paused track, and read-side elapsed is
+    // extrapolated from that rate, so neither proves playback.
+    BOOL playing = ratePlaying && hasRealTitle &&
+        self.seenRealPlaybackWrite;
+    // v1.27 optimistic play/pause: the tap already flipped the icon.
+    // The sync is the source of truth and always wins — except for a
+    // short grace window right after the tap, while the player state
+    // is still catching up (the info-center rate / elapsed lag the
+    // toggle by up to ~1s). Without it, a slow-starting track would
+    // flick the icon back to "play" on the first sync and then to
+    // "pause" again once playback actually starts. After the window
+    // the next sync applies the true state, so a failed toggle
+    // self-corrects within ~2s.
+    // liquidglass21: loading spinner / grace handled centrally.
+    // v1.33 test (lyrics smooth): spinner identity is the song,
+    // so a lyric line never re-enters loading.
+    NSString *identity = rawTitle.length > 0 ? songIdentity : nil;
+    [self notePlaybackSyncRatePlaying:ratePlaying
+                              playing:playing
+                              elapsed:info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
+                         titleChanged:trackChanged
+                             identity:identity];
+    if (![self modalCoveringBar]) { // perf: covered bar needs no per-second appearance work
+        [self safariUpdateAppearance];
+        [self refreshTabButtons];
+        [self refreshBarVisibility];
     }
-    NSString *symbol = playing ? @"pause.fill" : @"play.fill";
-    [self.playPauseButton setImage:[UIImage systemImageNamed:symbol]
-                          forState:UIControlStateNormal];
-    [self refreshTabButtons];
-    [self refreshBarVisibility];
 }
 
 - (NSString *)subtitleForArtist:(NSString *)artist album:(NSString *)album {
@@ -7158,6 +11208,11 @@ static void collectAccessibleElementsInView(UIView *view,
 /// sit above the tab bar's own view. Both checks are no-ops when
 /// the order is already right.
 - (void)refreshBarVisibility {
+    // v1.32: landscape foreground return left the plugin
+    // host visible under the native bar (user video
+    // 2026-12-14) — this method unhid it unconditionally.
+    // Landscape: hosts hidden/removed, native bar only.
+    if (![self isPortraitInterface]) return;
     if (!self.barHost) return;
     UIWindow *window = [self hostWindow];
     if (!window || self.barHost.superview != window) return;
@@ -7174,17 +11229,36 @@ static void collectAccessibleElementsInView(UIView *view,
     UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
     UIView *topView = top ? top.view : nil;
     // custom fix: over the full-screen Now Playing cover the three
-    // buttons stay resident on top (left / capsule / right), like the
-    // QQ Music simple-mode player. Sheets and alerts still cover it.
+    // buttons stay resident on top (left / capsule / right). Sheets
+    // and alerts still cover the bar as before.
     if (top && [self isNowPlayingCoverPresentedInWindow:window]) {
         [window bringSubviewToFront:self.barHost];
         return;
     }
-    if (topView && topView.superview == window) {
-        NSUInteger hostIdx = [window.subviews indexOfObject:self.barHost];
-        NSUInteger topIdx = [window.subviews indexOfObject:topView];
-        if (hostIdx != NSNotFound && topIdx != NSNotFound && hostIdx > topIdx) {
-            [window insertSubview:self.barHost belowSubview:topView];
+    if (topView) {
+        // v1.30: walk up from the presented view to the ancestor
+        // that is a direct subview of the window (the modal's
+        // window-level container). A SwiftUI fullScreenCover nests
+        // the presented view inside a UITransitionView, so
+        // topView.superview == window is false and the old code
+        // fell through to the no-modal branch — after a rotation
+        // rebuild the fresh bar (addSubview: puts it on top) stayed
+        // above the sheet. When topView IS a direct window subview
+        // the walk is a no-op and the behaviour is unchanged.
+        UIView *modalContainer = topView;
+        while (modalContainer.superview && modalContainer.superview != window) {
+            modalContainer = modalContainer.superview;
+        }
+        if (modalContainer.superview == window) {
+            NSUInteger hostIdx = [window.subviews indexOfObject:self.barHost];
+            NSUInteger topIdx = [window.subviews indexOfObject:modalContainer];
+            if (hostIdx != NSNotFound && topIdx != NSNotFound && hostIdx > topIdx) {
+                [window insertSubview:self.barHost belowSubview:modalContainer];
+                [self diagLog:@"BARVIS modal=1 top=%@ direct=%d below=%@",
+                    CodaShortClassName([topView class]),
+                    (topView.superview == window),
+                    CodaShortClassName([modalContainer class])];
+            }
         }
     } else {
         UIView *tabsView = self.tabBarController.view;
@@ -7236,6 +11310,9 @@ static void collectAccessibleElementsInView(UIView *view,
     // there is no shrink-back reveal to animate for it.
     if ([self isNowPlayingCoverPresentedInWindow:[self hostWindow]]) return;
     self.dismissalTransitionInFlight = YES;
+    NSUInteger shrinkGen = ++self.dismissalShrinkGeneration;
+    [self diagLog:@"FG safari dismissal-shrink begin gen=%lu",
+        (unsigned long)shrinkGen];
     // Start slightly shrunk + faded. The sheet still covers the bar
     // at this point, so nothing pops visibly — it is revealed as the
     // sheet slides away, growing back to full size.
@@ -7253,6 +11330,7 @@ static void collectAccessibleElementsInView(UIView *view,
         [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
             restore();
         } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            if (shrinkGen != self.dismissalShrinkGeneration) return;
             restore();
             self.dismissalTransitionInFlight = NO;
         }];
@@ -7260,11 +11338,3827 @@ static void collectAccessibleElementsInView(UIView *view,
         [UIView animateWithDuration:0.35 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
             restore();
         } completion:^(BOOL finished) {
+            if (shrinkGen != self.dismissalShrinkGeneration) return;
             restore();
             self.dismissalTransitionInFlight = NO;
         }];
     }
 }
+
+#pragma mark - Fully drawn scroll-collapse bar (v1.30)
+
+/// v1.30: scroll-collapse is FULLY plugin-drawn, at the user's
+/// direction (2026-12-14). The native tab bar + accessory stay
+/// hidden the whole time in this style (exactly as Safari style
+/// hides them, through the same maintain path), and the plugin
+/// draws both states itself:
+///   expanded: full player pill (cover/title/subtitle/prev/play/
+///             next) above a glass tab bar （推荐/探索/音乐库）;
+///   collapsed: left 48x48 capsule with the current tab icon,
+///             compact pill to its right (play/pause only).
+/// State is driven by the current tab's scroll offset, observed
+/// every frame with a CADisplayLink in NSRunLoopCommonModes (so
+/// it keeps working while the finger is down and the scroll view
+/// is tracking — a default-mode timer would pause exactly then).
+///
+/// State machine (user-corrected 2026-12-14):
+///   - collapse when scrolling DOWN past ~24pt from the anchor;
+///   - scrolling UP never expands;
+///   - expand ONLY when the offset transitions from above the
+///     near-top threshold to near the top (<= ~24pt) by scrolling
+///     within the SAME scroll view, or the left collapsed capsule
+///     is tapped;
+///   - once collapsed, stay collapsed through any up/down
+///     scrolling, page pushes/pops, and background returns until
+///     that same-scroll top transition or capsule tap;
+///   - navigation (scroll-view identity change) and foreground
+///     return PRESERVE the state and re-anchor; a new page that
+///     starts at its top does not expand a collapsed bar;
+///   - after a capsule-tap expand, momentum already in
+///     motion must NOT re-collapse the bar, but a finger
+///     actively sliding may collapse it directly, even in
+///     the same continuous drag; scroll up leaves it
+///     expanded;
+///   - tab switch shows expanded and re-anchors (same
+///     momentum-only suppression applies).
+/// Initial state derives from the offset only on fresh style
+/// entry. Collapse/expand is a spring-driven morph (progress
+/// 0=expanded, 1=collapsed) integrated on the display link, so
+/// reversing mid-animation keeps position and velocity.
+///
+/// The anchor is the minimum offset seen since the last expand
+/// (so a scroll-up while expanded re-anchors, and the next
+/// scroll-down is measured from the highest point reached).
+
+- (void)drawnLogFailure:(NSString *)failure {
+    if ([failure isEqualToString:self.drawnLastFailure]) return;
+    self.drawnLastFailure = failure;
+    [self diagLog:@"FG DRAWN failed %@", failure];
+}
+
+/// Recursive platter finder for geometry caching. Bounded; never
+/// descends into scroll views (page content) or the presented
+/// modal. Returns the first view whose class name has the suffix.
+- (UIView *)drawnFindPlatterWithSuffix:(NSString *)suffix
+                                inView:(UIView *)view
+                             remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return nil;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return nil;
+        (*remaining)--;
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([self isInPresentedViewController:sub]) continue;
+        if ([self isPluginOwnedView:sub]) continue;
+        if ([NSStringFromClass([sub class]) hasSuffix:suffix]) return sub;
+        UIView *found = [self drawnFindPlatterWithSuffix:suffix
+                                                  inView:sub
+                                               remaining:remaining];
+        if (found) return found;
+    }
+    return nil;
+}
+
+/// Cache native geometry BEFORE hiding anything, falling back to
+/// derived geometry (screen size + safe area) for any frame that
+/// cannot be cached plausibly — e.g. entering from Safari style,
+/// where the native bar is already hidden. Measured native on
+/// the owner's 420x912 phone: expanded accessory 378x48@21,773,
+/// item platter 378x62@21,829, collapsed capsule 48x48@21,836,
+/// collapsed pill 302x48@90,836 native; drawn pill uses a
+/// tighter 12pt capsule gap (user feedback 2026-12-14: the
+/// native 21pt separation looked too split / not harmonious)
+/// and SYMMETRIC outer margins aligned with the expanded bar
+/// (user correction 2026-12-14: capsule left margin must equal
+/// pill right margin, both 21pt on her phone), so the pill is
+/// 318x48@81,836 and its right edge aligns with the expanded
+/// player/tab bar right edge.
+- (void)drawnCacheGeometryWithTabs:(UITabBarController *)tabs
+                            window:(UIWindow *)window {
+    CGSize winSize = window.bounds.size;
+    CGFloat W = winSize.width;
+    CGFloat H = winSize.height;
+    CGFloat safeBottom = window.safeAreaInsets.bottom;
+    CGFloat margin = (W >= 360.0) ? 21.0 : 16.0;
+    CGFloat bottomInset = (safeBottom > 0) ? MAX(12.0, safeBottom - 13.0) : 12.0;
+    CGFloat tabH = 62.0;
+    CGFloat tabY = H - bottomInset - tabH;
+    CGRect derivedTab = CGRectMake(margin, tabY, W - 2.0 * margin, tabH);
+    CGRect derivedPlayer = CGRectMake(margin, tabY - 8.0 - 48.0,
+                                      W - 2.0 * margin, 48.0);
+    CGRect derivedCapsule = CGRectMake(margin, tabY + 7.0, 48.0, 48.0);
+
+    CGRect tabFrame = derivedTab;
+    CGRect playerFrame = derivedPlayer;
+    CGRect capsuleFrame = derivedCapsule;
+    NSString *tabSrc = @"derived";
+    NSString *playerSrc = @"derived";
+    NSString *capsuleSrc = @"derived";
+
+    // Item platter (the native tab-bar glass) — only trust a wide,
+    // short frame in the bottom zone of THIS window size.
+    NSInteger remaining = 800;
+    UIView *itemPlatter = [self drawnFindPlatterWithSuffix:@"_UITabBarItemPlatterView"
+                                                    inView:tabs.view
+                                                 remaining:&remaining];
+    if (itemPlatter) {
+        CGRect f = [self untransformedFrameOfView:itemPlatter inContainer:tabs.view];
+        // tabs.view may not start at the window origin; convert.
+        f = [tabs.view convertRect:f toView:window];
+        if (f.size.width > W * 0.8 && f.size.height >= 50.0 && f.size.height <= 80.0 &&
+            CGRectGetMaxY(f) > H - 140.0 && CGRectGetMaxY(f) <= H + 1.0) {
+            tabFrame = f;
+            tabSrc = @"cached";
+        }
+    }
+    // Compact capsule platter — only trust a small square on the left.
+    remaining = 800;
+    UIView *compactPlatter = [self drawnFindPlatterWithSuffix:@"_UITabBarPlatterView"
+                                                       inView:tabs.view
+                                                    remaining:&remaining];
+    if (compactPlatter) {
+        CGRect f = [self untransformedFrameOfView:compactPlatter inContainer:tabs.view];
+        f = [tabs.view convertRect:f toView:window];
+        if (f.size.width >= 40.0 && f.size.width <= 60.0 &&
+            f.size.height >= 40.0 && f.size.height <= 60.0 &&
+            f.origin.x < W * 0.3 && CGRectGetMaxY(f) > H - 140.0) {
+            capsuleFrame = f;
+            capsuleSrc = @"cached";
+        }
+    }
+    // Accessory — only trust the EXPANDED shape (wide). A compact
+    // accessory (native minimised at entry) must not become the
+    // expanded player frame.
+    UIView *acc = [self locateAccessoryInView:tabs.view];
+    if (!acc) acc = [self locateAccessoryByGeometryInView:tabs.view];
+    if (acc && ![self isPluginOwnedView:acc] && ![self isPlatterView:acc] &&
+        acc != tabs.tabBar && ![self isInPresentedViewController:acc]) {
+        CGRect f = [self untransformedFrameOfView:acc inContainer:tabs.view];
+        f = [tabs.view convertRect:f toView:window];
+        if (f.size.width > W * 0.8 && f.size.height >= 40.0 && f.size.height <= 64.0 &&
+            CGRectGetMaxY(f) > H - 220.0 && CGRectGetMaxY(f) < CGRectGetMinY(tabFrame) + 8.0) {
+            playerFrame = f;
+            playerSrc = @"cached";
+        }
+    }
+
+    // Compact pill: right of the capsule, 12pt gap (tightened
+    // from the measured native 21pt at the user's direction
+    // 2026-12-14; Safari style's 13pt gaps are the approved
+    // reference). Outer margins SYMMETRIC and aligned with the
+    // expanded bar (user correction 2026-12-14): capsule left
+    // margin = pill right margin = margin (21pt on her phone,
+    // 16pt on narrow screens), pill right edge aligned with
+    // the expanded player/tab bar right edge. Pin the capsule
+    // x to the margin even when its frame was cached, so the
+    // symmetry holds in both cached and derived geometry.
+    // Non-overlap guard unchanged: only ever shrink or shift
+    // the pill, never the capsule.
+    capsuleFrame.origin.x = margin;
+    CGFloat pillX = CGRectGetMaxX(capsuleFrame) + 12.0;
+    CGRect pillFrame = CGRectMake(pillX, CGRectGetMinY(capsuleFrame),
+                                  W - pillX - margin, capsuleFrame.size.height);
+    if (CGRectGetMinX(pillFrame) < CGRectGetMaxX(capsuleFrame) + 8.0) {
+        CGFloat shift = (CGRectGetMaxX(capsuleFrame) + 8.0) - CGRectGetMinX(pillFrame);
+        pillFrame.origin.x += shift;
+        pillFrame.size.width -= shift;
+    }
+    if (pillFrame.size.width < 160.0) {
+        pillFrame.size.width = W - CGRectGetMinX(pillFrame) - margin;
+    }
+
+    self.drawnTabFrame = tabFrame;
+    self.drawnPlayerFrame = playerFrame;
+    self.drawnCapsuleFrame = capsuleFrame;
+    self.drawnPillFrame = pillFrame;
+    self.drawnGeometryWindowSize = winSize;
+    [self diagLog:@"FG DRAWN geometry win=%.0fx%.0f safeB=%.0f player=%.0fx%.0f@%.0f,%.0f(%@) tab=%.0fx%.0f@%.0f,%.0f(%@) capsule=%.0fx%.0f@%.0f,%.0f(%@) pill=%.0fx%.0f@%.0f,%.0f overlap=%d",
+        W, H, safeBottom,
+        playerFrame.size.width, playerFrame.size.height,
+        playerFrame.origin.x, playerFrame.origin.y, playerSrc,
+        tabFrame.size.width, tabFrame.size.height,
+        tabFrame.origin.x, tabFrame.origin.y, tabSrc,
+        capsuleFrame.size.width, capsuleFrame.size.height,
+        capsuleFrame.origin.x, capsuleFrame.origin.y, capsuleSrc,
+        pillFrame.size.width, pillFrame.size.height,
+        pillFrame.origin.x, pillFrame.origin.y,
+        (int)CGRectIntersectsRect(pillFrame, capsuleFrame)];
+}
+
+/// A glass container with the standard border, frame-based.
+- (UIVisualEffectView *)drawnGlassWithCornerRadius:(CGFloat)radius {
+    UIVisualEffectView *glass =
+        [[UIVisualEffectView alloc] initWithEffect:CodaGlassEffect()];
+    glass.layer.cornerRadius = radius;
+    glass.layer.masksToBounds = YES;
+    glass.layer.borderWidth = 0.5;
+    glass.layer.borderColor = [UIColor separatorColor].CGColor;
+    return glass;
+}
+
+/// Player content (cover + title/subtitle marquees + transport
+/// buttons) inside a glass pill. With prev/next for the expanded
+/// player, play/pause only for the compact pill. Returns the
+/// content view; the cover/title/subtitle/play views are handed
+/// back through the out-parameters so refresh can update both
+/// players. Buttons are handed back too for the gesture-delegate
+/// exclusion (a transport tap must never become a player tap).
+- (UIView *)drawnBuildPlayerContentInGlass:(UIVisualEffectView *)glass
+                             withPrevNext:(BOOL)withPrevNext
+                        playTrailingInset:(CGFloat)playTrailingInset
+                                    cover:(UIImageView **)outCover
+                                    title:(CodaMarqueeLabel **)outTitle
+                                 subtitle:(CodaMarqueeLabel **)outSubtitle
+                                     prev:(UIButton **)outPrev
+                                     play:(UIButton **)outPlay
+                                     next:(UIButton **)outNext {
+    UIView *content = [[UIView alloc] init];
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [glass.contentView addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [content.leadingAnchor constraintEqualToAnchor:glass.contentView.leadingAnchor constant:8],
+        [content.trailingAnchor constraintEqualToAnchor:glass.contentView.trailingAnchor constant:-8],
+        [content.topAnchor constraintEqualToAnchor:glass.contentView.topAnchor constant:3],
+        [content.bottomAnchor constraintEqualToAnchor:glass.contentView.bottomAnchor constant:-3],
+    ]];
+
+    UIImageView *cover = [[UIImageView alloc] init];
+    cover.translatesAutoresizingMaskIntoConstraints = NO;
+    cover.contentMode = UIViewContentModeScaleAspectFill;
+    cover.clipsToBounds = YES;
+    // v1.36 test (user 2026-12-16): scroll-collapse cover
+    // (expanded and collapsed) is larger; Safari also 36pt.
+    cover.layer.cornerRadius = 11;
+    cover.layer.cornerCurve = kCACornerCurveContinuous;
+    cover.backgroundColor = [UIColor tertiarySystemFillColor];
+    [content addSubview:cover];
+    *outCover = cover;
+
+    // Native font sizes measured from the user's comparison
+    // screenshots (2026-12-14, "字体大小完全按照图一原版"):
+    // title 17pt semibold, subtitle 13pt regular. Expanded
+    // player and collapsed pill share this builder, so both
+    // match; marquee behaviour unchanged.
+    CodaMarqueeLabel *title = [[CodaMarqueeLabel alloc]
+        initWithFont:[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]
+           textColor:[UIColor labelColor]];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    title.text = @"未在播放";
+    *outTitle = title;
+
+    CodaMarqueeLabel *subtitle = [[CodaMarqueeLabel alloc]
+        initWithFont:[UIFont systemFontOfSize:13 weight:UIFontWeightRegular]
+           textColor:[UIColor secondaryLabelColor]];
+    subtitle.translatesAutoresizingMaskIntoConstraints = NO;
+    subtitle.text = @"Coda";
+    *outSubtitle = subtitle;
+
+    UIView *texts = [[UIView alloc] init];
+    texts.translatesAutoresizingMaskIntoConstraints = NO;
+    [texts addSubview:title];
+    [texts addSubview:subtitle];
+    [NSLayoutConstraint activateConstraints:@[
+        [title.leadingAnchor constraintEqualToAnchor:texts.leadingAnchor],
+        [title.trailingAnchor constraintEqualToAnchor:texts.trailingAnchor],
+        [title.topAnchor constraintEqualToAnchor:texts.topAnchor],
+        [subtitle.leadingAnchor constraintEqualToAnchor:texts.leadingAnchor],
+        [subtitle.trailingAnchor constraintEqualToAnchor:texts.trailingAnchor],
+        [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:1],
+        [subtitle.bottomAnchor constraintEqualToAnchor:texts.bottomAnchor],
+        [title.heightAnchor constraintEqualToConstant:22],
+        [subtitle.heightAnchor constraintEqualToConstant:17],
+    ]];
+    [content addSubview:texts];
+
+    UIButton *play = [UIButton buttonWithType:UIButtonTypeSystem];
+    play.translatesAutoresizingMaskIntoConstraints = NO;
+    // Native transport glyphs measured at 3x (2026-12-14):
+    // prev/next 28.3x15.7pt, pause 12.3x17pt, play 15.3x17.3pt
+    // — Coda's own controlIconSize 20 at REGULAR weight
+    // (GlassTabBar.swift). Our semibold 17/19pt rendered
+    // 30.2x17 / 15.3x20.3pt, visibly bigger and bolder. All
+    // prev/next stay 20pt regular; play glyph is 15.5pt.
+    // 36pt frames stay as tap targets.
+    UIImageSymbolConfiguration *playConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:15.5
+                                                        weight:UIImageSymbolWeightRegular];
+    [play setImage:[[UIImage systemImageNamed:@"play.fill"]
+                        imageByApplyingSymbolConfiguration:playConfig]
+          forState:UIControlStateNormal];
+    play.tintColor = [UIColor labelColor];
+    [play addTarget:self action:@selector(drawnPlayPauseTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [play setContentHuggingPriority:UILayoutPriorityRequired
+                            forAxis:UILayoutConstraintAxisHorizontal];
+    [content addSubview:play];
+    *outPlay = play;
+
+    UIButton *prev = nil;
+    UIButton *next = nil;
+    if (withPrevNext) {
+        prev = [UIButton buttonWithType:UIButtonTypeSystem];
+        prev.translatesAutoresizingMaskIntoConstraints = NO;
+        prev.clipsToBounds = YES;
+        UIImageSymbolConfiguration *transportConfig =
+            [UIImageSymbolConfiguration configurationWithPointSize:20.0
+                                                            weight:UIImageSymbolWeightRegular];
+        [prev setImage:[[UIImage systemImageNamed:@"backward.fill"]
+                            imageByApplyingSymbolConfiguration:transportConfig]
+              forState:UIControlStateNormal];
+        prev.tintColor = [UIColor labelColor];
+        [prev addTarget:self action:@selector(drawnPrevTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [prev setContentHuggingPriority:UILayoutPriorityRequired
+                                forAxis:UILayoutConstraintAxisHorizontal];
+        [content addSubview:prev];
+
+        next = [UIButton buttonWithType:UIButtonTypeSystem];
+        next.translatesAutoresizingMaskIntoConstraints = NO;
+        next.clipsToBounds = YES;
+        [next setImage:[[UIImage systemImageNamed:@"forward.fill"]
+                            imageByApplyingSymbolConfiguration:transportConfig]
+              forState:UIControlStateNormal];
+        next.tintColor = [UIColor labelColor];
+        [next addTarget:self action:@selector(drawnNextTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [next setContentHuggingPriority:UILayoutPriorityRequired
+                                forAxis:UILayoutConstraintAxisHorizontal];
+        [content addSubview:next];
+    }
+    if (outPrev) *outPrev = prev;
+    if (outNext) *outNext = next;
+
+    NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
+        [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4],
+        [cover.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+        [cover.widthAnchor constraintEqualToConstant:36],
+        [cover.heightAnchor constraintEqualToConstant:36],
+        [texts.leadingAnchor constraintEqualToAnchor:cover.trailingAnchor constant:8],
+        [texts.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+        [play.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+        [play.widthAnchor constraintEqualToConstant:36],
+        [play.heightAnchor constraintEqualToConstant:36],
+    ]];
+    if (withPrevNext) {
+        // Native grouping measured at 3x (2026-12-14): button
+        // centres 46pt apart (36pt frames, 10pt HStack spacing
+        // in Coda's GlassTabBar), next glyph right edge 15pt
+        // from the glass edge. Content inset is 8, so the
+        // trailing constant is -4. The morph animates widths
+        // 36->0 and trailing/texts constants so play and texts
+        // land exactly on the compact pill layout.
+        NSLayoutConstraint *prevWidth =
+            [prev.widthAnchor constraintEqualToConstant:36];
+        NSLayoutConstraint *nextWidth =
+            [next.widthAnchor constraintEqualToConstant:36];
+        NSLayoutConstraint *nextTrailing =
+            [next.trailingAnchor constraintEqualToAnchor:content.trailingAnchor
+                                                constant:-4];
+        NSLayoutConstraint *textsTrailing =
+            [texts.trailingAnchor constraintEqualToAnchor:prev.leadingAnchor
+                                                constant:-10];
+        self.drawnPrevWidthConstraint = prevWidth;
+        self.drawnNextWidthConstraint = nextWidth;
+        self.drawnNextTrailingConstraint = nextTrailing;
+        self.drawnTextsTrailingConstraint = textsTrailing;
+        [constraints addObjectsFromArray:@[
+            textsTrailing,
+            [prev.trailingAnchor constraintEqualToAnchor:play.leadingAnchor constant:-10],
+            [prev.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+            prevWidth,
+            [prev.heightAnchor constraintEqualToConstant:36],
+            [play.trailingAnchor constraintEqualToAnchor:next.leadingAnchor constant:-10],
+            nextTrailing,
+            [next.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+            nextWidth,
+            [next.heightAnchor constraintEqualToConstant:36],
+        ]];
+    } else {
+        // Play-only layout. Expanded player: play sits 10pt
+        // left of flush (user 2026-12-14 "展开状态下播放暂停
+        // 按钮往左挪一点吧"); compact pill stays flush. The
+        // morph animates this constant back to 0 so the play
+        // centre lands exactly on the pill position at the
+        // endpoint swap — no jump.
+        NSLayoutConstraint *playTrailing =
+            [play.trailingAnchor constraintEqualToAnchor:content.trailingAnchor
+                                                constant:-playTrailingInset];
+        if (playTrailingInset > 0)
+            self.drawnExpandedPlayTrailingConstraint = playTrailing;
+        [constraints addObjectsFromArray:@[
+            [texts.trailingAnchor constraintEqualToAnchor:play.leadingAnchor constant:-8],
+            playTrailing,
+        ]];
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
+    return content;
+}
+
+/// Install the drawn player's pan + tap on the window (one
+/// pair per live window, exactly like Safari's capsule
+/// recognizers). Drawn12 fix (user report 2026-12-14: in
+/// scroll-collapse mode, after closing Now Playing, swiping
+/// the player did nothing for a while; Safari style was
+/// fine). Cause: the gestures lived on the player view, so
+/// they depended on hit-testing reaching it — during the
+/// dismissal the modal/transition view still covers the
+/// player, presentedViewController stays non-nil for the
+/// whole animation (drawnActionsAllowed rejected every
+/// action), and host z-order repair only ran on the 1s
+/// heartbeat. Safari is immune because its pan/tap live on
+/// the window, location-gated, with fix #17 treating a
+/// dismissing sheet as not open. Mirror that here: window
+/// recognizers + delegate location gate + dismissing-modal
+/// allowance. Tap waits for the pan to fail so a swipe never
+/// opens Now Playing. No swipe-up anywhere in this style.
+- (void)ensureDrawnWindowRecognizers {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self ensureDrawnWindowRecognizers]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (!self.drawnWindowPans) self.drawnWindowPans = [NSMutableSet set];
+    if (!self.drawnWindowTaps) self.drawnWindowTaps = [NSMutableSet set];
+    NSArray<UIWindow *> *windows = [UIApplication sharedApplication].windows;
+    NSMutableSet *deadPans = [NSMutableSet set];
+    for (UIPanGestureRecognizer *gr in self.drawnWindowPans) {
+        if (!gr.view || ![windows containsObject:gr.view]) [deadPans addObject:gr];
+    }
+    [self.drawnWindowPans minusSet:deadPans];
+    NSMutableSet *deadTaps = [NSMutableSet set];
+    for (UITapGestureRecognizer *gr in self.drawnWindowTaps) {
+        if (!gr.view || ![windows containsObject:gr.view]) [deadTaps addObject:gr];
+    }
+    [self.drawnWindowTaps minusSet:deadTaps];
+    for (UIWindow *window in windows) {
+        if (!window) continue;
+        UIPanGestureRecognizer *pan = nil;
+        for (UIPanGestureRecognizer *gr in self.drawnWindowPans) {
+            if (gr.view == window) { pan = gr; break; }
+        }
+        UITapGestureRecognizer *tap = nil;
+        for (UITapGestureRecognizer *gr in self.drawnWindowTaps) {
+            if (gr.view == window) { tap = gr; break; }
+        }
+        if (!pan) {
+            pan = [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                          action:@selector(drawnPlayerPan:)];
+            pan.delegate = self;
+            [window addGestureRecognizer:pan];
+            [self.drawnWindowPans addObject:pan];
+        }
+        if (!tap) {
+            tap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                          action:@selector(drawnPlayerTap:)];
+            tap.delegate = self;
+            [tap requireGestureRecognizerToFail:pan];
+            [window addGestureRecognizer:tap];
+            [self.drawnWindowTaps addObject:tap];
+        }
+    }
+}
+
+/// Log the first player gesture after a modal resume, with
+/// the delay since resume, so a returned log proves whether
+/// swipe/tap responsiveness is immediate now.
+- (void)drawnLogFirstGestureAfterResume:(NSString *)kind {
+    if (self.drawnModalResumeTime <= 0) return;
+    CFAbsoluteTime dt = CFAbsoluteTimeGetCurrent() - self.drawnModalResumeTime;
+    self.drawnModalResumeTime = 0;
+    [self diagLog:@"FG DRAWN first-gesture %@ dt=%.2fs after modal resume",
+        kind, dt];
+}
+
+/// Tab icon: the app's own tab-bar item image first (Coda's
+/// original artwork, same approach as the Safari side buttons),
+/// SF Symbol fallback per tab. Source is logged once at build.
+/// Always template rendering (user screenshot 2026-12-14: the
+/// capsule house icon rendered blue because the native image
+/// kept its own colours and ignored tintColor); the caller
+/// tints selected Coda red / unselected grey, like native.
+- (UIImage *)drawnTabIconAtIndex:(NSInteger)index source:(NSString **)outSource {
+    UIImage *native = [self tabBarItemImageAtIndex:index];
+    if (native) {
+        if (outSource) *outSource = @"native";
+        return [native imageWithRenderingMode:
+                    UIImageRenderingModeAlwaysTemplate];
+    }
+    NSArray<NSString *> *fallbacks = @[@"house", @"compass", @"music.note"];
+    NSString *name = (index >= 0 && index < (NSInteger)fallbacks.count)
+        ? fallbacks[(NSUInteger)index] : @"circle";
+    UIImage *fallback = [UIImage systemImageNamed:name];
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration configurationWithPointSize:23.0
+                                                        weight:UIImageSymbolWeightSemibold];
+    if (outSource) *outSource = name;
+    return [[fallback imageByApplyingSymbolConfiguration:config]
+        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+
+/// Alpha (ink) bounding box of an image, in points. The native
+/// house/compass tab images carry transparent padding, so at
+/// intrinsic frame size their rendered glyph ink is smaller
+/// than native (user 2026-12-14: 音乐库 correct, 推荐/探索 too
+/// small — the library glyph fills its 27x27 frame, the other
+/// two do not). Measured once per icon and cached by caller.
+- (CGRect)drawnAlphaInkRectOfImage:(UIImage *)image {
+    CGRect full = CGRectMake(0, 0, image.size.width, image.size.height);
+    CGImageRef cg = image.CGImage;
+    if (!cg) return full;
+    size_t pw = CGImageGetWidth(cg);
+    size_t ph = CGImageGetHeight(cg);
+    if (pw == 0 || ph == 0) return full;
+    CGFloat f = MIN(1.0, 160.0 / (CGFloat)MAX(pw, ph));
+    size_t w = MAX((size_t)1, (size_t)(pw * f));
+    size_t h = MAX((size_t)1, (size_t)(ph * f));
+    unsigned char *buf = calloc(w * h, 1);
+    if (!buf) return full;
+    CGContextRef ctx = CGBitmapContextCreate(buf, w, h, 8, w,
+                                             NULL, kCGImageAlphaOnly);
+    if (!ctx) { free(buf); return full; }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+    CGContextRelease(ctx);
+    size_t minX = w, minY = h, maxX = 0, maxY = 0;
+    BOOL found = NO;
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            if (buf[y * w + x] > 12) {
+                found = YES;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+    }
+    free(buf);
+    if (!found) return full;
+    // Bitmap rows are top-down; convert pixel bounds to points.
+    return CGRectMake((CGFloat)minX / (CGFloat)w * image.size.width,
+                      (CGFloat)minY / (CGFloat)h * image.size.height,
+                      (CGFloat)(maxX - minX + 1) / (CGFloat)w * image.size.width,
+                      (CGFloat)(maxY - minY + 1) / (CGFloat)h * image.size.height);
+}
+
+/// Icon frame for a tab/capsule icon centred at `center`, scaled
+/// so the RENDERED GLYPH INK matches the native glyph size.
+/// Drawn7 targeted the screenshot-measured ink boxes
+/// (推荐 27.0x24.0pt, 探索 23.3x23.3pt) and the user still
+/// found both slightly small on device (2026-12-14) — faint
+/// anti-aliased edge ink inflates the measured box versus
+/// perceived size — so the targets run ~9% larger
+/// (推荐 29.4x26.2pt, 探索 25.4x25.4pt). 音乐库 is left
+/// exactly as drawn6
+/// (intrinsic size, no offset) — the user confirmed it correct.
+/// The frame origin compensates asymmetric padding so the ink
+/// centre, not the image centre, sits on `center`.
+- (CGRect)drawnIconFrameForIndex:(NSInteger)index
+                           image:(UIImage *)image
+                          center:(CGPoint)center {
+    CGSize size = image ? image.size : CGSizeZero;
+    if (size.width <= 0 || size.height <= 0)
+        size = CGSizeMake(27.0, 27.0);
+    if (index == 2 || !image) {
+        return CGRectMake(center.x - size.width / 2.0,
+                          center.y - size.height / 2.0,
+                          size.width, size.height);
+    }
+    CGSize target = (index == 0) ? CGSizeMake(29.4, 26.2)
+                                 : CGSizeMake(25.4, 25.4);
+    static NSMutableDictionary<NSString *, NSValue *> *inkCache = nil;
+    static dispatch_once_t inkOnce;
+    dispatch_once(&inkOnce, ^{ inkCache = [NSMutableDictionary dictionary]; });
+    NSString *key = [NSString stringWithFormat:@"%ld-%.1fx%.1f-%.0f",
+                     (long)index, size.width, size.height, image.scale];
+    NSValue *cached = inkCache[key];
+    CGRect ink;
+    if (cached) {
+        ink = cached.CGRectValue;
+    } else {
+        ink = [self drawnAlphaInkRectOfImage:image];
+        inkCache[key] = [NSValue valueWithCGRect:ink];
+        [self diagLog:@"FG DRAWN icon-ink i=%ld img=%.1fx%.1f ink=%.1f,%.1f %.1fx%.1f target=%.1fx%.1f",
+            (long)index, size.width, size.height,
+            ink.origin.x, ink.origin.y, ink.size.width, ink.size.height,
+            target.width, target.height];
+    }
+    if (ink.size.width <= 0 || ink.size.height <= 0) {
+        return CGRectMake(center.x - size.width / 2.0,
+                          center.y - size.height / 2.0,
+                          size.width, size.height);
+    }
+    CGFloat scale = 0.5 * (target.width / ink.size.width +
+                           target.height / ink.size.height);
+    // Only ever enlarge (padding compensation), capped so a
+    // mis-measured ink rect can never blow the icon up.
+    scale = MIN(MAX(scale, 1.0), 1.75);
+    CGSize frameSize = CGSizeMake(size.width * scale, size.height * scale);
+    CGPoint inkCenter = CGPointMake(CGRectGetMidX(ink) * scale,
+                                    CGRectGetMidY(ink) * scale);
+    return CGRectMake(center.x - inkCenter.x, center.y - inkCenter.y,
+                      frameSize.width, frameSize.height);
+}
+
+/// Build the whole drawn bar once (host + expanded player + tab
+/// glass + capsule + compact pill). Frame-based; layout is
+/// applied by drawnLayoutElements from the cached geometry.
+- (void)drawnBuildIfNeeded {
+    if (self.drawnHost) return;
+
+    CodaPassthroughView *host = [[CodaPassthroughView alloc] init];
+    host.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                            UIViewAutoresizingFlexibleHeight;
+    self.drawnHost = host;
+
+    // Expanded player.
+    UIVisualEffectView *player = [self drawnGlassWithCornerRadius:24.0];
+    [host addSubview:player];
+    self.drawnExpandedPlayer = player;
+    UIImageView *cover = nil;
+    CodaMarqueeLabel *title = nil;
+    CodaMarqueeLabel *subtitle = nil;
+    UIButton *prev = nil, *play = nil, *next = nil;
+    // v1.31 (user 2026-12-14): expanded player keeps ONLY
+    // play/pause — no prev/next buttons. Same play-only layout
+    // as the compact pill: play trailing flush with the content
+    // trailing edge, texts extend into the freed space. The
+    // player frame's right edge is stationary between expanded
+    // and pill geometry, so play sits at the exact pill centre
+    // in both states and never travels during the morph.
+    // Swipe left/right still changes track.
+    UIView *content = [self drawnBuildPlayerContentInGlass:player
+                                              withPrevNext:NO
+                                         playTrailingInset:10.0
+                                                     cover:&cover
+                                                     title:&title
+                                                  subtitle:&subtitle
+                                                      prev:&prev
+                                                      play:&play
+                                                      next:&next];
+    self.drawnExpandedContent = content;
+    self.drawnExpandedCover = cover;
+    self.drawnExpandedTitle = title;
+    self.drawnExpandedSubtitle = subtitle;
+    self.drawnPrevButton = prev;
+    self.drawnExpandedPlayButton = play;
+    self.drawnNextButton = next;
+    // Player gestures are window-level (drawn12, see
+    // ensureDrawnWindowRecognizers) — none on the view itself.
+
+    // Expanded tab glass: three buttons, icon + label.
+    UIVisualEffectView *tabGlass = [self drawnGlassWithCornerRadius:31.0];
+    [host addSubview:tabGlass];
+    self.drawnTabGlass = tabGlass;
+    // Selected-tab button-shaped highlight, like native: a
+    // FROSTED-GLASS capsule behind the selected tab, spanning
+    // most of its slot (user requirements 2026-12-14:
+    // "要求和原版一样，底部选中时有一个按钮形状" and
+    // "展开状态下，选中的按钮底部原版是有毛玻璃的"). Real
+    // UIGlassEffect (fresh tinted instance, never the shared
+    // cached effect), clipped to the 124x54 radius-27 rounded
+    // rect by the glass helper's masksToBounds. Added before
+    // the buttons so it sits behind icon + label, which stay
+    // crisp above it; positioned by drawnLayoutElements /
+    // drawnRefreshTabSelection and morphed/faded exactly like
+    // the old flat wash. Appearance tint is applied by
+    // drawnUpdateAppearance.
+    UIVisualEffectView *highlight =
+        [self drawnGlassWithCornerRadius:27.0];
+    // liquidglass7: the highlight's own effect stays nil in
+    // BOTH states. Rest frost = ultra-thin blur subview at
+    // alpha 0.5 (half strength, 浅一点 like native; full
+    // strength was 太模糊 on device). Drag = 超透明液态:
+    // frost alpha 0, no tint/wash/gloss haze, rim only, so
+    // icons/text/colours beneath show sharp.
+    highlight.effect = nil;
+    UIVisualEffectView *frost = [[UIVisualEffectView alloc]
+        initWithEffect:CodaHighlightGlassEffect(NO)];
+    frost.frame = highlight.bounds;
+    frost.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                             UIViewAutoresizingFlexibleHeight;
+    frost.alpha = kCodaHighlightRestFrostAlpha;
+    frost.userInteractionEnabled = NO;
+    [highlight.contentView addSubview:frost];
+    self.drawnTabHighlightFrost = frost;
+    highlight.contentView.backgroundColor =
+        CodaHighlightWashColor(NO);
+    highlight.layer.borderColor =
+        CodaHighlightRestBorderColor(NO).CGColor;
+    highlight.userInteractionEnabled = NO;
+    // Top gloss for the press/drag liquid lens; alpha 0 at
+    // rest (微毛玻璃 has no gloss), faded in on lift.
+    CAGradientLayer *gloss = [CAGradientLayer layer];
+    gloss.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.55].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
+    gloss.locations = @[@0.0, @0.55];
+    gloss.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:gloss];
+    self.drawnTabHighlightGloss = gloss;
+    // liquidglass8 liquid edge layers (opacity 0 at rest,
+    // driven by jelly lift while dragging): bottom inner
+    // shade, chromatic fringe pair offset left/right, and
+    // a gradient rim masked to a 1.5pt capsule stroke —
+    // bright specular top and bottom like the native lens
+    // in the comparison video, softer at the sides.
+    CAGradientLayer *shade = [CAGradientLayer layer];
+    shade.colors = @[
+        (id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
+        (id)[UIColor colorWithWhite:0.0 alpha:0.28].CGColor];
+    shade.locations = @[@0.62, @1.0];
+    shade.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:shade];
+    self.drawnTabHighlightBottomShade = shade;
+    CAShapeLayer *fringeL = [CAShapeLayer layer];
+    fringeL.fillColor = [UIColor clearColor].CGColor;
+    fringeL.strokeColor =
+        [UIColor colorWithRed:1.0 green:0.25 blue:0.25
+                        alpha:0.55].CGColor;
+    fringeL.lineWidth = 2.0;
+    fringeL.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:fringeL];
+    self.drawnTabHighlightFringeL = fringeL;
+    CAShapeLayer *fringeR = [CAShapeLayer layer];
+    fringeR.fillColor = [UIColor clearColor].CGColor;
+    fringeR.strokeColor =
+        [UIColor colorWithRed:0.25 green:0.45 blue:1.0
+                        alpha:0.55].CGColor;
+    fringeR.lineWidth = 2.0;
+    fringeR.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:fringeR];
+    self.drawnTabHighlightFringeR = fringeR;
+    CAGradientLayer *rim = [CAGradientLayer layer];
+    rim.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.55].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.65].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.95].CGColor];
+    rim.locations = @[@0.0, @0.35, @0.75, @1.0];
+    rim.opacity = 0.0;
+    CAShapeLayer *rimMask = [CAShapeLayer layer];
+    rimMask.fillColor = [UIColor clearColor].CGColor;
+    rimMask.strokeColor = [UIColor whiteColor].CGColor;
+    rimMask.lineWidth = 2.0;
+    rim.mask = rimMask;
+    [highlight.contentView.layer addSublayer:rim];
+    self.drawnTabHighlightRim = rim;
+    self.drawnTabHighlightRimMask = rimMask;
+    // liquidglass12 refraction bevels: bright band just
+    // inside the top edge + bright refraction band at the
+    // bottom edge + inner bevel stroke, so the pill reads
+    // as one solid liquid-glass lens with a refracting
+    // edge, not an outline. Opacity 0 at rest.
+    CAGradientLayer *topBevel = [CAGradientLayer layer];
+    topBevel.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.65].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
+    topBevel.locations = @[@0.0, @0.22];
+    topBevel.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:topBevel];
+    self.drawnTabHighlightTopBevel = topBevel;
+    CAGradientLayer *bottomRefr = [CAGradientLayer layer];
+    bottomRefr.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.60].CGColor];
+    bottomRefr.locations = @[@0.78, @1.0];
+    bottomRefr.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:bottomRefr];
+    self.drawnTabHighlightBottomRefraction = bottomRefr;
+    CAShapeLayer *innerBevel = [CAShapeLayer layer];
+    innerBevel.fillColor = [UIColor clearColor].CGColor;
+    innerBevel.strokeColor =
+        [UIColor colorWithWhite:1.0 alpha:0.40].CGColor;
+    innerBevel.lineWidth = 1.0;
+    innerBevel.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:innerBevel];
+    self.drawnTabHighlightInnerBevel = innerBevel;
+    CAGradientLayer *band = [CAGradientLayer layer];
+    band.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.55].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.10].CGColor,
+        (id)[UIColor colorWithWhite:0.0 alpha:0.10].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.50].CGColor];
+    band.locations = @[@0.0, @0.30, @0.70, @1.0];
+    band.opacity = 0.0;
+    CAShapeLayer *bandMask = [CAShapeLayer layer];
+    bandMask.fillColor = [UIColor clearColor].CGColor;
+    bandMask.strokeColor = [UIColor whiteColor].CGColor;
+    bandMask.lineWidth = 8.0;
+    band.mask = bandMask;
+    [highlight.contentView.layer addSublayer:band];
+    self.drawnTabHighlightBand = band;
+    self.drawnTabHighlightBandMask = bandMask;
+    CAShapeLayer *edgeDark = [CAShapeLayer layer];
+    edgeDark.fillColor = [UIColor clearColor].CGColor;
+    edgeDark.strokeColor =
+        [UIColor colorWithWhite:0.0 alpha:0.18].CGColor;
+    edgeDark.lineWidth = 1.0;
+    edgeDark.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:edgeDark];
+    self.drawnTabHighlightEdgeDark = edgeDark;
+    CAShapeLayer *edgeLight = [CAShapeLayer layer];
+    edgeLight.fillColor = [UIColor clearColor].CGColor;
+    edgeLight.strokeColor =
+        [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+    edgeLight.lineWidth = 1.0;
+    edgeLight.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:edgeLight];
+    self.drawnTabHighlightEdgeLight = edgeLight;
+    // liquidglass15: no implicit animations on any
+    // highlight sublayer ever (see UpdateEdgeLayers).
+    for (CALayer *sub in highlight.contentView.layer.sublayers) {
+        sub.actions = @{@"frame": [NSNull null],
+                        @"bounds": [NSNull null],
+                        @"position": [NSNull null],
+                        @"opacity": [NSNull null],
+                        @"path": [NSNull null],
+                        @"cornerRadius": [NSNull null],
+                        @"backgroundColor": [NSNull null]};
+    }
+    [tabGlass.contentView addSubview:highlight];
+    self.drawnTabHighlight = highlight;
+    self.drawnTabButtons = [NSMutableArray array];
+    self.drawnTabIcons = [NSMutableArray array];
+    self.drawnTabLabels = [NSMutableArray array];
+    NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
+    NSMutableArray<NSString *> *iconSources = [NSMutableArray array];
+    for (NSInteger i = 0; i < 3; i++) {
+        // liquidglass13: Custom, not System — iOS 26 system
+        // buttons paint a grey capsule highlight background
+        // while pressed; during press-drag that capsule
+        // stayed behind at the pressed tab like a trailing
+        // shadow/ghost while the lens pill moved away
+        // (user video 2026-12-14 "拖动的时候还是有一个
+        // 阴影会移出来"). Icon/label are subviews, touch
+        // events identical.
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        button.adjustsImageWhenHighlighted = NO;
+        button.tag = 2000 + i;
+        [button addTarget:self action:@selector(drawnTabButtonTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        // v1.31 press-and-slide: touch-down lifts the highlight
+        // pill (liquid-glass press), the pan below drags it.
+        [button addTarget:self action:@selector(drawnTabTouchDown:withEvent:)
+            forControlEvents:UIControlEventTouchDown];
+        [button addTarget:self action:@selector(drawnTabTouchCancelled:)
+            forControlEvents:UIControlEventTouchCancel |
+                             UIControlEventTouchUpOutside];
+        [tabGlass.contentView addSubview:button];
+        [self.drawnTabButtons addObject:button];
+
+        UIImageView *icon = [[UIImageView alloc] init];
+        icon.contentMode = UIViewContentModeScaleAspectFit;
+        icon.userInteractionEnabled = NO;
+        NSString *source = nil;
+        icon.image = [self drawnTabIconAtIndex:i source:&source];
+        [iconSources addObject:source ?: @"?"];
+        [button addSubview:icon];
+        [self.drawnTabIcons addObject:icon];
+
+        UILabel *label = [[UILabel alloc] init];
+        label.text = names[(NSUInteger)i];
+        // Native tab label measured from the 3x comparison
+        // screenshots: two-character glyphs span 18.7x9pt
+        // (ours at 12.5pt spanned 23.7x11.3pt) = 10pt
+        // semibold, matching Coda's own TabBarItemLabel
+        // titleSize 10 / semibold.
+        label.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightSemibold];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.userInteractionEnabled = NO;
+        [button addSubview:label];
+        [self.drawnTabLabels addObject:label];
+    }
+    [self diagLog:@"FG DRAWN icons %@/%@/%@",
+        iconSources[0], iconSources[1], iconSources[2]];
+    // v1.31: press-and-slide liquid glass on the expanded tab
+    // bar. Pan lives on the tab glass; cancelsTouchesInView
+    // (pan default) cancels the button touch once the drag
+    // begins, so TouchUpInside never double-fires — release
+    // selection is handled in drawnTabDragPan:. Quick taps
+    // never begin the pan and keep the exact v1.30 behaviour.
+    UIPanGestureRecognizer *tabDrag = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(drawnTabDragPan:)];
+    tabDrag.maximumNumberOfTouches = 1;
+    [tabGlass addGestureRecognizer:tabDrag];
+    self.drawnTabDragPan = tabDrag;
+    // v2.4 privatelens: probe once when the scroll-collapse
+    // host is built; summary is re-logged at every lift so
+    // turning the diagnostic log on later still captures it.
+    [self drawnLensProbeIfNeeded];
+
+    // Collapsed capsule (left) + compact pill (right).
+    UIVisualEffectView *capsule = [self drawnGlassWithCornerRadius:24.0];
+    [host addSubview:capsule];
+    self.drawnCapsule = capsule;
+    UIButton *capsuleButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    capsuleButton.frame = capsule.bounds;
+    capsuleButton.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                     UIViewAutoresizingFlexibleHeight;
+    [capsuleButton addTarget:self action:@selector(drawnCapsuleTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [capsule.contentView addSubview:capsuleButton];
+    self.drawnCapsuleButton = capsuleButton;
+    UIImageView *capsuleIcon = [[UIImageView alloc] init];
+    capsuleIcon.contentMode = UIViewContentModeScaleAspectFit;
+    capsuleIcon.userInteractionEnabled = NO;
+    [capsuleButton addSubview:capsuleIcon];
+    self.drawnCapsuleIcon = capsuleIcon;
+
+    UIVisualEffectView *pill = [self drawnGlassWithCornerRadius:24.0];
+    [host addSubview:pill];
+    self.drawnPill = pill;
+    cover = nil; title = nil; subtitle = nil; play = nil;
+    content = [self drawnBuildPlayerContentInGlass:pill
+                                      withPrevNext:NO
+                                 playTrailingInset:0.0
+                                             cover:&cover
+                                             title:&title
+                                          subtitle:&subtitle
+                                              prev:NULL
+                                              play:&play
+                                              next:NULL];
+    self.drawnPillContent = content;
+    self.drawnPillCover = cover;
+    self.drawnPillTitle = title;
+    self.drawnPillSubtitle = subtitle;
+    self.drawnPillPlayButton = play;
+    // (window-level gestures, see above)
+}
+
+/// Place every element at its geometry frame and lay out the tab
+/// buttons / capsule icon inside their glasses. Skipped while a
+/// collapse/expand animation is in flight (it owns the frames).
+- (void)drawnLayoutElements {
+    if (!self.drawnHost || self.drawnAnimating) return;
+    self.drawnExpandedPlayer.frame = self.drawnPlayerFrame;
+    self.drawnTabGlass.frame = self.drawnTabFrame;
+    self.drawnCapsule.frame = self.drawnCapsuleFrame;
+    self.drawnPill.frame = self.drawnPillFrame;
+
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    // Native item centres are 120pt apart on the 378pt glass
+    // (screen x 90/210/330), i.e. each outer centre sits 6pt
+    // inboard of its third; buttons are 130pt wide (tabW+4)
+    // and overlap slightly, exactly like the native
+    // _UITabButton frames. Icons render at intrinsic image
+    // size (house 33x28, safari/library 27x27) — forcing a
+    // 32x32 frame inflated safari/library glyphs by ~19%.
+    CGFloat buttonW = tabW + 4.0;
+    for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
+        CGFloat centerX = tabW * ((CGFloat)i + 0.5) -
+            ((CGFloat)i - 1.0) * 6.0;
+        UIButton *button = self.drawnTabButtons[(NSUInteger)i];
+        button.frame = CGRectMake(centerX - buttonW / 2.0, 0,
+                                  buttonW, tabH);
+        // liquidglass7: while dragging, icons/labels live in
+        // the host above the pill; layout must not write
+        // button-space frames into them.
+        if (!self.drawnTabIconsLifted) {
+            UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
+            icon.frame = [self drawnIconFrameForIndex:i
+                image:icon.image
+                center:CGPointMake(buttonW / 2.0,
+                                   kDrawnTabIconCenterY)];
+            UILabel *label = self.drawnTabLabels[(NSUInteger)i];
+            label.frame = CGRectMake(0,
+                kDrawnTabLabelCenterY - kDrawnTabLabelHeight / 2.0,
+                buttonW, kDrawnTabLabelHeight);
+        }
+    }
+    // Selected highlight measured native: 124x54pt
+    // (tabW-2 x tabH-8), centred on the selected item centre,
+    // radius 27 — not the old 116pt slot-minus-10 width.
+    NSInteger sel = self.tabBarController ?
+        self.tabBarController.selectedIndex : 0;
+    if (sel < 0 || sel > 2) sel = 0;
+    CGFloat selCenterX = tabW * ((CGFloat)sel + 0.5) -
+        ((CGFloat)sel - 1.0) * 6.0;
+    if (!self.drawnTabDragging) {
+        self.drawnTabHighlight.frame =
+            CGRectMake(selCenterX - (tabW - 2.0) / 2.0, 4.0,
+                       tabW - 2.0, tabH - 8.0);
+        self.drawnTabHighlight.layer.cornerRadius = 27.0;
+    }
+    self.drawnCapsuleButton.frame = self.drawnCapsule.bounds;
+    CGFloat capW = self.drawnCapsuleFrame.size.width;
+    CGFloat capH = self.drawnCapsuleFrame.size.height;
+    self.drawnCapsuleIcon.frame =
+        [self drawnIconFrameForIndex:sel image:self.drawnCapsuleIcon.image
+            center:CGPointMake(capW / 2.0, capH / 2.0)];
+    // Restore the settled morph endpoint: layout above writes
+    // expanded frames for every element, and a stale expanded
+    // tab-glass frame surviving while collapsed is exactly the
+    // first-frame jump the user filmed on expand. After this,
+    // hidden elements sit at their morph rects, ready to
+    // animate from the correct start frame.
+    [self drawnApplyMorphProgress:self.drawnMorphProgress];
+}
+
+/// Resolve the interface style the drawn bar should wear.
+/// Root cause of the whitish glass (user screenshot
+/// 2026-12-14, light mode over a dark album page): the drawn
+/// host sits on the WINDOW and inherits its light traits, so
+/// UIGlassEffect renders light and labelColor renders black.
+    /// The native bar stays dark because Coda's detail pages set
+    /// a dark colour scheme locally (artwork background verdict)
+    /// and iOS 26 chrome adapts to the page. Mirror that verdict:
+    /// if any page-side source (current scroll view, hidden
+    /// native accessory, native tab bar) resolves Dark while the
+    /// window is Light, the page is dark; a dark window is dark;
+    /// otherwise light. Safari style is untouched (separate host,
+    /// no override applied there).
+- (UIUserInterfaceStyle)drawnResolveAppearanceStyle:(NSString **)outDetail {
+    // Bound to the Safari player logic: same inputs, same
+    // shared current verdict — never a drawn-only resolve.
+    return [self safariResolveAppearanceStyle:outDetail];
+}
+
+/// Apply the resolved style to the drawn host (glass + dynamic
+/// colours follow the override) and set explicit foreground
+/// colours like native: white over dark glass, dark over light
+/// glass, selected tab Coda red, capsule icon red. Change-only:
+/// no work and no log unless the style actually flips.
+- (void)drawnUpdateAppearance {
+    if (![self isPortraitInterface]) return;
+    if (!self.drawnHost) return;
+    [self updateSharedBarAppearance];
+}
+
+- (void)applyDrawnAppearanceStyle:(UIUserInterfaceStyle)style
+                           detail:(NSString *)detail {
+    BOOL changed = self.drawnHost.overrideUserInterfaceStyle != style;
+    self.drawnAppearanceStyle = style;
+    self.drawnHost.overrideUserInterfaceStyle = style;
+    BOOL dark = (style == UIUserInterfaceStyleDark);
+    UIColor *primary = dark ? [UIColor whiteColor]
+                            : [UIColor blackColor];
+    UIColor *secondary = dark ?
+        [UIColor colorWithWhite:1.0 alpha:0.65] :
+        [UIColor colorWithWhite:0.0 alpha:0.55];
+    self.drawnExpandedTitle.textColor = primary;
+    self.drawnPillTitle.textColor = primary;
+    self.drawnExpandedSubtitle.textColor = secondary;
+    self.drawnPillSubtitle.textColor = secondary;
+    self.drawnPrevButton.tintColor = primary;
+    self.drawnExpandedPlayButton.tintColor = primary;
+    self.drawnNextButton.tintColor = primary;
+    self.drawnPillPlayButton.tintColor = primary;
+    // Border CGColor does not re-resolve on trait change; refresh.
+    UITraitCollection *traits =
+        [UITraitCollection traitCollectionWithUserInterfaceStyle:style];
+    CGColorRef border = [[UIColor separatorColor]
+        resolvedColorWithTraitCollection:traits].CGColor;
+    if (changed) {
+        // Fresh material instances so glass flips atomically
+        // with foregrounds dark->light as well as light->dark.
+        self.drawnExpandedPlayer.effect = CodaFreshGlassEffect();
+        self.drawnTabGlass.effect = CodaFreshGlassEffect();
+        self.drawnCapsule.effect = CodaFreshGlassEffect();
+        self.drawnPill.effect = CodaFreshGlassEffect();
+        if (!self.drawnTabDragLifted)
+            self.drawnTabHighlightFrost.effect =
+                CodaHighlightGlassEffect(dark);
+    }
+    self.drawnExpandedPlayer.layer.borderColor = border;
+    self.drawnTabGlass.layer.borderColor = border;
+    self.drawnCapsule.layer.borderColor = border;
+    self.drawnPill.layer.borderColor = border;
+    if (!self.drawnTabDragLifted)
+        self.drawnTabHighlight.layer.borderColor =
+            CodaHighlightRestBorderColor(dark).CGColor;
+    // Selected highlight frosted glass: dark-tinted glass over
+    // dark pages, light-tinted glass over light pages, with a
+    // whisper of wash in the content view so the button shape
+    // reads clearly in both appearances (native look). Fresh
+    // effect instance per appearance flip — never tint the
+    // shared cached glass effect.
+    if (!changed) {
+        // Same shared verdict: foregrounds/borders above
+        // re-asserted, highlight state untouched.
+    } else if (self.drawnTabDragLifted) {
+        // Mid press-drag: stay 超透明 rim-only; the settle
+        // restores the at-rest frost for the new appearance.
+        self.drawnTabHighlight.effect = nil;
+        self.drawnTabHighlightFrost.hidden = YES;
+        self.drawnTabHighlightFrost.alpha = 0.0;
+        self.drawnTabHighlight.contentView.backgroundColor =
+            CodaHighlightDragBodyColor(dark);
+        [self diagLog:@"FG DRAWN highlight drag "
+            "style=liquid-lens-band noshadow mag=1.08 body=%@ dark=%d "
+            "src=appearance",
+            dark ? @"black0.03" : @"white0.04", (int)dark];
+    } else {
+        self.drawnTabHighlight.effect = nil;
+        self.drawnTabHighlightFrost.hidden = NO;
+        self.drawnTabHighlightFrost.alpha =
+            kCodaHighlightRestFrostAlpha;
+        self.drawnTabHighlight.contentView.backgroundColor =
+            CodaHighlightWashColor(dark);
+        [self diagLog:@"FG DRAWN highlight rest "
+            "style=thin-blur-055 wash=%@ dark=%d "
+            "src=appearance",
+            dark ? @"white0.01" : @"black0.01", (int)dark];
+    }
+    [self drawnRefreshTabSelection];
+    if (changed)
+        [self diagLog:@"FG DRAWN appearance %@ %@",
+            dark ? @"dark" : @"light", detail ?: @""];
+}
+
+/// Selected-tab highlight + capsule icon. Selected is Coda red
+/// (Theme.accent #EC4949 from the official source — NOT the
+/// window tint, which rendered the capsule icon blue on device
+/// 2026-12-14; the global accentColor is left alone so Safari
+/// style is unchanged), unselected grey. Icons are re-read via
+/// drawnTabIconAtIndex (template rendering) so a late-appearing
+/// native item image replaces the fallback without losing the
+/// tint.
+- (void)drawnRefreshTabSelection {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !self.drawnHost) return;
+    NSInteger selected = tabs.selectedIndex;
+    UIColor *accent = [UIColor colorWithRed:0.925 green:0.286
+                                       blue:0.286 alpha:1.0];
+    // Unselected follows native: label colour — black/dark in
+    // light mode, white in dark mode (comparison screenshots
+    // 2026-12-14: secondary grey was visibly wrong). The drawn
+    // host's overrideUserInterfaceStyle makes labelColor
+    // resolve for the page appearance in both modes.
+    UIColor *grey = (self.sharedAppearanceStyle !=
+        UIUserInterfaceStyleUnspecified ? self.sharedAppearanceStyle
+        : self.drawnAppearanceStyle) == UIUserInterfaceStyleDark
+        ? [UIColor whiteColor] : [UIColor blackColor];
+    for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
+        // v1.31: while press-dragging, the drag owns the live
+        // red tint (nearest tab under the pill).
+        BOOL isSelected = self.drawnTabDragging
+            ? (i == self.drawnTabDragNearest) : (i == selected);
+        UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
+        UIImage *tabIcon = [self drawnTabIconAtIndex:i source:NULL];
+        if (tabIcon) icon.image = tabIcon;
+        // Keep the frame at the (possibly newly arrived)
+        // image's intrinsic size, centred on the native
+        // item centre, without disturbing the highlight slide.
+        if (!self.drawnAnimating && !self.drawnTabIconsLifted &&
+            icon.image && self.drawnTabFrame.size.width > 0) {
+            CGFloat buttonW = self.drawnTabFrame.size.width / 3.0 + 4.0;
+            icon.frame = [self drawnIconFrameForIndex:i image:icon.image
+                center:CGPointMake(buttonW / 2.0, kDrawnTabIconCenterY)];
+        }
+        icon.tintColor = isSelected ? accent : grey;
+        self.drawnTabLabels[(NSUInteger)i].textColor = isSelected ? accent : grey;
+    }
+    if (selected >= 0 && selected < 3) {
+        UIImage *icon = [self drawnTabIconAtIndex:selected source:NULL];
+        if (icon) self.drawnCapsuleIcon.image = icon;
+        if (!self.drawnAnimating && self.drawnCapsuleIcon.image &&
+            self.drawnCapsuleFrame.size.width > 0) {
+            self.drawnCapsuleIcon.frame =
+                [self drawnIconFrameForIndex:selected
+                                       image:self.drawnCapsuleIcon.image
+                                      center:CGPointMake(
+                    self.drawnCapsuleFrame.size.width / 2.0,
+                    self.drawnCapsuleFrame.size.height / 2.0)];
+        }
+        self.drawnCapsuleIcon.tintColor = accent;
+        // Move the button-shaped highlight to the selected slot.
+        CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+        CGFloat tabH = self.drawnTabFrame.size.height;
+        if (tabW > 0 && tabH > 0 && self.drawnTabHighlight &&
+            !self.drawnAnimating && !self.drawnCollapsed &&
+            !self.drawnTabDragging) {
+            CGFloat selCenterX = tabW * ((CGFloat)selected + 0.5) -
+                ((CGFloat)selected - 1.0) * 6.0;
+            CGRect target = CGRectMake(
+                selCenterX - (tabW - 2.0) / 2.0, 4.0,
+                tabW - 2.0, tabH - 8.0);
+            if (!CGRectEqualToRect(self.drawnTabHighlight.frame,
+                                   target)) {
+                if (self.drawnHost.window &&
+                    !CGRectIsEmpty(self.drawnTabHighlight.frame) &&
+                    !self.drawnAnimating) {
+                    [UIView animateWithDuration:0.25
+                                          delay:0
+                                        options:UIViewAnimationOptionCurveEaseInOut |
+                                                UIViewAnimationOptionBeginFromCurrentState
+                                     animations:^{
+                        self.drawnTabHighlight.frame = target;
+                    } completion:nil];
+                } else {
+                    self.drawnTabHighlight.frame = target;
+                }
+            }
+        }
+    }
+}
+
+/// Morph helpers. Progress p: 0 = expanded, 1 = collapsed.
+/// The spring may overshoot slightly past either end in
+/// VELOCITY terms, but geometry NEVER extrapolates past the
+/// start/end rects (user video 2026-12-14: on expand the tab
+/// bar first appeared higher, then dropped into place).
+/// Every frame interpolates strictly between the capsule rect
+/// and the final expanded rect, both directions.
+static CGFloat CodaDrawnClamp01(CGFloat v) {
+    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+}
+static CGFloat CodaDrawnSmoothStep(CGFloat edge0, CGFloat edge1, CGFloat v) {
+    CGFloat t = CodaDrawnClamp01((v - edge0) / (edge1 - edge0));
+    return t * t * (3.0 - 2.0 * t);
+}
+static CGFloat CodaDrawnLerp(CGFloat a, CGFloat b, CGFloat t) {
+    return a + (b - a) * t;
+}
+static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
+    return CGRectMake(CodaDrawnLerp(a.origin.x, b.origin.x, t),
+                      CodaDrawnLerp(a.origin.y, b.origin.y, t),
+                      MAX(1.0, CodaDrawnLerp(a.size.width, b.size.width, t)),
+                      MAX(1.0, CodaDrawnLerp(a.size.height, b.size.height, t)));
+}
+
+/// Anchored ease-out morph curve. Collapse uses
+/// f(u) = 1-(1-u)^k over the remaining progress range;
+/// expand mirrors it. Anchoring at the last retarget point
+/// means reversing mid-flight remaps only the remaining
+/// range, so the presentation value never jumps. Endpoints
+/// are exact (0/1), derivative reaches 0 at the landing end,
+/// and there is no overshoot.
+- (CGFloat)drawnAnchoredProgressForProgress:(CGFloat)pc
+                                   exponent:(CGFloat)k
+                                anchorValue:(CGFloat)rawAnchorValue {
+    if (pc <= 0.0) return 0.0;
+    if (pc >= 1.0) return 1.0;
+    CGFloat anchorP = CodaDrawnClamp01(self.drawnTabCurveAnchorProgress);
+    CGFloat anchorV = CodaDrawnClamp01(rawAnchorValue);
+    if (self.drawnMorphTarget > 0.5) {
+        // Collapsing toward 1.
+        if (pc <= anchorP) {
+            if (anchorP <= 0.0) return anchorV;
+            return anchorV * pow(pc / anchorP, k);
+        }
+        CGFloat u = (pc - anchorP) / (1.0 - anchorP);
+        return anchorV + (1.0 - anchorV) * (1.0 - pow(1.0 - u, k));
+    }
+    // Expanding toward 0 (mirror curve).
+    if (pc >= anchorP) {
+        if (anchorP >= 1.0) return anchorV;
+        return anchorV + (1.0 - anchorV) *
+            (1.0 - pow((1.0 - pc) / (1.0 - anchorP), k));
+    }
+    if (anchorP <= 0.0) return anchorV;
+    return anchorV * pow(pc / anchorP, k);
+}
+
+/// Left-button (tab glass + internals) morph progress. The
+/// user still found the left button slow on collapse in
+/// drawn7 (pc^0.82 internals, glass frame at pc), so the
+/// whole left surface runs ahead of the player frame on an
+/// anchored ease-out curve (k=1.9: pc 0.25 -> 0.42,
+/// 0.5 -> 0.73, 0.75 -> 0.93), mirrored on expand so the
+/// capsule also opens promptly.
+- (CGFloat)drawnTabProgressForProgress:(CGFloat)pc {
+    return [self drawnAnchoredProgressForProgress:pc
+                                         exponent:1.9
+                                      anchorValue:
+        self.drawnTabCurveAnchorValue];
+}
+
+/// Player-content (transport/texts) morph progress. The play
+/// button must travel directly and promptly to its final
+/// pill position (user 2026-12-14: "收缩时播放键还是没有
+/// 马上去到正确位置", then "播放器中间的歌名栏长度变化
+/// 不够快"), so content reflow runs on a strong anchored
+/// ease-out (k=3.4: pc 0.1 -> 0.30, 0.25 -> 0.62,
+/// 0.5 -> 0.91, 0.75 -> 0.99), mirrored on expand. The
+/// player frame's right edge is stationary between expanded
+/// and pill geometry, so completing the trailing/width
+/// reflow early puts play on its final screen position
+/// early and keeps it there — no lag, drift, or late settle.
+- (CGFloat)drawnTransportProgressForProgress:(CGFloat)pc {
+    return [self drawnAnchoredProgressForProgress:pc
+                                         exponent:3.4
+                                      anchorValue:
+        self.drawnTransportCurveAnchorValue];
+}
+
+/// Apply one morph frame at progress p. This is the whole
+/// native-style transition in one place:
+///   - tab glass frame shrinks toward the capsule rect while
+///     its icons/labels converge on the capsule centre,
+///     unselected icons and all labels fade, and the selected
+///     highlight morphs into the capsule inset;
+///   - the expanded player frame sinks/narrows into the
+///     inline pill frame, prev/next fade+shrink early (their
+///     layout widths collapse so cover/title/play reflow
+///     continuously into the exact pill layout);
+///   - exactly ONE glass per element is visible at every
+///     progress point: the morphing expanded player / tab
+///     glass stay fully opaque until progress reaches 1,
+///     where the pill / capsule (identical frame, identical
+///     icon) swap in with no crossfade. The old end crossfade
+///     showed both glasses at once at different frames —
+///     the double-border / double-icon ghost the user filmed
+///     on collapse (2026-12-14).
+/// Expand is the exact reverse. No crossfade-only swap, no
+/// jump cuts: every frame is a function of p alone, so
+/// reversing mid-animation is seamless.
+- (void)drawnApplyMorphProgress:(CGFloat)p {
+    if (!self.drawnHost) return;
+    CGFloat pc = CodaDrawnClamp01(p);
+
+    // Single-surface rule (ghost fix): replacement glasses
+    // exist only at the settled collapsed endpoint. During
+    // the morph the expanded player and tab glass are the
+    // only visible surfaces, so no second border or second
+    // selected icon can ever show through.
+    self.drawnExpandedPlayer.hidden = (pc >= 1.0);
+    self.drawnTabGlass.hidden = (pc >= 1.0);
+    self.drawnCapsule.hidden = (pc < 1.0);
+    self.drawnPill.hidden = (pc < 1.0);
+
+    // Frames + corner radii. Clamped progress only: the tab
+    // glass morphs directly capsule rect <-> final expanded
+    // rect with no overshoot above/below either end, so there
+    // is no higher-then-drop on expand and no jump on collapse.
+    self.drawnExpandedPlayer.frame =
+        CodaDrawnLerpRect(self.drawnPlayerFrame, self.drawnPillFrame, pc);
+    // Left surface on its own faster curve (see
+    // drawnTabProgressForProgress:); player stays on pc.
+    CGFloat tabP = [self drawnTabProgressForProgress:pc];
+    self.drawnTabGlass.frame =
+        CodaDrawnLerpRect(self.drawnTabFrame, self.drawnCapsuleFrame, tabP);
+    self.drawnCapsule.frame = self.drawnCapsuleFrame;
+    self.drawnPill.frame = self.drawnPillFrame;
+    self.drawnExpandedPlayer.layer.cornerRadius = 24.0;
+    self.drawnPill.layer.cornerRadius = 24.0;
+    self.drawnCapsule.layer.cornerRadius = 24.0;
+    self.drawnTabGlass.layer.cornerRadius =
+        CodaDrawnLerp(31.0, 24.0, tabP);
+
+    // No glass crossfade at all: alphas stay 1 and the
+    // endpoint swap happens at identical frames, so total
+    // opacity is constant and no ghost edge appears.
+    self.drawnExpandedPlayer.alpha = 1.0;
+    self.drawnPill.alpha = 1.0;
+    self.drawnTabGlass.alpha = 1.0;
+    self.drawnCapsule.alpha = 1.0;
+
+    // No scale transforms on the glasses: a transform settle
+    // reads as the bar dropping into place (user video
+    // 2026-12-14). Position comes from the clamped frame lerp
+    // alone; crossfades happen at identical frames.
+    self.drawnCapsule.transform = CGAffineTransformIdentity;
+    self.drawnPill.transform = CGAffineTransformIdentity;
+    self.drawnExpandedPlayer.transform = CGAffineTransformIdentity;
+    self.drawnTabGlass.transform = CGAffineTransformIdentity;
+
+    // Interaction follows the single visible surface.
+    self.drawnExpandedPlayer.userInteractionEnabled = (pc < 0.86);
+    self.drawnPill.userInteractionEnabled = (pc >= 1.0);
+    self.drawnTabGlass.userInteractionEnabled = (pc < 0.5);
+    self.drawnCapsule.userInteractionEnabled = (pc >= 1.0);
+
+    // Play/pause only in BOTH states (v1.31): expanded player
+    // and pill share the content layout (cover, texts, play
+    // right; expanded play 10pt left of flush at rest), and
+    // the frame's right edge is stationary, so play only
+    // travels that 10pt during the
+    // morph and there are no prev/next buttons to fade, shrink
+    // or ghost. Only the frame narrows from the left; texts
+    // reflow with it. Synchronous layout every morph frame so
+    // content tracks the frame exactly, no late settle.
+    // Expanded play sits 10pt left of flush at rest; ease its
+    // trailing constant to 0 across the morph so its centre
+    // travels smoothly onto the pill play centre (flush) and
+    // the endpoint swap has no 10pt jump either direction.
+    if (self.drawnExpandedPlayTrailingConstraint) {
+        self.drawnExpandedPlayTrailingConstraint.constant =
+            -10.0 * (1.0 - CodaDrawnClamp01(pc));
+    }
+    [self.drawnExpandedPlayer layoutIfNeeded];
+
+    // Tab internals converge on the capsule centre in SCREEN
+    // space, driven by the SAME progress as the glass/player
+    // frame lerp (converge == pc): the selected icon, the
+    // highlight, the tab glass edge, and the pill all land
+    // together at pc=1. The old converge curve finished at
+    // pc=0.88 while the glass kept shrinking to pc=1, so the
+    // left button looked slow and its edge ghosted against
+    // the capsule (user video 2026-12-14). Labels, unselected
+    // icons, and the highlight finish fading well before the
+    // endpoint, leaving only the selected icon in the single
+    // morphing glass — no duplicate icon, no double border.
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    CGRect glassBounds = self.drawnTabGlass.bounds;
+    // Internals converge on the same faster left-surface
+    // curve as the glass frame (tabP, anchored k=1.9):
+    // icon, highlight, glass edge all move together and land
+    // with the pill at the endpoint — drawn7's pc^0.82
+    // internals with the frame at pc still felt slow on the
+    // left (user 2026-12-14). Anchoring keeps reversal
+    // seamless and no second surface ever shows.
+    CGFloat converge = tabP;
+    CGFloat labelAlpha = 1.0 - CodaDrawnSmoothStep(0.0, 0.35, pc);
+    CGFloat unselectedAlpha =
+        1.0 - CodaDrawnSmoothStep(0.05, 0.45, pc);
+    NSInteger selected = self.tabBarController ?
+        self.tabBarController.selectedIndex : 0;
+    if (selected < 0 || selected > 2) selected = 0;
+    CGFloat capsuleCenterX = CGRectGetMidX(self.drawnCapsuleFrame);
+    CGFloat capsuleCenterY = CGRectGetMidY(self.drawnCapsuleFrame);
+    for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
+        BOOL isSelected = (i == selected);
+        CGFloat slotCenterX = CGRectGetMinX(self.drawnTabFrame) +
+            tabW * ((CGFloat)i + 0.5) - ((CGFloat)i - 1.0) * 6.0;
+        CGFloat centerX = CodaDrawnLerp(slotCenterX,
+            capsuleCenterX, converge) -
+            CGRectGetMinX(self.drawnTabGlass.frame);
+        UIButton *button = self.drawnTabButtons[(NSUInteger)i];
+        CGFloat buttonW = CodaDrawnLerp(tabW + 4.0,
+            self.drawnCapsuleFrame.size.width, converge);
+        button.frame = CGRectMake(centerX - buttonW / 2.0, 0,
+                                  buttonW, glassBounds.size.height);
+        UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
+        if (self.drawnTabIconsLifted) continue;
+        CGFloat iconCenterY = CodaDrawnLerp(
+            CGRectGetMinY(self.drawnTabFrame) + kDrawnTabIconCenterY,
+            capsuleCenterY, converge) -
+            CGRectGetMinY(self.drawnTabGlass.frame);
+        icon.frame = [self drawnIconFrameForIndex:i image:icon.image
+            center:CGPointMake(buttonW / 2.0, iconCenterY)];
+        icon.alpha = isSelected ? 1.0 : unselectedAlpha;
+        CGFloat iconScale = isSelected ? 1.0 :
+            CodaDrawnLerp(1.0, 0.72, converge);
+        icon.transform = CGAffineTransformMakeScale(iconScale, iconScale);
+        UILabel *label = self.drawnTabLabels[(NSUInteger)i];
+        CGFloat labelCenterY = CodaDrawnLerp(
+            CGRectGetMinY(self.drawnTabFrame) + kDrawnTabLabelCenterY,
+            capsuleCenterY + 18.0, converge) -
+            CGRectGetMinY(self.drawnTabGlass.frame);
+        label.frame = CGRectMake(0,
+            labelCenterY - kDrawnTabLabelHeight / 2.0,
+            buttonW, kDrawnTabLabelHeight);
+        label.alpha = labelAlpha;
+    }
+    CGFloat highlightCenterX = CodaDrawnLerp(
+        CGRectGetMinX(self.drawnTabFrame) +
+            tabW * (selected + 0.5) - ((CGFloat)selected - 1.0) * 6.0,
+        capsuleCenterX, converge) -
+        CGRectGetMinX(self.drawnTabGlass.frame);
+    CGFloat highlightCenterY = CodaDrawnLerp(
+        CGRectGetMidY(self.drawnTabFrame), capsuleCenterY, converge) -
+        CGRectGetMinY(self.drawnTabGlass.frame);
+    CGFloat highlightW = CodaDrawnLerp(tabW - 2.0,
+        self.drawnCapsuleFrame.size.width - 8.0, converge);
+    CGFloat highlightH = CodaDrawnLerp(tabH - 8.0,
+        self.drawnCapsuleFrame.size.height - 8.0, converge);
+    if (!self.drawnTabDragLifted) {
+        self.drawnTabHighlight.frame = CGRectMake(
+            highlightCenterX - highlightW / 2.0,
+            highlightCenterY - highlightH / 2.0, highlightW, highlightH);
+        self.drawnTabHighlight.layer.cornerRadius =
+            CodaDrawnLerp(27.0, 20.0, converge);
+        self.drawnTabHighlight.alpha =
+            1.0 - CodaDrawnSmoothStep(0.50, 0.72, pc);
+    }
+
+    CGFloat capW = self.drawnCapsuleFrame.size.width;
+    CGFloat capH = self.drawnCapsuleFrame.size.height;
+    self.drawnCapsuleButton.frame = self.drawnCapsule.bounds;
+    self.drawnCapsuleIcon.frame =
+        [self drawnIconFrameForIndex:selected
+                               image:self.drawnCapsuleIcon.image
+                              center:CGPointMake(capW / 2.0, capH / 2.0)];
+    self.drawnCapsuleIcon.alpha = 1.0;
+}
+
+/// Advance the morph spring one display-link frame. Semi-
+/// implicit integration with substeps; position and velocity
+/// persist across direction flips, so interrupting the morph
+/// (capsule tap mid-collapse, scroll-down mid-expand) reverses
+/// from the current presentation state with no jump.
+- (void)drawnUpdateMorphWithTimestamp:(CFTimeInterval)timestamp {
+    if (!self.drawnAnimating || !self.drawnHost) return;
+    if (self.drawnMorphLastTimestamp <= 0) {
+        self.drawnMorphLastTimestamp = timestamp;
+        [self drawnApplyMorphProgress:self.drawnMorphProgress];
+        return;
+    }
+    CGFloat dt = (CGFloat)(timestamp - self.drawnMorphLastTimestamp);
+    self.drawnMorphLastTimestamp = timestamp;
+    if (dt <= 0) return;
+    if (dt > 1.0 / 30.0) dt = 1.0 / 30.0;
+    // Response ~0.31s, damping ratio ~0.97: fluid settle in
+    // ~0.35-0.4s, near-critically damped so the bar lands
+    // directly on its final rect with no drop/settle bounce.
+    // Drawn6's omega 15.5 / 0.92 tail crept for ~0.15s at
+    // the end — capsule felt slow, player hung off-position
+    // then hitched into place (user 2026-12-14).
+    const CGFloat omega = 20.5;
+    const CGFloat stiffness = omega * omega;
+    const CGFloat damping = 2.0 * 0.97 * omega;
+    CGFloat x = self.drawnMorphProgress;
+    CGFloat v = self.drawnMorphVelocity;
+    CGFloat target = self.drawnMorphTarget;
+    NSInteger steps = MAX(1, (NSInteger)ceil(dt / (1.0 / 240.0)));
+    CGFloat h = dt / (CGFloat)steps;
+    for (NSInteger i = 0; i < steps; i++) {
+        CGFloat accel = stiffness * (target - x) - damping * v;
+        v += accel * h;
+        x += v * h;
+    }
+    self.drawnMorphProgress = x;
+    self.drawnMorphVelocity = v;
+    if (fabs(x - target) < 0.003 && fabs(v) < 0.8) {
+        [self drawnApplyCollapsedInstantly:(target > 0.5)];
+        return;
+    }
+    [self drawnApplyMorphProgress:x];
+}
+
+/// Show exactly one state, no animation (fresh entry, geometry
+/// change, morph settle). Resets every morph-owned value.
+- (void)drawnApplyCollapsedInstantly:(BOOL)collapsed {
+    self.drawnCollapsed = collapsed;
+    self.drawnAnimating = NO;
+    self.drawnMorphProgress = collapsed ? 1.0 : 0.0;
+    self.drawnMorphVelocity = 0.0;
+    self.drawnMorphTarget = self.drawnMorphProgress;
+    self.drawnTabCurveAnchorProgress = self.drawnMorphProgress;
+    self.drawnTabCurveAnchorValue = self.drawnMorphProgress;
+    self.drawnTransportCurveAnchorValue = self.drawnMorphProgress;
+    self.drawnMorphLastTimestamp = 0;
+    [self drawnLayoutElements];
+    [self drawnApplyMorphProgress:self.drawnMorphProgress];
+    self.drawnExpandedPlayer.hidden = collapsed;
+    self.drawnTabGlass.hidden = collapsed;
+    self.drawnCapsule.hidden = !collapsed;
+    self.drawnPill.hidden = !collapsed;
+}
+
+/// Animated collapse/expand: retarget the morph spring. The
+/// state flag flips immediately (actions/logic see the target
+/// state); visuals follow progress on the display link.
+- (void)drawnSetCollapsed:(BOOL)collapsed
+                 animated:(BOOL)animated
+                  trigger:(NSString *)trigger
+                   offset:(CGFloat)offset {
+    if (!self.drawnHost) return;
+    CGFloat target = collapsed ? 1.0 : 0.0;
+    if (self.drawnCollapsed == collapsed &&
+        (!self.drawnAnimating || self.drawnMorphTarget == target)) return;
+    [self diagLog:@"FG DRAWN %@ trigger=%@ offY=%.0f anchor=%.0f sel=%ld",
+        collapsed ? @"collapse" : @"expand", trigger, offset,
+        self.drawnAnchorOffset,
+        (long)(self.tabBarController ? self.tabBarController.selectedIndex : -1)];
+    if (!animated) {
+        [self drawnApplyCollapsedInstantly:collapsed];
+        return;
+    }
+    // Geometry must be final BEFORE the first animation frame:
+    // if the window size changed since the cache, re-cache now
+    // so the morph interpolates between the correct start/end
+    // rects for this window, never a stale frame.
+    UIWindow *window = [self hostWindow];
+    if (window && self.tabBarController &&
+        !CGSizeEqualToSize(self.drawnGeometryWindowSize,
+                           window.bounds.size)) {
+        [self drawnCacheGeometryWithTabs:self.tabBarController
+                                  window:window];
+    }
+    if (!self.drawnAnimating) {
+        // Starting from rest: progress is exactly the opposite
+        // endpoint (capsule rect when expanding, expanded rect
+        // when collapsing), never a stale mid value.
+        self.drawnMorphProgress = collapsed ? 0.0 : 1.0;
+        self.drawnMorphVelocity = 0.0;
+    }
+    // Anchor the left/transport curves at the current presentation
+    // value BEFORE flipping direction, so a mid-flight reversal
+    // remaps only the remaining range with no jump.
+    CGFloat currentPC = CodaDrawnClamp01(self.drawnMorphProgress);
+    CGFloat currentTabP = [self drawnTabProgressForProgress:currentPC];
+    CGFloat currentTransportP =
+        [self drawnTransportProgressForProgress:currentPC];
+    self.drawnTabCurveAnchorProgress = currentPC;
+    self.drawnTabCurveAnchorValue = currentTabP;
+    self.drawnTransportCurveAnchorValue = currentTransportP;
+    self.drawnCollapsed = collapsed;
+    self.drawnMorphTarget = target;
+    // Seed the timestamp NOW so the first display-link tick
+    // advances the spring by the real dt instead of spending
+    // a dead frame re-posing the start frame (slow start).
+    self.drawnMorphLastTimestamp = CACurrentMediaTime();
+    self.drawnAnimating = YES;
+    // Pose the exact first frame: applyMorphProgress owns
+    // hidden/alpha under the single-surface rule, so the
+    // first rendered frame is the capsule rect (expand) /
+    // expanded rect (collapse) with exactly one glass per
+    // element — no initial jump, no ghost duplicate.
+    [self drawnApplyMorphProgress:self.drawnMorphProgress];
+    [self drawnStartDisplayLink];
+}
+
+/// Resolve the current page's main scroll view and track its
+/// IDENTITY. The finder runs every tick (it returns the first
+/// vertical scroller, before descending into cells, so it is
+/// cheap); identity is what separates "user scrolled to the
+/// top of this page" (expand) from "a new page started at its
+/// top" (preserve). A candidate identity must be stable for
+/// two consecutive frames before it commits, so a push/pop
+/// transition frame cannot flip the state; while a change is
+/// pending the caller pauses the state machine (preserve).
+/// forceCommit commits immediately (fresh entry, tab switch,
+/// capsule tap, foreground baseline).
+/// Returns NO when there is no scroll view. outChanged reports
+/// a committed identity change (navigation); outStable NO
+/// means a change is pending and state must be preserved.
+- (BOOL)drawnResolveScrollView:(UIScrollView **)outScroll
+                        offset:(CGFloat *)outOffset
+                   forceCommit:(BOOL)forceCommit
+                       changed:(BOOL *)outChanged
+                        stable:(BOOL *)outStable {
+    if (outChanged) *outChanged = NO;
+    if (outStable) *outStable = YES;
+    UIScrollView *candidate = [self mainScrollViewForSelectedTab];
+    UIScrollView *committed = self.drawnScrollView;
+    if (candidate == committed) {
+        self.drawnPendingScrollView = nil;
+        self.drawnPendingScrollKnown = NO;
+        self.drawnPendingScrollCount = 0;
+        if (outScroll) *outScroll = candidate;
+        if (outOffset) *outOffset = candidate ? candidate.contentOffset.y : 0;
+        return candidate != nil;
+    }
+    BOOL committedGone = !committed || !committed.window;
+    if (!forceCommit && !committedGone) {
+        if (self.drawnPendingScrollKnown &&
+            self.drawnPendingScrollView == candidate) {
+            self.drawnPendingScrollCount++;
+        } else {
+            self.drawnPendingScrollView = candidate;
+            self.drawnPendingScrollKnown = YES;
+            self.drawnPendingScrollCount = 1;
+        }
+        if (self.drawnPendingScrollCount < 2) {
+            if (outStable) *outStable = NO;
+            if (outScroll) *outScroll = candidate;
+            if (outOffset) *outOffset = candidate ? candidate.contentOffset.y : 0;
+            return candidate != nil;
+        }
+    }
+    self.drawnScrollView = candidate;
+    self.drawnPendingScrollView = nil;
+    self.drawnPendingScrollKnown = NO;
+    self.drawnPendingScrollCount = 0;
+    if (outChanged) *outChanged = (committed != nil);
+    if (outScroll) *outScroll = candidate;
+    if (outOffset) *outOffset = candidate ? candidate.contentOffset.y : 0;
+    return candidate != nil;
+}
+
+/// Current offset with identity committed immediately. Used
+/// by actions and fresh entry, never by the per-frame state
+/// machine (which needs pending-identity preservation).
+- (BOOL)drawnCurrentOffset:(CGFloat *)outOffset {
+    return [self drawnResolveScrollView:NULL
+                                 offset:outOffset
+                            forceCommit:YES
+                                changed:NULL
+                                 stable:NULL];
+}
+
+/// Derive the state from the current offset with no animation.
+/// FRESH STYLE ENTRY ONLY: navigation and foreground return
+/// preserve the state instead (user correction 2026-12-14).
+- (void)drawnDeriveStateFromOffsetWithTrigger:(NSString *)trigger {
+    self.drawnCollapseSuppressed = NO;
+    self.drawnSuppressCatchActive = NO;
+    CGFloat offset = 0;
+    if (![self drawnCurrentOffset:&offset]) {
+        [self drawnLogFailure:@"derive-no-scroll"];
+        [self drawnApplyCollapsedInstantly:NO];
+        self.drawnAnchorOffset = 0;
+        self.drawnLastOffset = 0;
+        return;
+    }
+    self.drawnLastFailure = nil;
+    BOOL collapsed = offset > kDrawnTopOffset;
+    self.drawnAnchorOffset = offset;
+    self.drawnLastOffset = offset;
+    [self diagLog:@"FG DRAWN derive %@ trigger=%@ offY=%.0f sel=%ld",
+        collapsed ? @"collapsed" : @"expanded", trigger, offset,
+        (long)self.tabBarController.selectedIndex];
+    [self drawnApplyCollapsedInstantly:collapsed];
+}
+
+/// Arm momentum-only collapse suppression after a capsule-tap
+/// or tab-switch expand (user requirements 2026-12-14):
+/// inertia already in motion at expand time must not
+/// re-collapse the bar, but a finger actively sliding may
+/// collapse it directly — even the same continuous drag
+/// during which another finger tapped the capsule, and even
+/// a finger that catches the page mid-momentum and drags.
+/// While suppressed with no finger contact, the anchor
+/// tracks the momentum offset; once a finger catches the
+/// page the anchor freezes at the catch offset and collapse
+/// is measured from it exactly like the normal rule.
+/// Finger provably in contact with / dragging THIS scroll
+/// view. isDragging alone is UNRELIABLE here: the user's
+/// drawn6 log (2026-12-14) shows dragging=1 at capsule-tap
+/// arm time with the finger OFF and the page
+/// momentum-scrolling — on her iOS 27.3 beta 1 SwiftUI
+/// scroll view isDragging does not mean finger-down. Her
+/// drawn7 log shows the trustworthy signals: momentum reads
+/// dragging=1 decel=1 tracking=0 pan=0, an active drag
+/// reads decel=0 tracking=1 pan=2. But requiring
+/// !isDecelerating (drawn7/8) broke the finger-catch case
+/// (user report 2026-12-14 ~04:27): catching the page
+/// mid-momentum and dragging did not collapse until the
+/// inertia stopped and she scrolled again — the decel flag
+/// lingers after the catch (and while it lingered the
+/// anchor kept tracking the offset, so the drag distance
+/// never accumulated). Tracking + pan state discriminate
+/// on their own: momentum has tracking=0 and pan=0, so
+/// either one proving contact is finger evidence, even if
+/// isDecelerating still reads YES.
+- (BOOL)drawnScrollFingerActivelyDragging:(UIScrollView *)scroll {
+    if (!scroll) return NO;
+    UIGestureRecognizerState pan = scroll.panGestureRecognizer.state;
+    BOOL panActive = (pan == UIGestureRecognizerStateBegan ||
+                      pan == UIGestureRecognizerStateChanged);
+    return scroll.isTracking || panActive;
+}
+
+- (void)drawnArmCollapseSuppressionWithTrigger:(NSString *)trigger
+                                        scroll:(UIScrollView *)scroll
+                                        offset:(CGFloat)offset {
+    self.drawnCollapseSuppressed = YES;
+    self.drawnSuppressArmOffset = offset;
+    self.drawnSuppressHoldLogged = NO;
+    self.drawnSuppressCatchActive = NO;
+    [self diagLog:@"FG DRAWN suppress arm trigger=%@ dragging=%d decel=%d tracking=%d pan=%ld finger=%d offY=%.0f",
+        trigger, (int)(scroll && scroll.isDragging),
+        (int)(scroll && scroll.isDecelerating),
+        (int)(scroll && scroll.isTracking),
+        (long)(scroll ? scroll.panGestureRecognizer.state : -1),
+        (int)[self drawnScrollFingerActivelyDragging:scroll], offset];
+}
+
+/// Per-frame tick: morph spring, native-hide drift check,
+/// modal suspension, tab-change detection, and the sticky
+/// scroll state machine. Scrolling up NEVER expands; expand
+/// only on a same-scroll-view transition into the top zone
+/// or capsule tap; navigation preserves (user corrections).
+- (void)drawnDisplayLinkTick:(CADisplayLink *)link {
+    if (!self.drawnActive || !self.enabled) return;
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.view.window) return;
+    if (![self isPortraitInterface]) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+
+    // Morph first, even under a modal, so a transition always
+    // settles; the state machine below pauses under modals.
+    [self drawnUpdateMorphWithTimestamp:link.timestamp];
+
+    // Native chrome drift: if SwiftUI re-rendered the tab bar or
+    // accessory back in, re-hide within this frame. The full
+    // maintain (locators + sweep) runs on the 1s heartbeat; here
+    // only the cheap checks, and only on actual drift.
+    if (!CodaIsTabBarHidden(tabs) || tabs.tabBar.alpha > 0.01) {
+        [self maintainSafariBar];
+    } else if (self.drawnAccessoryHiddenByUs && self.drawnHiddenAccessory &&
+               (self.drawnHiddenAccessory.alpha > 0.01 ||
+                self.drawnHiddenAccessory.userInteractionEnabled)) {
+        self.drawnHiddenAccessory.alpha = 0.0;
+        self.drawnHiddenAccessory.userInteractionEnabled = NO;
+        [self diagLog:@"FG DRAWN repair accessory-drifted"];
+    }
+
+    // Modal up: our bar sits below it (z-order, maintained on
+    // heartbeat/appearance); pause the state machine so scrolling
+    // behind a sheet never flips the state.
+    BOOL modalUp = tabs.presentedViewController != nil;
+    if (modalUp != self.drawnModalSuspended) {
+        self.drawnModalSuspended = modalUp;
+        [self diagLog:@"FG DRAWN modal %@", modalUp ? @"suspend" : @"resume"];
+        if (!modalUp) {
+            // Resume IMMEDIATELY on this frame (drawn12): host
+            // back above the tab view, visible, interactive,
+            // window recognizers re-ensured — never wait for
+            // the 1s heartbeat (that wait was the dead-swipe
+            // window after closing Now Playing).
+            self.drawnHost.hidden = NO;
+            self.drawnHost.userInteractionEnabled = YES;
+            [self drawnRefreshZOrder];
+            [self ensureDrawnWindowRecognizers];
+            self.drawnModalResumeTime = CFAbsoluteTimeGetCurrent();
+            [self drawnRefreshTabSelection];
+            [self refreshDrawnNowPlaying];
+        }
+    }
+    // Z-order every frame (cheap index checks, no-op when
+    // already right): below a modal that is up, above the tab
+    // view otherwise, repaired within one frame of any
+    // SwiftUI reordering instead of up to 1s later.
+    [self drawnRefreshZOrder];
+    if (modalUp) return;
+
+    // Page pushes/pops flip the page scheme without a tab
+    // switch; re-resolve every frame (change-only inside).
+    [self drawnUpdateAppearance];
+
+    NSInteger selected = tabs.selectedIndex;
+    BOOL tabChanged = (selected != self.drawnLastSelected);
+    UIScrollView *scroll = nil;
+    CGFloat offset = 0;
+    BOOL identityChanged = NO;
+    BOOL identityStable = YES;
+    BOOL hasScroll = [self drawnResolveScrollView:&scroll
+                                           offset:&offset
+                                      forceCommit:tabChanged
+                                          changed:&identityChanged
+                                           stable:&identityStable];
+
+    // Tab switch (not via our buttons, which handle it inline):
+    // show expanded and re-anchor on the new tab.
+    if (tabChanged) {
+        self.drawnLastSelected = selected;
+        self.drawnAnchorOffset = offset;
+        self.drawnLastOffset = offset;
+        [self drawnRefreshTabSelection];
+        [self drawnArmCollapseSuppressionWithTrigger:@"tab-switch"
+                                              scroll:scroll offset:offset];
+        [self drawnSetCollapsed:NO animated:YES
+                        trigger:@"tab-switch" offset:offset];
+        return;
+    }
+
+    // Navigation: a different page's scroll view committed.
+    // PRESERVE the state exactly as it is — a collapsed bar
+    // stays collapsed on the new page even though it starts at
+    // its top; only scrolling that page down and back to its
+    // top (same-scroll transition) or the capsule expands.
+    if (identityChanged) {
+        self.drawnAnchorOffset = offset;
+        self.drawnLastOffset = offset;
+        if (self.drawnCollapseSuppressed) {
+            self.drawnSuppressArmOffset = offset;
+            self.drawnSuppressHoldLogged = NO;
+            self.drawnSuppressCatchActive = NO;
+        }
+        [self diagLog:@"FG DRAWN preserve navigation collapsed=%d sel=%ld scroll=%p offY=%.0f",
+            (int)self.drawnCollapsed, (long)selected, scroll, offset];
+        return;
+    }
+    if (!identityStable || !hasScroll) return;
+
+    CGFloat previousOffset = self.drawnLastOffset;
+    self.drawnLastOffset = offset;
+
+    if (self.drawnCollapsed) {
+        // Stay collapsed through any scrolling. Expand ONLY on
+        // a same-scroll transition from above the near-top
+        // threshold into the top zone (capsule tap is the other
+        // path, handled inline). Merely BEING at the top — a
+        // freshly pushed page, a foreground return — never
+        // expands.
+        if (previousOffset > kDrawnTopOffset &&
+            offset <= kDrawnTopOffset) {
+            self.drawnAnchorOffset = offset;
+            [self drawnSetCollapsed:NO animated:YES
+                            trigger:@"top" offset:offset];
+        }
+        return;
+    }
+
+    // Expanded. Capsule-tap / tab-switch suppression first:
+    // momentum already in motion at expand time must not
+    // re-collapse the bar, but an actively sliding finger
+    // may collapse it directly (user refinement 2026-12-14:
+    // "如果有手指继续滑动则可以直接收缩"). Drag state is
+    // polled every frame, also in the top zone.
+    if (self.drawnCollapseSuppressed) {
+        // Finger evidence from tracking + pan state, NOT
+        // isDragging (drawn6 log proof: dragging=1 during
+        // finger-off momentum) and NOT gated on
+        // !isDecelerating (drawn8 failure: the decel flag
+        // lingers after a mid-momentum finger catch, so the
+        // catch-drag never collapsed). Momentum has
+        // tracking=0 and pan=0 (drawn7 log proof) and can
+        // never collapse here; only finger contact can.
+        BOOL dragging = [self drawnScrollFingerActivelyDragging:scroll];
+        if (dragging) {
+            // Finger contact — already dragging at expand
+            // time, or catching the page mid-momentum. The
+            // anchor stops tracking the offset here, freezing
+            // at the catch offset (it tracked the momentum
+            // right up to the catch, and was set to the
+            // expand offset if the finger was already
+            // dragging), so momentum distance before the
+            // catch never counts and drag distance after it
+            // always accumulates. Normal anchor rule from
+            // there: minimum since catch/expand, collapse
+            // past the threshold, even if isDecelerating
+            // still reads YES.
+            if (!self.drawnSuppressCatchActive) {
+                self.drawnSuppressCatchActive = YES;
+                [self diagLog:@"FG DRAWN suppress catch offY=%.0f anchor=%.0f dragging=%d decel=%d tracking=%d pan=%ld finger=%d",
+                    offset, self.drawnAnchorOffset,
+                    (int)scroll.isDragging, (int)scroll.isDecelerating,
+                    (int)scroll.isTracking,
+                    (long)scroll.panGestureRecognizer.state,
+                    (int)dragging];
+            }
+            if (offset < self.drawnAnchorOffset) {
+                self.drawnAnchorOffset = offset;
+            }
+            if (offset > kDrawnTopOffset &&
+                offset - self.drawnAnchorOffset >
+                    kDrawnCollapseDistance) {
+                self.drawnCollapseSuppressed = NO;
+                self.drawnSuppressCatchActive = NO;
+                [self diagLog:@"FG DRAWN suppress clear active-drag offY=%.0f anchor=%.0f dragging=%d decel=%d tracking=%d pan=%ld finger=%d suppressed=1",
+                    offset, self.drawnAnchorOffset,
+                    (int)scroll.isDragging, (int)scroll.isDecelerating,
+                    (int)scroll.isTracking,
+                    (long)scroll.panGestureRecognizer.state,
+                    (int)dragging];
+                [self drawnSetCollapsed:YES animated:YES
+                                trigger:@"scroll-down" offset:offset];
+            }
+            return;
+        }
+        // Finger off: momentum/inertia only. It never
+        // collapses; the anchor tracks it so a later catch
+        // or fresh drag is measured from where the page
+        // settled. A catch that ends without collapsing
+        // (finger lifted) hands back to momentum tracking.
+        if (self.drawnSuppressCatchActive) {
+            self.drawnSuppressCatchActive = NO;
+            [self diagLog:@"FG DRAWN suppress catch-end offY=%.0f anchor=%.0f dragging=%d decel=%d tracking=%d pan=%ld finger=%d",
+                offset, self.drawnAnchorOffset,
+                (int)scroll.isDragging, (int)scroll.isDecelerating,
+                (int)scroll.isTracking,
+                (long)scroll.panGestureRecognizer.state,
+                (int)dragging];
+        }
+        if (!self.drawnSuppressHoldLogged &&
+            offset - self.drawnSuppressArmOffset >
+                kDrawnCollapseDistance) {
+            self.drawnSuppressHoldLogged = YES;
+            [self diagLog:@"FG DRAWN suppress hold offY=%.0f armOffY=%.0f dragging=%d decel=%d tracking=%d pan=%ld finger=%d",
+                offset, self.drawnSuppressArmOffset,
+                (int)scroll.isDragging, (int)scroll.isDecelerating,
+                (int)scroll.isTracking,
+                (long)scroll.panGestureRecognizer.state, (int)dragging];
+        }
+        self.drawnAnchorOffset = offset;
+        return;
+    }
+
+    // Anchor tracks the minimum offset since expand; collapse
+    // after scrolling down past the threshold from it.
+    // Scrolling up only re-anchors — it never expands (already
+    // expanded) and never collapses by itself.
+    if (offset < self.drawnAnchorOffset) {
+        self.drawnAnchorOffset = offset;
+    }
+    if (offset <= kDrawnTopOffset) {
+        // Top zone is always expanded; anchor stays at the
+        // minimum seen, so leaving the top zone scrolling down
+        // collapses once past the threshold from that minimum.
+        return;
+    }
+    if (offset - self.drawnAnchorOffset > kDrawnCollapseDistance) {
+        [self diagLog:@"FG DRAWN collapse-decision offY=%.0f anchor=%.0f dragging=%d decel=%d tracking=%d pan=%ld finger=%d suppressed=0",
+            offset, self.drawnAnchorOffset,
+            (int)scroll.isDragging, (int)scroll.isDecelerating,
+            (int)scroll.isTracking,
+            (long)scroll.panGestureRecognizer.state,
+            (int)[self drawnScrollFingerActivelyDragging:scroll]];
+        [self drawnSetCollapsed:YES animated:YES
+                        trigger:@"scroll-down" offset:offset];
+    }
+}
+
+- (void)drawnStartDisplayLink {
+    if (self.drawnDisplayLink) return;
+    CADisplayLink *link =
+        [CADisplayLink displayLinkWithTarget:self
+                                    selector:@selector(drawnDisplayLinkTick:)];
+    [link addToRunLoop:[NSRunLoop mainRunLoop]
+               forMode:NSRunLoopCommonModes];
+    self.drawnDisplayLink = link;
+}
+
+- (void)drawnStopDisplayLink {
+    [self.drawnDisplayLink invalidate];
+    self.drawnDisplayLink = nil;
+}
+
+/// Hide the real accessory exactly (alpha 0, interaction off),
+/// remembering its prior state. Locators are the existing
+/// modal-containment-guarded ones; a view inside the presented
+/// modal is never touched. Failure logs and hides nothing
+/// blindly — the tab-bar hide + bottom sweep still cover the
+/// visuals, and the heartbeat retries.
+- (void)drawnHideAccessoryWithTabs:(UITabBarController *)tabs {
+    UIView *acc = self.drawnHiddenAccessory;
+    if (acc && (![acc isDescendantOfView:tabs.view] ||
+                [self isPluginOwnedView:acc] || [self isPlatterView:acc] ||
+                acc == tabs.tabBar || [self isInPresentedViewController:acc])) {
+        acc = nil;
+    }
+    if (!acc) acc = [self locateAccessoryInView:tabs.view];
+    if (!acc) acc = [self locateAccessoryByGeometryInView:tabs.view];
+    if (!acc || [self isPluginOwnedView:acc] || [self isPlatterView:acc] ||
+        acc == tabs.tabBar || ![acc isDescendantOfView:tabs.view]) {
+        [self drawnLogFailure:@"no-accessory"];
+        return;
+    }
+    if ([self isInPresentedViewController:acc]) {
+        [self drawnLogFailure:[NSString stringWithFormat:@"accessory-in-modal %@",
+            NSStringFromClass([acc class])]];
+        return;
+    }
+    self.drawnLastFailure = nil;
+    if (self.drawnAccessoryHiddenByUs && self.drawnHiddenAccessory &&
+        self.drawnHiddenAccessory != acc) {
+        // SwiftUI rebuilt it: restore the old one exactly first.
+        self.drawnHiddenAccessory.alpha = self.drawnHiddenAccessoryAlpha;
+        self.drawnHiddenAccessory.userInteractionEnabled =
+            self.drawnHiddenAccessoryInteraction;
+        self.drawnAccessoryHiddenByUs = NO;
+        self.drawnHiddenAccessory = nil;
+    }
+    if (!self.drawnAccessoryHiddenByUs) {
+        self.drawnHiddenAccessory = acc;
+        self.drawnHiddenAccessoryAlpha = acc.alpha;
+        self.drawnHiddenAccessoryInteraction = acc.userInteractionEnabled;
+        self.drawnAccessoryHiddenByUs = YES;
+        [self diagLog:@"FG DRAWN hide-accessory %@ alpha=%.1f inter=%d",
+            NSStringFromClass([acc class]), acc.alpha,
+            (int)acc.userInteractionEnabled];
+    }
+    if (acc.alpha != 0.0) acc.alpha = 0.0;
+    if (acc.userInteractionEnabled) acc.userInteractionEnabled = NO;
+    // Keep the shared cache pointing at the real accessory so
+    // the playback accessibility path can still reach it.
+    self.accessoryView = acc;
+}
+
+/// Restore the hidden accessory exactly. Idempotent.
+- (void)drawnRestoreAccessory {
+    UIView *acc = self.drawnHiddenAccessory;
+    if (self.drawnAccessoryHiddenByUs && acc) {
+        acc.alpha = self.drawnHiddenAccessoryAlpha;
+        acc.userInteractionEnabled = self.drawnHiddenAccessoryInteraction;
+        [self diagLog:@"FG DRAWN restore-accessory %@ alpha=%.1f inter=%d",
+            NSStringFromClass([acc class]), acc.alpha,
+            (int)acc.userInteractionEnabled];
+    }
+    self.drawnAccessoryHiddenByUs = NO;
+    self.drawnHiddenAccessory = nil;
+}
+
+/// Z-order: below any presented modal, above the tab view
+/// otherwise — the same rule refreshBarVisibility applies to
+/// the Safari host, for the drawn host.
+- (void)drawnRefreshZOrder {
+    if (![self isPortraitInterface]) return;
+    if (!self.drawnHost) return;
+    UIWindow *window = [self hostWindow];
+    if (!window || self.drawnHost.superview != window) return;
+    UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
+    UIView *topView = top ? top.view : nil;
+    if (topView) {
+        UIView *modalContainer = topView;
+        while (modalContainer.superview && modalContainer.superview != window) {
+            modalContainer = modalContainer.superview;
+        }
+        if (modalContainer.superview == window) {
+            NSUInteger hostIdx = [window.subviews indexOfObject:self.drawnHost];
+            NSUInteger topIdx = [window.subviews indexOfObject:modalContainer];
+            if (hostIdx != NSNotFound && topIdx != NSNotFound && hostIdx > topIdx) {
+                [window insertSubview:self.drawnHost belowSubview:modalContainer];
+                [self diagLog:@"FG DRAWN zorder below-modal %@",
+                    CodaShortClassName([modalContainer class])];
+            }
+        }
+    } else {
+        UIView *tabsView = self.tabBarController.view;
+        if (tabsView && tabsView.superview == window) {
+            NSUInteger hostIdx = [window.subviews indexOfObject:self.drawnHost];
+            NSUInteger tabsIdx = [window.subviews indexOfObject:tabsView];
+            if (hostIdx != NSNotFound && tabsIdx != NSNotFound && hostIdx < tabsIdx) {
+                [window bringSubviewToFront:self.drawnHost];
+            }
+        }
+    }
+}
+
+/// Enter (or re-assert) the drawn style. Idempotent: called on
+/// style entry, every activation, and geometry changes. Native
+/// hiding goes through maintainSafariBar (generalised to this
+/// style) so the exact Safari hide + sweep machinery is reused.
+- (void)applyDrawnStyle {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self applyDrawnStyle]; });
+        return;
+    }
+    if (![self isPortraitInterface] || [self deviceIsLandscape]) return;
+    UITabBarController *tabs = self.tabBarController;
+    UIWindow *window = [self hostWindow];
+    if (!tabs || !window) {
+        [self drawnLogFailure:@"apply-no-tabs-or-window"];
+        return;
+    }
+    BOOL wasActive = self.drawnActive;
+    BOOL sizeChanged = !CGSizeEqualToSize(self.drawnGeometryWindowSize,
+                                          window.bounds.size);
+    if (!wasActive || sizeChanged) {
+        // Cache geometry BEFORE hiding (on re-entry from another
+        // style the native bar may still be visible; from Safari
+        // it is already hidden and derived geometry is used).
+        [self drawnCacheGeometryWithTabs:tabs window:window];
+    }
+    [self drawnBuildIfNeeded];
+    self.drawnHost.frame = window.bounds;
+    if (self.drawnHost.superview != window) {
+        [self.drawnHost removeFromSuperview];
+        [window addSubview:self.drawnHost];
+    }
+    self.drawnActive = YES;
+    if (!wasActive) {
+        // Fresh entry: identity and state derive from the
+        // current page below. Re-asserts (heartbeat, page
+        // appearance, geometry) must not clear the committed
+        // scroll identity or the sticky state.
+        self.drawnLastSelected = tabs.selectedIndex;
+        self.drawnScrollView = nil;
+        self.drawnPendingScrollView = nil;
+        self.drawnPendingScrollKnown = NO;
+        self.drawnPendingScrollCount = 0;
+    }
+    [self drawnLayoutElements];
+    [self drawnUpdateAppearance];
+    [self drawnRefreshTabSelection];
+    // Hide native tab bar + accessory (Safari machinery) and
+    // keep it hidden on heartbeat + display-link drift checks.
+    [self maintainSafariBar];
+    [self drawnRefreshZOrder];
+    [self ensureDrawnWindowRecognizers];
+    [self drawnStartDisplayLink];
+    [self startNowPlayingTimer];
+    [self refreshDrawnNowPlaying];
+    if (!wasActive) {
+        [self diagLog:@"FG DRAWN enter sel=%ld behavior=%ld",
+            (long)tabs.selectedIndex,
+            (long)CodaGetTabBarMinimizeBehavior(tabs)];
+        [self drawnDeriveStateFromOffsetWithTrigger:@"enter"];
+    } else if (sizeChanged) {
+        // Geometry change while active: preserve the sticky
+        // state, re-lay out (or re-apply the morph frame) at
+        // the new geometry. Never re-derive from offset.
+        [self diagLog:@"FG DRAWN preserve geometry collapsed=%d",
+            (int)self.drawnCollapsed];
+        if (self.drawnAnimating) {
+            [self drawnApplyMorphProgress:self.drawnMorphProgress];
+        } else {
+            [self drawnApplyCollapsedInstantly:self.drawnCollapsed];
+        }
+    }
+}
+
+/// Heartbeat maintenance for the drawn bar (1s + page
+/// appearance, via maintainScrollCollapse): re-hide native
+/// chrome, repair host/z-order/selection, refresh metadata.
+/// The per-frame state machine lives in the display link.
+- (void)maintainDrawnBar {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self maintainDrawnBar]; });
+        return;
+    }
+    if (!self.enabled || !self.tabBarController) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface] || [self deviceIsLandscape]) return;
+    if (!self.drawnActive) {
+        [self applyDrawnStyle];
+        return;
+    }
+    // Minimize behaviour stays Never: the native bar is hidden,
+    // the system must not also try to minimise it.
+    if (CodaGetTabBarMinimizeBehavior(self.tabBarController) != 1) {
+        CodaSetTabBarMinimizeBehavior(self.tabBarController, 1);
+        [self diagLog:@"FG DRAWN behavior reset to never"];
+    }
+    UIWindow *window = [self hostWindow];
+    if (window && !CGSizeEqualToSize(self.drawnGeometryWindowSize,
+                                      window.bounds.size)) {
+        [self applyDrawnStyle];
+        return;
+    }
+    if (window && self.drawnHost.superview != window) {
+        [self.drawnHost removeFromSuperview];
+        self.drawnHost.frame = window.bounds;
+        [window addSubview:self.drawnHost];
+        [self diagLog:@"FG DRAWN repair host-reattached"];
+    }
+    [self maintainSafariBar];
+    [self drawnRefreshZOrder];
+    [self ensureDrawnWindowRecognizers];
+    [self drawnUpdateAppearance];
+    [self drawnRefreshTabSelection];
+    [self drawnStartDisplayLink];
+    [self refreshDrawnNowPlaying];
+}
+
+/// Leave the drawn style: stop the display link, remove our
+/// host, restore the accessory exactly, and restore the native
+/// bar through the existing stock restore. Idempotent; safe to
+/// call when never entered. The caller (applyCurrentStyle) sets
+/// the minimize behaviour for the incoming style afterwards.
+- (void)teardownDrawnStyleWithReason:(NSString *)reason {
+    if (!self.drawnActive) return;
+    BOOL wasActive = self.drawnActive;
+    self.drawnActive = NO;
+    [self drawnStopDisplayLink];
+    [self drawnLensCleanupWithReason:@"teardown"];
+    self.drawnHost.overrideUserInterfaceStyle =
+        UIUserInterfaceStyleUnspecified;
+    [self.drawnHost removeFromSuperview];
+    self.drawnAnimating = NO;
+    self.drawnMorphVelocity = 0.0;
+    self.drawnMorphLastTimestamp = 0;
+    self.drawnModalSuspended = NO;
+    self.drawnCollapseSuppressed = NO;
+    self.drawnSuppressCatchActive = NO;
+    self.drawnScrollView = nil;
+    self.drawnPendingScrollView = nil;
+    self.drawnPendingScrollKnown = NO;
+    self.drawnPendingScrollCount = 0;
+    [self drawnRestoreAccessory];
+    if (!self.barHost) [self stopNowPlayingTimer];
+    // Native tab bar + sweep-hidden views back, exactly as
+    // leaving Safari does it.
+    [self restoreStockBar];
+    if (wasActive) {
+        [self diagLog:@"FG DRAWN exit %@ collapsed=%d", reason,
+            (int)self.drawnCollapsed];
+    }
+}
+
+/// Foreground return: PRESERVE the collapsed/expanded state
+/// exactly (user correction 2026-12-14 — no offset
+/// re-derivation, no simulated tap). Only the offset baseline
+/// resets to wherever the page now sits, so a top-zone offset
+/// after the return cannot masquerade as a same-scroll
+/// scroll-to-top transition. Called immediately and again
+/// after 0.4s in case layout had not settled; the preserve
+/// log fires once per return.
+- (void)drawnForegroundReturn {
+    if (!self.drawnActive) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse] ||
+        ![self isPortraitInterface]) return;
+    [self maintainDrawnBar];
+    CGFloat offset = self.drawnLastOffset;
+    BOOL hasScroll = [self drawnCurrentOffset:&offset];
+    if (hasScroll) {
+        self.drawnAnchorOffset = offset;
+        self.drawnLastOffset = offset;
+        if (self.drawnCollapseSuppressed) {
+            self.drawnSuppressArmOffset = offset;
+            self.drawnSuppressHoldLogged = NO;
+            self.drawnSuppressCatchActive = NO;
+        }
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - self.drawnLastForegroundPreserveTime > 1.0) {
+        self.drawnLastForegroundPreserveTime = now;
+        [self diagLog:@"FG DRAWN preserve foreground collapsed=%d sel=%ld offY=%.0f",
+            (int)self.drawnCollapsed,
+            (long)self.tabBarController.selectedIndex, offset];
+    }
+    [self drawnRefreshTabSelection];
+    [self refreshDrawnNowPlaying];
+}
+
+#pragma mark - Drawn bar actions
+
+- (BOOL)drawnActionsAllowed {
+    // A modal already being dismissed counts as not open
+    // (Safari fix #17, mirrored in drawn12):
+    // presentedViewController stays non-nil for the whole
+    // dismissal animation, and rejecting actions for that
+    // window ate the first swipe/tap after closing Now
+    // Playing. A modal fully up still blocks everything.
+    UIViewController *presented =
+        self.tabBarController.presentedViewController;
+    return self.drawnActive && self.enabled && self.tabBarController &&
+           [[self readStyle] isEqualToString:kStyleScrollCollapse] &&
+           [self isPortraitInterface] &&
+           (!presented || presented.isBeingDismissed);
+}
+
+/// Player tap (expanded or compact): open Now Playing via
+/// publisher-send first, existing tap chain as fallback. Never
+/// starts playback, never changes track.
+- (void)drawnPlayerTap:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    if (![self drawnActionsAllowed]) return;
+    [self drawnLogFirstGestureAfterResume:@"tap"];
+    [self diagLog:@"FG DRAWN player-tap collapsed=%d", (int)self.drawnCollapsed];
+    if ([self isShowNowPlayingFlagSet]) {
+        [self diagLog:@"FG DRAWN player-tap already open, skip"];
+        return;
+    }
+    if ([self openNowPlayingViaPublisherSend]) {
+        [self diagLog:@"FG DRAWN player-tap OK via publisher-send"];
+        [self scheduleNowPlayingVerify];
+        return;
+    }
+    UIView *player = self.drawnCollapsed ? self.drawnPill
+                                         : self.drawnExpandedPlayer;
+    UIWindow *window = player.window ?: [self hostWindow];
+    CGPoint point = window
+        ? [player convertPoint:CGPointMake(CGRectGetMidX(player.bounds),
+                                           CGRectGetMidY(player.bounds))
+                        toView:window]
+        : CGPointZero;
+    [self diagLog:@"FG DRAWN player-tap publisher-send failed, fallback chain"];
+    // The reveal fallback briefly unhides native chrome; keep
+    // our bar out of its hit-test path and restore afterwards.
+    // restoreAfterReveal re-shows the drawn host; the heartbeat /
+    // display link re-hide native chrome on the next tick.
+    self.drawnHost.hidden = YES;
+    [self openNowPlayingAtPoint:point];
+    if (!self.revealRetryPending) {
+        self.drawnHost.hidden = NO;
+        [self maintainDrawnBar];
+    }
+}
+
+/// Player horizontal swipe: left = next, right = previous, same
+/// thresholds and slide as the Safari capsule. Vertical drags
+/// do nothing (no swipe-up in this style).
+- (void)drawnPlayerPan:(UIPanGestureRecognizer *)pan {
+    if (pan.state != UIGestureRecognizerStateEnded) return;
+    if (![self drawnActionsAllowed]) return;
+    // Window-level recognizer (drawn12): pan.view is the
+    // window; measure translation in the visible player.
+    UIView *player = self.drawnCollapsed ? self.drawnPill
+                                         : self.drawnExpandedPlayer;
+    if (!player) return;
+    [self drawnLogFirstGestureAfterResume:@"swipe"];
+    CGPoint translation = [pan translationInView:player];
+    CGPoint velocity = [pan velocityInView:player];
+    if (fabs(translation.x) <= fabs(translation.y)) return;
+    CGFloat predictedX = translation.x + velocity.x * 0.2;
+    BOOL left;
+    if (translation.x < -kSwipeCommitDistance || predictedX < -kSwipePredictedDistance) {
+        left = YES;
+    } else if (translation.x > kSwipeCommitDistance || predictedX > kSwipePredictedDistance) {
+        left = NO;
+    } else {
+        return;
+    }
+    [self diagLog:@"FG DRAWN swipe %@", left ? @"left(next)" : @"right(prev)"];
+    [self swipeTrackLeft:left];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf refreshDrawnNowPlaying];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf refreshDrawnNowPlaying];
+    });
+}
+
+- (void)drawnSetPlayButtonsPlaying:(BOOL)playing {
+    self.playPauseShowsPlaying = playing;
+    [self applyPlayButtonState];
+}
+
+/// Play/pause (either player): optimistic flip at once on both
+/// drawn buttons (shared state with the Safari capsule — the
+/// styles are exclusive), then the existing playback action.
+- (void)drawnPlayPauseTapped:(id)sender {
+    if (![self drawnActionsAllowed]) return;
+    [self diagLog:@"FG DRAWN playpause loading=%d playing=%d",
+        (int)self.playLoading, (int)self.playPauseShowsPlaying];
+    [self handlePlayPauseTapWithSource:@"drawn-tap"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf refreshDrawnNowPlaying];
+    });
+}
+
+/// Prev/next (expanded player only): slide-pending like a swipe,
+/// then the existing playback action.
+- (void)drawnTransportTapped:(NSInteger)action {
+    if (![self drawnActionsAllowed]) return;
+    [self diagLog:@"FG DRAWN %@", action == 1 ? @"prev" : @"next"];
+    self.slideNext = (action == 2);
+    self.slidePending = YES;
+    self.slidePendingSince = [NSDate date];
+    self.playPauseShowsPlaying = YES;
+    self.playIntentPlaying = YES;
+    [self setPlayLoading:YES reason:action == 2 ? @"next" : @"prev"];
+    [self performPlayerAction:action];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf refreshDrawnNowPlaying];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf refreshDrawnNowPlaying];
+    });
+}
+
+- (void)drawnPrevTapped:(id)sender { [self drawnTransportTapped:1]; }
+- (void)drawnNextTapped:(id)sender { [self drawnTransportTapped:2]; }
+
+/// Left collapsed capsule tap: expand, staying on the current
+/// tab. Momentum-only suppression is armed so inertia already
+/// in motion cannot immediately re-collapse the bar, while a
+/// finger actively sliding still may (user requirements
+/// 2026-12-14).
+- (void)drawnCapsuleTapped:(id)sender {
+    if (![self drawnActionsAllowed]) return;
+    CGFloat offset = self.drawnLastOffset;
+    UIScrollView *scroll = nil;
+    [self drawnResolveScrollView:&scroll offset:&offset
+                    forceCommit:YES changed:NULL stable:NULL];
+    self.drawnAnchorOffset = offset;
+    self.drawnLastOffset = offset;
+    [self diagLog:@"FG DRAWN capsule-tap offY=%.0f sel=%ld", offset,
+        (long)self.tabBarController.selectedIndex];
+    [self drawnArmCollapseSuppressionWithTrigger:@"capsule"
+                                          scroll:scroll offset:offset];
+    [self drawnSetCollapsed:NO animated:YES trigger:@"capsule" offset:offset];
+}
+
+/// v1.31 press-and-slide liquid glass (expanded tab bar only,
+/// user request 2026-12-14). REWORKED after her device video
+/// the same day ("动效做的不像"): the first version stretched
+/// the pill with drag velocity (+14%) on top of a transform
+/// scale while setting its frame — frame writes under a
+/// non-identity transform compound, so the pill became a long
+/// flat washed-teal rubber band with smeared icons, clipped
+/// inside the tab glass, lagging elastically (heartbeat morph
+/// writes also snapped it back). Native instead: compact
+/// capsule, slightly enlarged, overflowing the bar top/bottom,
+/// clear liquid glass, chromatic rim, crisp icon/label turning
+/// red as it passes, tight finger follow, fluid settle.
+/// Now: NO transform, NO velocity stretch. On press the pill
+/// is reparented to the drawn host (above the tab glass, so it
+/// can overflow), swapped to clear drag glass, and grown to a
+/// fixed drag size (width x1.13, height tabH+8, capsule
+/// radius). During the drag only its frame origin moves,
+/// centre tracking the finger with the grab offset preserved.
+/// On release it springs to the nearest tab's rest rect, then
+/// reparents back behind the buttons with the exact at-rest
+/// effect — no visual jump. Icons/labels are never inside the
+/// pill; only their tint changes.
+- (CGFloat)drawnTabCenterXForIndex:(NSInteger)i tabW:(CGFloat)tabW {
+    return tabW * ((CGFloat)i + 0.5) - ((CGFloat)i - 1.0) * 6.0;
+}
+- (BOOL)drawnTabDragAllowed {
+    return [self drawnActionsAllowed] && !self.drawnCollapsed &&
+           !self.drawnAnimating && self.drawnMorphProgress <= 0.0 &&
+           self.drawnTabGlass && self.drawnTabHighlight &&
+           self.drawnHost && self.drawnTabFrame.size.width > 0;
+}
+/// Rest rect of the highlight for tab i, in HOST coordinates.
+- (CGRect)drawnTabHighlightRestRectForIndex:(NSInteger)i {
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    CGFloat centerX = CGRectGetMinX(self.drawnTabFrame) +
+        [self drawnTabCenterXForIndex:i tabW:tabW];
+    return CGRectMake(centerX - (tabW - 2.0) / 2.0,
+                      CGRectGetMinY(self.drawnTabFrame) + 4.0,
+                      tabW - 2.0, tabH - 8.0);
+}
+/// Drag size: compact capsule like native — a touch wider
+/// than rest, taller than the bar so it overflows top/bottom.
+- (CGSize)drawnTabHighlightDragSize {
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    return CGSizeMake((tabW - 2.0) * 1.16, tabH + 12.0);
+}
+- (CGFloat)drawnTabDragClampedCenterX:(CGFloat)centerX {
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat minX = CGRectGetMinX(self.drawnTabFrame) +
+        [self drawnTabCenterXForIndex:0 tabW:tabW];
+    CGFloat maxX = CGRectGetMinX(self.drawnTabFrame) +
+        [self drawnTabCenterXForIndex:2 tabW:tabW];
+    return MIN(MAX(centerX, minX), maxX);
+}
+- (NSInteger)drawnTabDragNearestForCenterX:(CGFloat)centerX {
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    NSInteger nearest = 0;
+    CGFloat best = CGFLOAT_MAX;
+    for (NSInteger i = 0; i < 3; i++) {
+        CGFloat cx = CGRectGetMinX(self.drawnTabFrame) +
+            [self drawnTabCenterXForIndex:i tabW:tabW];
+        CGFloat d = fabs(centerX - cx);
+        if (d < best) { best = d; nearest = i; }
+    }
+    return nearest;
+}
+- (void)drawnTabDragApplyTintForNearest:(NSInteger)nearest {
+    UIColor *accent = [UIColor colorWithRed:0.925 green:0.286
+                                       blue:0.286 alpha:1.0];
+    UIColor *grey = [UIColor labelColor];
+    for (NSInteger i = 0; i < 3 &&
+         i < (NSInteger)self.drawnTabIcons.count; i++) {
+        UIColor *c = (i == nearest) ? accent : grey;
+        self.drawnTabIcons[(NSUInteger)i].tintColor = c;
+        self.drawnTabLabels[(NSUInteger)i].textColor = c;
+        if (i < (NSInteger)self.drawnLensContentIcons.count) {
+            self.drawnLensContentIcons[(NSUInteger)i].tintColor = c;
+            self.drawnLensContentLabels[(NSUInteger)i].textColor = c;
+            self.drawnLensIdleIcons[(NSUInteger)i].tintColor = c;
+            self.drawnLensIdleLabels[(NSUInteger)i].textColor = c;
+        }
+    }
+}
+/// liquidglass7 layering: while dragging, the pill sits in
+/// the host overlay ABOVE the tab glass (overflow) but the
+/// icons/labels must stay crisp ABOVE the pill (user:
+/// "看不到下面那些按钮的图案和文字" / "拖动的时候胶囊
+/// 变超透明液态"). Icons/labels are interaction-disabled,
+/// so reparenting them to the host (frames converted)
+/// does not affect button touches or the pan. Restored
+/// into their buttons on settle finish, frames recomputed
+/// with the exact layout formula — no jump.
+- (void)drawnTabLiftIconsAbovePill {
+    if (self.drawnTabIconsLifted || !self.drawnHost) return;
+    for (NSInteger i = 0; i < 3 &&
+         i < (NSInteger)self.drawnTabButtons.count; i++) {
+        UIButton *button = self.drawnTabButtons[(NSUInteger)i];
+        UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
+        UILabel *label = self.drawnTabLabels[(NSUInteger)i];
+        CGRect iconRect = [self.drawnHost convertRect:icon.frame
+                                             fromView:button];
+        CGRect labelRect = [self.drawnHost convertRect:label.frame
+                                              fromView:button];
+        [icon removeFromSuperview];
+        [label removeFromSuperview];
+        [self.drawnHost addSubview:icon];
+        [self.drawnHost addSubview:label];
+        icon.frame = iconRect;
+        label.frame = labelRect;
+    }
+    self.drawnTabIconsLifted = YES;
+}
+- (void)drawnTabRestoreIconsIntoButtons {
+    if (!self.drawnTabIconsLifted) return;
+    self.drawnTabIconsLifted = NO;
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    CGFloat buttonW = tabW + 4.0;
+    for (NSInteger i = 0; i < 3 &&
+         i < (NSInteger)self.drawnTabButtons.count; i++) {
+        UIButton *button = self.drawnTabButtons[(NSUInteger)i];
+        UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
+        UILabel *label = self.drawnTabLabels[(NSUInteger)i];
+        [icon removeFromSuperview];
+        [label removeFromSuperview];
+        [button addSubview:icon];
+        [button addSubview:label];
+        icon.alpha = 1.0;
+        icon.transform = CGAffineTransformIdentity;
+        icon.frame = [self drawnIconFrameForIndex:i
+            image:icon.image
+            center:CGPointMake(buttonW / 2.0,
+                               kDrawnTabIconCenterY)];
+        label.alpha = 1.0;
+        label.transform = CGAffineTransformIdentity;
+        label.frame = CGRectMake(0,
+            kDrawnTabLabelCenterY - kDrawnTabLabelHeight / 2.0,
+            buttonW, kDrawnTabLabelHeight);
+        (void)tabH;
+    }
+}
+
+/// liquidglass8: keep edge layers glued to the pill
+/// bounds; opacities follow jelly lift (0 rest, 1 drag)
+/// so press/settle crossfade with the spring, no pop.
+- (void)drawnTabHighlightUpdateEdgeLayers {
+    if (!self.drawnTabHighlight) return;
+    // liquidglass15 shadow audit: edge layers are plain
+    // CALayers added to contentView.layer; setting
+    // frame/opacity/path per jelly tick without disabling
+    // actions gave each an implicit ~0.25s CABasicAnimation,
+    // so BottomShade (black0.28) and friends chased the
+    // lens with delay — the grey capsule slowly emerging
+    // behind the drag (device video 2026-12-14, frost
+    // proven hidden, no drop shadow, Custom buttons).
+    // All layer writes are instant now.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CGRect b = self.drawnTabHighlight.bounds;
+    CGFloat lift = MIN(MAX(self.drawnTabJellyLift, 0.0), 1.0);
+    self.drawnTabHighlightGloss.frame = b;
+    self.drawnTabHighlightGloss.opacity = 0.7 * lift;
+    self.drawnTabHighlightBottomShade.frame = b;
+    self.drawnTabHighlightBottomShade.opacity = lift;
+    self.drawnTabHighlightRim.frame = b;
+    self.drawnTabHighlightRim.opacity = 0.5 * lift;
+    self.drawnTabHighlightRimMask.frame = b;
+    self.drawnTabHighlightRimMask.path =
+        [UIBezierPath bezierPathWithRoundedRect:
+            CGRectInset(b, 1.0, 1.0)
+            cornerRadius:(b.size.height - 2.0) / 2.0].CGPath;
+    self.drawnTabHighlightFringeL.frame = b;
+    self.drawnTabHighlightFringeL.opacity = 0.7 * lift;
+    self.drawnTabHighlightFringeL.path =
+        [UIBezierPath bezierPathWithRoundedRect:
+            CGRectOffset(CGRectInset(b, 1.0, 1.0), -1.8, 0)
+            cornerRadius:(b.size.height - 2.0) / 2.0].CGPath;
+    self.drawnTabHighlightFringeR.frame = b;
+    self.drawnTabHighlightFringeR.opacity = 0.7 * lift;
+    self.drawnTabHighlightFringeR.path =
+        [UIBezierPath bezierPathWithRoundedRect:
+            CGRectOffset(CGRectInset(b, 1.0, 1.0), 1.8, 0)
+            cornerRadius:(b.size.height - 2.0) / 2.0].CGPath;
+    self.drawnTabHighlightTopBevel.frame = b;
+    self.drawnTabHighlightTopBevel.opacity = lift;
+    self.drawnTabHighlightBottomRefraction.frame = b;
+    self.drawnTabHighlightBottomRefraction.opacity = lift;
+    self.drawnTabHighlightInnerBevel.frame = b;
+    self.drawnTabHighlightInnerBevel.opacity = lift;
+    self.drawnTabHighlightInnerBevel.path =
+        [UIBezierPath bezierPathWithRoundedRect:
+            CGRectInset(b, 3.0, 3.0)
+            cornerRadius:(b.size.height - 6.0) / 2.0].CGPath;
+    self.drawnTabHighlightBand.frame = b;
+    self.drawnTabHighlightBand.opacity = lift;
+    self.drawnTabHighlightBandMask.frame = b;
+    self.drawnTabHighlightBandMask.path =
+        [UIBezierPath bezierPathWithRoundedRect:
+            CGRectInset(b, 4.5, 4.5)
+            cornerRadius:(b.size.height - 9.0) / 2.0].CGPath;
+    // Bar horizontal edges inside the frame read slightly
+    // narrower: displaced edge lines inset 5pt from pill
+    // top/bottom (dark line + light line just inside it).
+    UIBezierPath *darkPath = [UIBezierPath bezierPath];
+    [darkPath moveToPoint:CGPointMake(16.0, 5.0)];
+    [darkPath addLineToPoint:
+        CGPointMake(b.size.width - 16.0, 5.0)];
+    [darkPath moveToPoint:
+        CGPointMake(16.0, b.size.height - 5.0)];
+    [darkPath addLineToPoint:CGPointMake(
+        b.size.width - 16.0, b.size.height - 5.0)];
+    self.drawnTabHighlightEdgeDark.frame = b;
+    self.drawnTabHighlightEdgeDark.opacity = lift;
+    self.drawnTabHighlightEdgeDark.path = darkPath.CGPath;
+    UIBezierPath *lightPath = [UIBezierPath bezierPath];
+    [lightPath moveToPoint:CGPointMake(16.0, 6.5)];
+    [lightPath addLineToPoint:
+        CGPointMake(b.size.width - 16.0, 6.5)];
+    [lightPath moveToPoint:
+        CGPointMake(16.0, b.size.height - 6.5)];
+    [lightPath addLineToPoint:CGPointMake(
+        b.size.width - 16.0, b.size.height - 6.5)];
+    self.drawnTabHighlightEdgeLight.frame = b;
+    self.drawnTabHighlightEdgeLight.opacity = lift;
+    self.drawnTabHighlightEdgeLight.path = lightPath.CGPath;
+    // No drop shadow under the pill (liquidglass12 user
+    // verdict on 8: shadow blob lagged behind the drag).
+    [CATransaction commit];
+}
+
+
+#pragma mark - v2.4 private liquid lens probe (scroll-collapse only)
+
+// Private _UILiquidLensView (iOS 26 tab-bar lens) probe +
+// lift-only integration for the scroll-collapse expanded
+// tab bar. Selector names/signatures were cross-checked
+// against public references (Telegram iOS LiquidLens,
+// jyuuroku16/LiquidLensDemo MIT); no third-party code is
+// copied. Every private call is gated on the class
+// existing AND the runtime type encoding matching the
+// expected argument types, wrapped in @try/@catch. Any
+// mismatch/exception disables the lens for the process
+// and the v2.3 hand-drawn pill runs exactly as before.
+// Rest state never shows the lens (frost highlight is
+// untouched); quick taps never lift (existing 0.15s hold /
+// pan-began triggers only), so they cannot flash liquid.
+
+static BOOL CodaLensArgType(Method method, unsigned index,
+                            char *outType) {
+    if (!method || !outType) return NO;
+    char buf[64] = {0};
+    method_getArgumentType(method, index, buf, sizeof(buf));
+    const char *p = buf;
+    while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' ||
+           *p == 'O' || *p == 'R' || *p == 'V') p++;
+    if (!*p) return NO;
+    *outType = *p;
+    return YES;
+}
+static BOOL CodaLensIsBoolType(char t) { return t == 'B' || t == 'c'; }
+static BOOL CodaLensIsIntType(char t) {
+    return t == 'i' || t == 'q' || t == 'I' || t == 'Q' ||
+           t == 's' || t == 'l';
+}
+
+/// Validate one candidate selector on the lens class.
+/// spec: one char per explicit argument: '@' object,
+/// 'B' BOOL, 'i' integer. Logs hit/miss + encoding.
+- (BOOL)drawnLensCheckSelector:(NSString *)name
+                         class:(Class)cls
+                          spec:(NSString *)spec
+                      required:(BOOL)required {
+    SEL sel = NSSelectorFromString(name);
+    Method method = cls ? class_getInstanceMethod(cls, sel) : NULL;
+    if (!method) {
+        [self diagLog:@"FG LENS probe sel=%@ hit=0 required=%d",
+            name, (int)required];
+        return NO;
+    }
+    const char *enc = method_getTypeEncoding(method);
+    unsigned nargs = method_getNumberOfArguments(method);
+    BOOL ok = (nargs == spec.length + 2);
+    NSMutableString *types = [NSMutableString string];
+    for (NSUInteger i = 0; ok && i < spec.length; i++) {
+        char t = 0;
+        if (!CodaLensArgType(method, (unsigned)(i + 2), &t)) {
+            ok = NO; break;
+        }
+        [types appendFormat:@"%c", t];
+        unichar want = [spec characterAtIndex:i];
+        if (want == '@') ok = (t == '@');
+        else if (want == 'B') ok = CodaLensIsBoolType(t);
+        else if (want == 'i') ok = CodaLensIsIntType(t);
+    }
+    [self diagLog:@"FG LENS probe sel=%@ hit=1 ok=%d nargs=%u "
+        "argtypes=%@ enc=%s required=%d",
+        name, (int)ok, nargs, types, enc ?: "?", (int)required];
+    return ok;
+}
+
+- (void)drawnLensProbeIfNeeded {
+    if (self.drawnLensProbed) return;
+    self.drawnLensProbed = YES;
+    Class cls = NSClassFromString(@"_UILiquidLensView");
+    NSString *os = [[UIDevice currentDevice] systemVersion];
+    [self diagLog:@"FG LENS probe build=v2.4-privatelens os=%@ "
+        "class=_UILiquidLensView hit=%d superclass=%@",
+        os, (int)(cls != nil),
+        cls ? NSStringFromClass([cls superclass]) : @"-"];
+    if (!cls) {
+        self.drawnLensAvailable = NO;
+        self.drawnLensProbeSummary =
+            @"class=0 verdict=fallback-handdrawn";
+        [self diagLog:@"FG LENS probe %@",
+            self.drawnLensProbeSummary];
+        return;
+    }
+    // Own-method inventory (filtered, chunked: the diag log
+    // is a 120-line ring, so never one line per method).
+    unsigned count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    NSMutableArray<NSString *> *interesting =
+        [NSMutableArray array];
+    NSArray<NSString *> *keys = @[@"lift", @"lens", @"style",
+        @"warp", @"punch", @"content", @"glass", @"flex",
+        @"resting", @"distort"];
+    for (unsigned i = 0; i < count; i++) {
+        NSString *name = NSStringFromSelector(
+            method_getName(methods[i]));
+        NSString *lower = name.lowercaseString;
+        for (NSString *key in keys) {
+            if ([lower containsString:key]) {
+                [interesting addObject:name];
+                break;
+            }
+        }
+    }
+    if (methods) free(methods);
+    [self diagLog:@"FG LENS probe ownMethods=%u interesting=%lu",
+        count, (unsigned long)interesting.count];
+    for (NSUInteger base = 0; base < interesting.count;
+         base += 6) {
+        NSUInteger len = MIN((NSUInteger)6,
+                             interesting.count - base);
+        [self diagLog:@"FG LENS probe methods[%lu]=%@",
+            (unsigned long)base,
+            [[interesting subarrayWithRange:
+                NSMakeRange(base, len)]
+                componentsJoinedByString:@","]];
+    }
+    BOOL okInit = [self drawnLensCheckSelector:
+        @"initWithRestingBackground:" class:cls spec:@"@"
+        required:YES];
+    BOOL okLift = [self drawnLensCheckSelector:
+        @"setLifted:animated:alongsideAnimations:completion:"
+        class:cls spec:@"BB@@" required:YES];
+    BOOL okContent = [self drawnLensCheckSelector:
+        @"setLiftedContentView:" class:cls spec:@"@"
+        required:YES];
+    // Optional configuration; absence is logged, not fatal.
+    [self drawnLensCheckSelector:@"setStyle:" class:cls
+        spec:@"i" required:NO];
+    [self drawnLensCheckSelector:@"setLiftedContentMode:"
+        class:cls spec:@"i" required:NO];
+    [self drawnLensCheckSelector:@"setWarpsContentBelow:"
+        class:cls spec:@"B" required:NO];
+    [self drawnLensCheckSelector:@"setLiftedContainerView:"
+        class:cls spec:@"@" required:NO];
+    [self drawnLensCheckSelector:@"setOverridePunchoutView:"
+        class:cls spec:@"@" required:NO];
+    [self drawnLensCheckSelector:
+        @"updateGlassPlacementIfNeededWithAnimated:"
+        class:cls spec:@"B" required:NO];
+    [self drawnLensCheckSelector:@"_lifted" class:cls
+        spec:@"" required:NO];
+    self.drawnLensAvailable = okInit && okLift && okContent;
+    self.drawnLensProbeSummary = [NSString stringWithFormat:
+        @"class=1 init=%d setLifted=%d liftedContent=%d "
+        "verdict=%@", (int)okInit, (int)okLift, (int)okContent,
+        self.drawnLensAvailable ? @"lens" :
+            @"fallback-handdrawn"];
+    [self diagLog:@"FG LENS probe %@",
+        self.drawnLensProbeSummary];
+}
+
+/// Call an optional validated setter; silently skip when
+/// the selector/signature is not the expected shape.
+- (void)drawnLensCallIntSetter:(NSString *)name value:(NSInteger)value {
+    SEL sel = NSSelectorFromString(name);
+    Method method = class_getInstanceMethod(
+        [self.drawnLensView class], sel);
+    char t = 0;
+    if (!method || method_getNumberOfArguments(method) != 3 ||
+        !CodaLensArgType(method, 2, &t) || !CodaLensIsIntType(t))
+        return;
+    IMP imp = [self.drawnLensView methodForSelector:sel];
+    if (t == 'q' || t == 'Q' || t == 'l') {
+        ((void (*)(id, SEL, NSInteger))imp)(
+            self.drawnLensView, sel, value);
+    } else {
+        ((void (*)(id, SEL, int))imp)(
+            self.drawnLensView, sel, (int)value);
+    }
+}
+- (void)drawnLensCallBoolSetter:(NSString *)name value:(BOOL)value {
+    SEL sel = NSSelectorFromString(name);
+    Method method = class_getInstanceMethod(
+        [self.drawnLensView class], sel);
+    char t = 0;
+    if (!method || method_getNumberOfArguments(method) != 3 ||
+        !CodaLensArgType(method, 2, &t) || !CodaLensIsBoolType(t))
+        return;
+    IMP imp = [self.drawnLensView methodForSelector:sel];
+    ((void (*)(id, SEL, BOOL))imp)(self.drawnLensView, sel, value);
+}
+
+- (BOOL)drawnLensEnsureCreated {
+    if (self.drawnLensView) return YES;
+    [self drawnLensProbeIfNeeded];
+    if (!self.drawnLensAvailable) return NO;
+    @try {
+        Class cls = NSClassFromString(@"_UILiquidLensView");
+        UIView *resting = [[UIView alloc]
+            initWithFrame:CGRectZero];
+        resting.backgroundColor = [UIColor clearColor];
+        resting.userInteractionEnabled = NO;
+        SEL initSel = NSSelectorFromString(
+            @"initWithRestingBackground:");
+        id alloc = [cls alloc];
+        IMP imp = [alloc methodForSelector:initSel];
+        id lens = ((id (*)(id, SEL, id))imp)(alloc, initSel,
+                                              resting);
+        if (!lens || ![lens isKindOfClass:[UIView class]]) {
+            [self diagLog:@"FG LENS create failed lens=%@",
+                lens ? NSStringFromClass([lens class]) : @"nil"];
+            self.drawnLensAvailable = NO;
+            return NO;
+        }
+        self.drawnLensView = lens;
+        self.drawnLensView.userInteractionEnabled = NO;
+        // Spec: no shadow under the lifted lens.
+        self.drawnLensView.layer.shadowOpacity = 0.0;
+        self.drawnLensView.layer.shadowRadius = 0.0;
+        // Values match the native tab-bar platter config in
+        // public references (style 1, liftedContentMode 1,
+        // warpsContentBelow YES); each call is signature-
+        // gated above and skipped if the shape differs.
+        [self drawnLensCallIntSetter:@"setStyle:" value:1];
+        [self drawnLensCallIntSetter:@"setLiftedContentMode:"
+                               value:1];
+        [self drawnLensCallBoolSetter:@"setWarpsContentBelow:"
+                                value:YES];
+        // Lifted-content copies (below lens, portal source)
+        // + idle copies (above lens, hole-punched mask) so
+        // only the lens area shows the refracted copy and
+        // the rest of the bar keeps crisp icon+label.
+        self.drawnLensContent = [[UIView alloc] init];
+        self.drawnLensIdle = [[UIView alloc] init];
+        for (UIView *container in @[self.drawnLensContent,
+                                    self.drawnLensIdle]) {
+            container.userInteractionEnabled = NO;
+            container.backgroundColor = [UIColor clearColor];
+        }
+        self.drawnLensContentIcons = [NSMutableArray array];
+        self.drawnLensContentLabels = [NSMutableArray array];
+        self.drawnLensIdleIcons = [NSMutableArray array];
+        self.drawnLensIdleLabels = [NSMutableArray array];
+        NSArray<NSString *> *names =
+            @[@"推荐", @"探索", @"音乐库"];
+        for (NSInteger i = 0; i < 3; i++) {
+            for (NSInteger set = 0; set < 2; set++) {
+                UIImageView *icon = [[UIImageView alloc] init];
+                icon.contentMode =
+                    UIViewContentModeScaleAspectFit;
+                icon.userInteractionEnabled = NO;
+                UILabel *label = [[UILabel alloc] init];
+                label.text = names[(NSUInteger)i];
+                label.font = [UIFont systemFontOfSize:10.0
+                    weight:UIFontWeightSemibold];
+                label.textAlignment = NSTextAlignmentCenter;
+                label.userInteractionEnabled = NO;
+                UIView *container = set == 0 ?
+                    self.drawnLensContent : self.drawnLensIdle;
+                [container addSubview:icon];
+                [container addSubview:label];
+                if (set == 0) {
+                    [self.drawnLensContentIcons addObject:icon];
+                    [self.drawnLensContentLabels addObject:label];
+                } else {
+                    [self.drawnLensIdleIcons addObject:icon];
+                    [self.drawnLensIdleLabels addObject:label];
+                }
+            }
+        }
+        CAShapeLayer *mask = [CAShapeLayer layer];
+        mask.fillRule = kCAFillRuleEvenOdd;
+        mask.fillColor = [UIColor whiteColor].CGColor;
+        mask.actions = @{@"frame": [NSNull null],
+                         @"path": [NSNull null],
+                         @"bounds": [NSNull null],
+                         @"position": [NSNull null]};
+        self.drawnLensIdleMask = mask;
+        self.drawnLensIdle.layer.mask = mask;
+        [self diagLog:@"FG LENS created class=%@ subviews=%lu",
+            NSStringFromClass([self.drawnLensView class]),
+            (unsigned long)self.drawnLensView.subviews.count];
+        return YES;
+    } @catch (NSException *e) {
+        [self diagLog:@"FG LENS create exception %@ %@ "
+            "verdict=fallback-handdrawn", e.name, e.reason];
+        self.drawnLensAvailable = NO;
+        self.drawnLensView = nil;
+        return NO;
+    }
+}
+
+- (void)drawnLensLayoutCopies {
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    CGFloat buttonW = tabW + 4.0;
+    self.drawnLensContent.frame = self.drawnTabFrame;
+    self.drawnLensIdle.frame = self.drawnTabFrame;
+    for (NSInteger i = 0; i < 3; i++) {
+        CGFloat centerX =
+            [self drawnTabCenterXForIndex:i tabW:tabW];
+        UIImage *image = i < (NSInteger)self.drawnTabIcons.count
+            ? self.drawnTabIcons[(NSUInteger)i].image : nil;
+        CGRect iconFrame = [self drawnIconFrameForIndex:i
+            image:image
+            center:CGPointMake(centerX, kDrawnTabIconCenterY)];
+        CGRect labelFrame = CGRectMake(
+            centerX - buttonW / 2.0,
+            kDrawnTabLabelCenterY - kDrawnTabLabelHeight / 2.0,
+            buttonW, kDrawnTabLabelHeight);
+        for (NSInteger set = 0; set < 2; set++) {
+            UIImageView *icon = set == 0 ?
+                self.drawnLensContentIcons[(NSUInteger)i] :
+                self.drawnLensIdleIcons[(NSUInteger)i];
+            UILabel *label = set == 0 ?
+                self.drawnLensContentLabels[(NSUInteger)i] :
+                self.drawnLensIdleLabels[(NSUInteger)i];
+            icon.image = image;
+            icon.frame = iconFrame;
+            icon.transform = CGAffineTransformIdentity;
+            label.frame = labelFrame;
+            label.transform = CGAffineTransformIdentity;
+        }
+        (void)tabH;
+    }
+    [self drawnTabDragApplyTintForNearest:
+        self.drawnTabDragNearest];
+}
+
+/// Punch the lens rect out of the idle copies (even-odd),
+/// glued to the jelly frame. One small layer, no tree scan.
+- (void)drawnLensUpdateIdleHole {
+    if (!self.drawnLensIdle || !self.drawnLensView) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CGRect bounds = self.drawnLensIdle.bounds;
+    CGRect hole = CGRectOffset(self.drawnLensView.frame,
+        -CGRectGetMinX(self.drawnTabFrame),
+        -CGRectGetMinY(self.drawnTabFrame));
+    UIBezierPath *path = [UIBezierPath bezierPathWithRect:bounds];
+    [path appendPath:[UIBezierPath
+        bezierPathWithRoundedRect:hole
+        cornerRadius:hole.size.height / 2.0]];
+    self.drawnLensIdleMask.frame = bounds;
+    self.drawnLensIdleMask.path = path.CGPath;
+    [CATransaction commit];
+}
+
+- (void)drawnLensSetLifted:(BOOL)lifted animated:(BOOL)animated
+                    source:(NSString *)source {
+    if (!self.drawnLensView) return;
+    @try {
+        SEL sel = NSSelectorFromString(
+            @"setLifted:animated:alongsideAnimations:completion:");
+        IMP imp = [self.drawnLensView methodForSelector:sel];
+        __weak typeof(self) weakSelf = self;
+        void (^completion)(void) = ^{
+            [weakSelf diagLog:@"FG LENS setLifted=%d done src=%@",
+                (int)lifted, source];
+        };
+        ((void (*)(id, SEL, BOOL, BOOL,
+                   void (^)(void), void (^)(void)))imp)(
+            self.drawnLensView, sel, lifted, animated,
+            nil, completion);
+        [self diagLog:@"FG LENS setLifted=%d animated=%d src=%@ "
+            "frame=%.0f,%.0f,%.0fx%.0f",
+            (int)lifted, (int)animated, source,
+            self.drawnLensView.frame.origin.x,
+            self.drawnLensView.frame.origin.y,
+            self.drawnLensView.frame.size.width,
+            self.drawnLensView.frame.size.height];
+    } @catch (NSException *e) {
+        [self diagLog:@"FG LENS setLifted exception %@ %@ "
+            "verdict=fallback-handdrawn", e.name, e.reason];
+        self.drawnLensAvailable = NO;
+        [self drawnLensCleanupWithReason:@"exception"];
+        self.drawnTabHighlight.hidden = NO;
+    }
+}
+
+/// Try to put the private lens over the lifted pill.
+/// Returns NO (hand-drawn pill stays) on any failure.
+- (BOOL)drawnLensActivateWithSource:(NSString *)source {
+    [self drawnLensProbeIfNeeded];
+    [self diagLog:@"FG LENS activate src=%@ %@",
+        source, self.drawnLensProbeSummary ?: @"-"];
+    if (![self drawnLensEnsureCreated]) return NO;
+    @try {
+        [self drawnLensLayoutCopies];
+        [self.drawnLensContent removeFromSuperview];
+        [self.drawnLensView removeFromSuperview];
+        [self.drawnLensIdle removeFromSuperview];
+        [self.drawnHost addSubview:self.drawnLensContent];
+        self.drawnLensView.frame = self.drawnTabHighlight.frame;
+        [self.drawnHost addSubview:self.drawnLensView];
+        [self.drawnHost addSubview:self.drawnLensIdle];
+        SEL contentSel = NSSelectorFromString(
+            @"setLiftedContentView:");
+        IMP imp = [self.drawnLensView
+            methodForSelector:contentSel];
+        ((void (*)(id, SEL, id))imp)(self.drawnLensView,
+            contentSel, self.drawnLensContent);
+        for (NSInteger i = 0; i < 3 &&
+             i < (NSInteger)self.drawnTabIcons.count; i++) {
+            self.drawnTabIcons[(NSUInteger)i].alpha = 0.0;
+            self.drawnTabLabels[(NSUInteger)i].alpha = 0.0;
+        }
+        self.drawnLensActive = YES;
+        [self drawnLensUpdateIdleHole];
+        [self drawnLensSetLifted:YES animated:YES source:source];
+        return self.drawnLensActive;
+    } @catch (NSException *e) {
+        [self diagLog:@"FG LENS activate exception %@ %@ "
+            "verdict=fallback-handdrawn", e.name, e.reason];
+        self.drawnLensAvailable = NO;
+        [self drawnLensCleanupWithReason:@"exception"];
+        return NO;
+    }
+}
+
+- (void)drawnLensCleanupWithReason:(NSString *)reason {
+    if (!self.drawnLensActive && !self.drawnLensView.superview)
+        return;
+    self.drawnLensActive = NO;
+    [self.drawnLensContent removeFromSuperview];
+    [self.drawnLensView removeFromSuperview];
+    [self.drawnLensIdle removeFromSuperview];
+    for (NSInteger i = 0; i < 3 &&
+         i < (NSInteger)self.drawnTabIcons.count; i++) {
+        self.drawnTabIcons[(NSUInteger)i].alpha = 1.0;
+        self.drawnTabLabels[(NSUInteger)i].alpha = 1.0;
+    }
+    [self diagLog:@"FG LENS cleanup reason=%@", reason];
+}
+
+/// Per-jelly-tick lens follow: frame + glass placement +
+/// idle hole + copy magnification. No tree scan/sampling.
+- (void)drawnLensFollowJellyWithScale:(CGFloat)scale
+                              index:(NSInteger)index {
+    if (!self.drawnLensActive) return;
+    @try {
+        if (index <= 0) {
+            self.drawnLensView.frame =
+                self.drawnTabHighlight.frame;
+            [self drawnLensCallBoolSetter:
+                @"updateGlassPlacementIfNeededWithAnimated:"
+                value:NO];
+            [self drawnLensUpdateIdleHole];
+        }
+        if (index >= 0 && index < 3) {
+            CGAffineTransform t =
+                CGAffineTransformMakeScale(scale, scale);
+            self.drawnLensContentIcons[(NSUInteger)index]
+                .transform = t;
+            self.drawnLensContentLabels[(NSUInteger)index]
+                .transform = t;
+            self.drawnLensIdleIcons[(NSUInteger)index]
+                .transform = t;
+            self.drawnLensIdleLabels[(NSUInteger)index]
+                .transform = t;
+        }
+    } @catch (NSException *e) {
+        [self diagLog:@"FG LENS follow exception %@ %@ "
+            "verdict=fallback-handdrawn", e.name, e.reason];
+        self.drawnLensAvailable = NO;
+        [self drawnLensCleanupWithReason:@"exception"];
+        self.drawnTabHighlight.hidden = NO;
+    }
+}
+
+/// Press: lift the pill into the host overlay as liquid
+/// glass with a defined edge and hand its frame
+/// to the jelly spring.
+/// Idempotent — a fresh press during the settle spring
+/// just re-grabs it (lift value carries over, no jump).
+- (void)drawnTabDragLiftWithSource:(NSString *)source {
+    if (!self.drawnTabHighlight || !self.drawnHost) return;
+    self.drawnTabDragGeneration++;
+    self.drawnTabDragSettling = NO;
+    self.drawnTabJellySettleIndex = -1;
+    [self.drawnTabHighlight.layer removeAllAnimations];
+    self.drawnTabHighlight.transform = CGAffineTransformIdentity;
+    if (!self.drawnTabDragLifted) {
+        CGRect hostRect = [self.drawnHost convertRect:
+            self.drawnTabHighlight.frame
+            fromView:self.drawnTabGlass.contentView];
+        [self.drawnTabHighlight removeFromSuperview];
+        [self.drawnHost addSubview:self.drawnTabHighlight];
+        self.drawnTabHighlight.frame = hostRect;
+        // No shadow under the lifted lens (liquidglass12).
+        [self drawnTabLiftIconsAbovePill];
+        self.drawnTabDragLifted = YES;
+        self.drawnTabDragging = YES;
+        NSInteger sel = self.tabBarController ?
+            self.tabBarController.selectedIndex : 0;
+        if (sel < 0 || sel > 2) sel = 0;
+        self.drawnTabDragNearest = sel;
+        self.drawnTabDragGrabOffset = 0;
+        self.drawnTabJellyCenterX = CGRectGetMidX(hostRect);
+        self.drawnTabJellyTargetX = self.drawnTabJellyCenterX;
+        self.drawnTabJellyVelocity = 0;
+        self.drawnTabJellySquash = 0;
+        self.drawnTabJellySquashVelocity = 0;
+        self.drawnTabJellyLift = 0;
+        self.drawnTabJellyLiftVelocity = 0;
+    }
+    BOOL dark = (self.drawnAppearanceStyle ==
+                 UIUserInterfaceStyleDark);
+    self.drawnTabHighlight.alpha = 1.0;
+    [self diagLog:@"FG DRAWN highlight drag "
+        "style=liquid-lens-band noshadow mag=1.08 body=%@ dark=%d src=%@",
+        dark ? @"black0.03" : @"white0.04",
+        (int)dark, source];
+    // liquidglass14: frost OFF INSTANTLY, no crossfade.
+    // The frost is a UIVisualEffectView backdrop; animating
+    // its alpha (liquidglass7-13, 0.18s) left the backdrop
+    // presentation layer rendering a grey capsule at the
+    // origin while the lens pill dragged away — user
+    // video 2026-12-14 "拖动还是有一块阴影在缓缓移出
+    // 来", still present after drop-shadow removal (12)
+    // and Custom buttons (13). Hidden + alpha 0 + all
+    // animations removed in the same frame as lift, so
+    // exactly ONE pill can render during drag. Body and
+    // border also switch instantly; only the jelly lift
+    // spring animates size/edge-layer opacity.
+    [self.drawnTabHighlightFrost.layer removeAllAnimations];
+    [self.drawnTabHighlight.contentView.layer
+        removeAllAnimations];
+    self.drawnTabHighlight.effect = nil;
+    self.drawnTabHighlightFrost.hidden = YES;
+    self.drawnTabHighlightFrost.alpha = 0.0;
+    self.drawnTabHighlight.contentView.backgroundColor =
+        CodaHighlightDragBodyColor(dark);
+    self.drawnTabHighlight.layer.borderWidth = 1.5;
+    self.drawnTabHighlight.layer.borderColor =
+        [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
+    [self diagLog:@"FG DRAWN highlight lift frost=hidden "
+        "alpha=0 sublayers=%lu src=%@",
+        (unsigned long)self.drawnTabHighlight.contentView
+            .layer.sublayers.count, source];
+    // liquidglass15 drag layer enumeration: every
+    // highlight sublayer class/frame/opacity/hidden so
+    // any remaining grey capsule can be named from log.
+    for (CALayer *sub in self.drawnTabHighlight.contentView
+             .layer.sublayers) {
+        [self diagLog:@"FG DRAWN drag-layer %@ "
+            "frame=%.0f,%.0f,%.0fx%.0f opacity=%.2f hidden=%d",
+            NSStringFromClass([sub class]),
+            sub.frame.origin.x, sub.frame.origin.y,
+            sub.frame.size.width, sub.frame.size.height,
+            sub.opacity, (int)sub.hidden];
+    }
+    [self diagLog:@"FG DRAWN drag-host subviews=%lu "
+        "highlightFrame=%.0f,%.0f,%.0fx%.0f",
+        (unsigned long)self.drawnHost.subviews.count,
+        self.drawnTabHighlight.frame.origin.x,
+        self.drawnTabHighlight.frame.origin.y,
+        self.drawnTabHighlight.frame.size.width,
+        self.drawnTabHighlight.frame.size.height];
+    // v2.4 privatelens: private lens replaces the hand-drawn
+    // pill only while lifted; failure keeps v2.3 exactly.
+    BOOL lensOn = [self drawnLensActivateWithSource:source];
+    self.drawnTabHighlight.hidden = lensOn;
+    [self diagLog:@"FG LENS lift-result lens=%d src=%@",
+        (int)lensOn, source];
+    [self drawnTabJellyStart];
+}
+- (void)drawnTabJellyStart {
+    if (self.drawnTabJellyLink) return;
+    self.drawnTabJellyLastTime = 0;
+    CADisplayLink *link = [CADisplayLink
+        displayLinkWithTarget:self
+                     selector:@selector(drawnTabJellyTick:)];
+    [link addToRunLoop:[NSRunLoop mainRunLoop]
+               forMode:NSRunLoopCommonModes];
+    self.drawnTabJellyLink = link;
+}
+- (void)drawnTabJellyStop {
+    [self.drawnTabJellyLink invalidate];
+    self.drawnTabJellyLink = nil;
+}
+/// Jelly physics tick (v1.31 liquidglass6, user: native
+/// pill has 果冻的灵动感). Centre follows the finger on
+/// an underdamped spring (slight lag + overshoot, never
+/// rigid 1:1, never rubber-band); squash stretches with
+/// speed and wobbles on direction change/release; lift
+/// 0->1 springs with overshoot for the press bounce and
+/// back to 0 on settle. Pill only — icons/labels are
+/// separate views and never deform.
+- (void)drawnTabJellyTick:(CADisplayLink *)link {
+    if (!self.drawnTabDragLifted || !self.drawnTabHighlight) {
+        [self drawnTabJellyStop];
+        return;
+    }
+    CFTimeInterval now = link.timestamp;
+    CGFloat dt = self.drawnTabJellyLastTime > 0
+        ? (CGFloat)(now - self.drawnTabJellyLastTime) : 1.0 / 60.0;
+    self.drawnTabJellyLastTime = now;
+    dt = MIN(MAX(dt, 0.001), 0.033);
+    BOOL settling = self.drawnTabJellySettleIndex >= 0;
+    // Sub-step for spring stability at 60Hz.
+    for (NSInteger step = 0; step < 2; step++) {
+        CGFloat h = dt / 2.0;
+        CGFloat omega = settling ? 15.0 : 17.0;
+        CGFloat zeta = settling ? 0.62 : 0.74;
+        CGFloat accel = omega * omega *
+                (self.drawnTabJellyTargetX -
+                 self.drawnTabJellyCenterX) -
+            2.0 * zeta * omega * self.drawnTabJellyVelocity;
+        self.drawnTabJellyVelocity += accel * h;
+        self.drawnTabJellyCenterX +=
+            self.drawnTabJellyVelocity * h;
+        CGFloat liftTarget = settling ? 0.0 : 1.0;
+        CGFloat liftAccel = 19.0 * 19.0 *
+                (liftTarget - self.drawnTabJellyLift) -
+            2.0 * 0.58 * 19.0 * self.drawnTabJellyLiftVelocity;
+        self.drawnTabJellyLiftVelocity += liftAccel * h;
+        self.drawnTabJellyLift +=
+            self.drawnTabJellyLiftVelocity * h;
+        CGFloat stretchTarget = settling ? 0.0 :
+            MIN(fabs(self.drawnTabJellyVelocity) / 2400.0, 0.065);
+        CGFloat squashAccel = 24.0 * 24.0 *
+                (stretchTarget - self.drawnTabJellySquash) -
+            2.0 * 0.34 * 24.0 *
+                self.drawnTabJellySquashVelocity;
+        self.drawnTabJellySquashVelocity += squashAccel * h;
+        self.drawnTabJellySquash +=
+            self.drawnTabJellySquashVelocity * h;
+    }
+    self.drawnTabJellyLift =
+        MIN(MAX(self.drawnTabJellyLift, -0.05), 1.12);
+    self.drawnTabJellySquash =
+        MIN(MAX(self.drawnTabJellySquash, -0.05), 0.09);
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    CGSize dragSize = [self drawnTabHighlightDragSize];
+    CGFloat lift = self.drawnTabJellyLift;
+    CGFloat w = ((tabW - 2.0) +
+        (dragSize.width - (tabW - 2.0)) * lift) *
+        (1.0 + self.drawnTabJellySquash);
+    CGFloat hgt = ((tabH - 8.0) +
+        (dragSize.height - (tabH - 8.0)) * lift) /
+        (1.0 + self.drawnTabJellySquash * 0.75);
+    CGFloat centerY = CGRectGetMidY(self.drawnTabFrame);
+    // liquidglass14 single-pill guard: while lifted the
+    // rest frost backdrop is hidden every tick, so no
+    // second grey capsule can render at the origin.
+    if (!self.drawnTabHighlightFrost.hidden)
+        self.drawnTabHighlightFrost.hidden = YES;
+    self.drawnTabHighlight.frame = CGRectMake(
+        self.drawnTabJellyCenterX - w / 2.0,
+        centerY - hgt / 2.0, w, hgt);
+    self.drawnTabHighlight.layer.cornerRadius = hgt / 2.0;
+    [self drawnTabHighlightUpdateEdgeLayers];
+    // Lens magnification: icon+label under the pill scale
+    // up to 1.08x, easing by distance to pill centre and
+    // by lift, so it grows/shrinks smoothly as the pill
+    // passes and restores on settle.
+    if (self.drawnTabIconsLifted) {
+        CGFloat liftC = MIN(MAX(lift, 0.0), 1.0);
+        for (NSInteger i = 0; i < 3 &&
+             i < (NSInteger)self.drawnTabIcons.count; i++) {
+            CGFloat cx = CGRectGetMinX(self.drawnTabFrame) +
+                [self drawnTabCenterXForIndex:i tabW:tabW];
+            CGFloat d = fabs(self.drawnTabJellyCenterX - cx);
+            CGFloat prox = MAX(0.0, 1.0 - d / tabW);
+            CGFloat scale = 1.0 + 0.08 * prox * liftC;
+            CGAffineTransform t =
+                CGAffineTransformMakeScale(scale, scale);
+            self.drawnTabIcons[(NSUInteger)i].transform = t;
+            self.drawnTabLabels[(NSUInteger)i].transform = t;
+            [self drawnLensFollowJellyWithScale:scale index:i];
+        }
+    } else if (self.drawnLensActive) {
+        [self drawnLensFollowJellyWithScale:1.0 index:-1];
+    }
+    NSInteger nearest = [self drawnTabDragNearestForCenterX:
+        self.drawnTabJellyCenterX];
+    if (!settling && nearest != self.drawnTabDragNearest) {
+        self.drawnTabDragNearest = nearest;
+        [self drawnTabDragApplyTintForNearest:nearest];
+    }
+    if (settling &&
+        fabs(self.drawnTabJellyTargetX -
+             self.drawnTabJellyCenterX) < 0.6 &&
+        fabs(self.drawnTabJellyVelocity) < 10.0 &&
+        self.drawnTabJellyLift < 0.03 &&
+        fabs(self.drawnTabJellySquash) < 0.004) {
+        [self drawnTabJellyFinishSettle];
+    }
+}
+/// Settle finished: reparent behind the buttons with the
+/// exact at-rest frost. Generation-guarded so a re-grab
+/// mid-settle never gets its pill yanked back.
+- (void)drawnTabJellyFinishSettle {
+    NSInteger index = self.drawnTabJellySettleIndex;
+    if (index < 0 || index > 2) index = 0;
+    if (self.drawnTabJellySettleGeneration !=
+        self.drawnTabDragGeneration) return;
+    [self drawnTabJellyStop];
+    [self drawnLensCleanupWithReason:@"settle-finish"];
+    self.drawnTabHighlight.hidden = NO;
+    BOOL dark = (self.drawnAppearanceStyle ==
+                 UIUserInterfaceStyleDark);
+    [self.drawnTabHighlight removeFromSuperview];
+    [self.drawnTabGlass.contentView
+        insertSubview:self.drawnTabHighlight atIndex:0];
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    CGFloat centerX =
+        [self drawnTabCenterXForIndex:index tabW:tabW];
+    self.drawnTabHighlight.frame = CGRectMake(
+        centerX - (tabW - 2.0) / 2.0, 4.0,
+        tabW - 2.0, tabH - 8.0);
+    self.drawnTabHighlight.layer.cornerRadius = 27.0;
+    self.drawnTabHighlight.transform =
+        CGAffineTransformIdentity;
+    self.drawnTabHighlight.alpha = 1.0;
+    self.drawnTabHighlight.effect = nil;
+    self.drawnTabHighlightFrost.hidden = NO;
+    self.drawnTabHighlightFrost.alpha =
+        kCodaHighlightRestFrostAlpha;
+    self.drawnTabHighlight.contentView.backgroundColor =
+        CodaHighlightWashColor(dark);
+    self.drawnTabHighlight.layer.borderWidth = 0.5;
+    self.drawnTabHighlight.layer.borderColor =
+        CodaHighlightRestBorderColor(dark).CGColor;
+    self.drawnTabJellyLift = 0;
+    [self drawnTabHighlightUpdateEdgeLayers];
+    [self drawnTabRestoreIconsIntoButtons];
+    [self diagLog:@"FG DRAWN highlight rest "
+        "style=thin-blur-055 wash=%@ dark=%d src=settle",
+        dark ? @"white0.01" : @"black0.01", (int)dark];
+    self.drawnTabJellySettleIndex = -1;
+    self.drawnTabDragLifted = NO;
+    self.drawnTabDragSettling = NO;
+    self.drawnTabDragging = NO;
+    [self drawnRefreshTabSelection];
+}
+/// Release/cancel/tap: jelly-spring the overlay pill to
+/// tab i's rest centre, crossfading liquid -> frost as
+/// it lands; finish reparents it behind the buttons.
+- (void)drawnTabDragSettleToIndex:(NSInteger)index {
+    if (!self.drawnTabDragLifted) {
+        self.drawnTabDragging = NO;
+        [self drawnRefreshTabSelection];
+        return;
+    }
+    if (index < 0 || index > 2) index = 0;
+    self.drawnTabDragSettling = YES;
+    self.drawnTabDragNearest = index;
+    self.drawnTabJellySettleIndex = index;
+    self.drawnTabJellySettleGeneration =
+        ++self.drawnTabDragGeneration;
+    CGRect rest = [self drawnTabHighlightRestRectForIndex:index];
+    self.drawnTabJellyTargetX = CGRectGetMidX(rest);
+    BOOL dark = (self.drawnAppearanceStyle ==
+                 UIUserInterfaceStyleDark);
+    // liquidglass14: NO frost crossfade during settle
+    // travel either — fading the backdrop in over 0.30s
+    // while the spring was still moving rendered a grey
+    // capsule slowly emerging behind the lens. Frost
+    // stays hidden until drawnTabJellyFinishSettle
+    // restores it at the exact rest rect in one frame.
+    (void)dark;
+    [self.drawnTabHighlightFrost.layer removeAllAnimations];
+    self.drawnTabHighlightFrost.hidden = YES;
+    self.drawnTabHighlightFrost.alpha = 0.0;
+    if (self.drawnLensActive)
+        [self drawnLensSetLifted:NO animated:YES
+                          source:@"settle"];
+    [self drawnTabJellyStart];
+}
+- (void)drawnTabTouchDown:(UIButton *)sender
+                withEvent:(UIEvent *)event {
+    // v1.31 liquidglass6: native lifts into liquid glass
+    // on press-HOLD （按住）, not only once dragging. Lift
+    // after 0.15s still down; a quick tap releases first
+    // and never flashes liquid. Pan Began lifts at once.
+    if (![self drawnTabDragAllowed] ||
+        self.drawnTabDragLifted) return;
+    // liquidglass18: remember finger x so the hold-lift
+    // frame lands directly under the finger, even when
+    // pressing a tab other than the selected one.
+    UITouch *touch = event.allTouches.anyObject;
+    self.drawnTabPressFingerX = touch
+        ? [touch locationInView:self.drawnHost].x
+        : CGRectGetMidX([self.drawnHost convertRect:sender.frame
+                                           fromView:sender.superview]);
+    NSInteger token = ++self.drawnTabPressToken;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.15 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf ||
+            token != strongSelf.drawnTabPressToken ||
+            strongSelf.drawnTabDragLifted ||
+            ![strongSelf drawnTabDragAllowed]) return;
+        [strongSelf drawnTabDragLiftWithSource:@"hold"];
+        strongSelf.drawnTabJellyTargetX =
+            [strongSelf drawnTabDragClampedCenterX:
+                strongSelf.drawnTabPressFingerX];
+        NSInteger nearest = [strongSelf
+            drawnTabDragNearestForCenterX:
+                strongSelf.drawnTabJellyTargetX];
+        strongSelf.drawnTabDragNearest = nearest;
+        [strongSelf drawnTabDragApplyTintForNearest:nearest];
+        [strongSelf diagLog:@"FG DRAWN tab-hold finger=%.0f "
+            "target=%.0f nearest=%ld",
+            strongSelf.drawnTabPressFingerX,
+            strongSelf.drawnTabJellyTargetX, (long)nearest];
+    });
+}
+- (void)drawnTabTouchCancelled:(UIButton *)sender {
+    self.drawnTabPressToken++;
+    // The pan owns the pill once it has begun (it cancels
+    // the button touch); only settle here for a press that
+    // ended without ever becoming a drag.
+    UIGestureRecognizerState panState = self.drawnTabDragPan.state;
+    if (panState == UIGestureRecognizerStateBegan ||
+        panState == UIGestureRecognizerStateChanged) return;
+    if (!self.drawnTabDragLifted || self.drawnTabDragSettling)
+        return;
+    NSInteger sel = self.tabBarController ?
+        self.tabBarController.selectedIndex : 0;
+    [self drawnTabDragSettleToIndex:sel];
+    [self drawnRefreshTabSelection];
+}
+- (void)drawnTabDragPan:(UIPanGestureRecognizer *)pan {
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan: {
+            if (![self drawnTabDragAllowed]) return;
+            self.drawnTabPressToken++;
+            if (!self.drawnTabDragLifted)
+                [self drawnTabDragLiftWithSource:@"drag"];
+            CGPoint loc = [pan locationInView:self.drawnHost];
+            // liquidglass18 (user): transparent frame sits
+            // DIRECTLY at the finger, not anchored to the
+            // original selected tab. No grab offset; jelly
+            // centre targets finger x (clamped to first/
+            // last item centres).
+            self.drawnTabDragGrabOffset = 0;
+            self.drawnTabJellyTargetX =
+                [self drawnTabDragClampedCenterX:loc.x];
+            [self diagLog:@"FG DRAWN tab-drag begin sel=%ld nearest=%ld",
+                (long)self.tabBarController.selectedIndex,
+                (long)self.drawnTabDragNearest];
+            // fall through to set the jelly target this frame
+        }
+        case UIGestureRecognizerStateChanged: {
+            if (!self.drawnTabDragLifted ||
+                self.drawnTabDragSettling) return;
+            CGPoint loc = [pan locationInView:self.drawnHost];
+            // Jelly target only; the spring tick owns the
+            // frame, squash and live red tint.
+            self.drawnTabJellyTargetX =
+                [self drawnTabDragClampedCenterX:loc.x];
+            break;
+        }
+        case UIGestureRecognizerStateEnded: {
+            if (!self.drawnTabDragLifted) return;
+            // Project the jelly centre a touch so a fast
+            // flick selects where the pill is heading.
+            CGFloat projected = [self drawnTabDragClampedCenterX:
+                self.drawnTabJellyCenterX +
+                self.drawnTabJellyVelocity * 0.12];
+            NSInteger nearest =
+                [self drawnTabDragNearestForCenterX:projected];
+            [self diagLog:@"FG DRAWN tab-drag end sel=%ld nearest=%ld",
+                (long)self.tabBarController.selectedIndex,
+                (long)nearest];
+            // Select through the exact tap path (switch, or
+            // reselect-to-top); settling flag stops the tap
+            // handler settling twice. Then spring home.
+            self.drawnTabDragSettling = YES;
+            [self drawnTabButtonTapped:
+                self.drawnTabButtons[(NSUInteger)nearest]];
+            [self drawnTabDragSettleToIndex:nearest];
+            break;
+        }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed: {
+            if (!self.drawnTabDragLifted) return;
+            [self diagLog:@"FG DRAWN tab-drag cancel sel=%ld",
+                (long)self.tabBarController.selectedIndex];
+            NSInteger sel = self.tabBarController ?
+                self.tabBarController.selectedIndex : 0;
+            [self drawnTabDragSettleToIndex:sel];
+            [self drawnRefreshTabSelection];
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+/// Drawn tab button: switch tab (property assignment, same
+/// mechanism as the Safari side buttons), show expanded, and
+/// re-anchor on the new tab. Reselect returns the page to
+/// the top like native (user report 2026-12-14: expanded,
+/// tapping the selected tab did nothing): pop to root when
+/// a navigation stack is actually pushed, otherwise scroll
+/// the current tab's main scroll view to its top (animated,
+/// top = -adjustedContentInset.top). Momentum-only
+/// suppression (same as capsule tap) keeps the new tab's
+/// restored offset, the animated scroll-to-top, or any
+/// inertia already in motion from instantly re-collapsing
+/// it; an actively sliding finger may still collapse it.
+- (void)drawnTabButtonTapped:(UIButton *)sender {
+    self.drawnTabPressToken++;
+    if (![self drawnActionsAllowed]) return;
+    NSInteger index = sender.tag - 2000;
+    // v1.31: a quick tap lifted the pill on touch-down; spring
+    // it to the tapped tab's rest rect (the pan-ended path
+    // pre-sets settling and settles itself). Without a lift,
+    // drawnRefreshTabSelection slides the pill as in v1.30.
+    if (self.drawnTabDragLifted && !self.drawnTabDragSettling) {
+        [self drawnTabDragSettleToIndex:index];
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (index < 0 || index >= 3) return;
+    NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
+    [self diagLog:@"FG DRAWN tab-switch %ld->%ld %@",
+        (long)tabs.selectedIndex, (long)index, names[(NSUInteger)index]];
+    if (tabs.selectedIndex == index) {
+        UIViewController *vc = tabs.selectedViewController;
+        UINavigationController *nav =
+            [vc isKindOfClass:[UINavigationController class]]
+                ? (UINavigationController *)vc
+                : vc.navigationController;
+        if (nav && nav.viewControllers.count > 1) {
+            // Pushed stack: native re-tap pops to root first.
+            // The tick's navigation-identity change re-anchors
+            // and preserves the (expanded) state.
+            [self diagLog:@"FG DRAWN reselect pop-to-root sel=%ld depth=%ld",
+                (long)index, (long)nav.viewControllers.count];
+            [nav popToRootViewControllerAnimated:YES];
+            [self drawnRefreshTabSelection];
+            [self drawnSetCollapsed:NO animated:YES
+                            trigger:@"reselect"
+                             offset:self.drawnLastOffset];
+            return;
+        }
+        UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+        if (!scroll) {
+            [self diagLog:@"FG DRAWN reselect-top no-scroll sel=%ld",
+                (long)index];
+            [self drawnSetCollapsed:NO animated:YES
+                            trigger:@"reselect-top"
+                             offset:self.drawnLastOffset];
+            return;
+        }
+        CGFloat topOffset = -scroll.adjustedContentInset.top;
+        CGFloat fromOffset = scroll.contentOffset.y;
+        if (index == 1 && self.exploreTopSearchEnabled &&
+            fromOffset <= topOffset + 1) {
+            // v1.35 test: already at Explore top — pop search.
+            [self diagLog:@"FG DRAWN reselect-top at-top search=1 offY=%.0f",
+                fromOffset];
+            [self focusExploreSearchField:@"drawn-tab"];
+            return;
+        }
+        self.drawnLastSelected = index;
+        self.drawnScrollView = scroll;
+        self.drawnAnchorOffset = topOffset;
+        self.drawnLastOffset = fromOffset;
+        [self drawnRefreshTabSelection];
+        // Suppression armed at the starting offset: the
+        // animated scroll up (finger off) must not collapse
+        // the bar on the way (the normal anchor rule would,
+        // measured from the top anchor); a finger grab +
+        // drag down still collapses from the catch point.
+        [self drawnArmCollapseSuppressionWithTrigger:@"reselect-top"
+                                              scroll:scroll
+                                              offset:fromOffset];
+        [self drawnSetCollapsed:NO animated:YES
+                        trigger:@"reselect-top" offset:fromOffset];
+        [scroll setContentOffset:CGPointMake(scroll.contentOffset.x,
+                                              topOffset)
+                        animated:YES];
+        [self diagLog:@"FG DRAWN reselect-top sel=%ld %@ fromOffY=%.0f topOffY=%.0f insetTop=%.0f",
+            (long)index, names[(NSUInteger)index], fromOffset,
+            topOffset, scroll.adjustedContentInset.top];
+        return;
+    }
+    tabs.selectedIndex = index;
+    self.drawnLastSelected = index;
+    self.drawnScrollView = nil;
+    CGFloat offset = 0;
+    UIScrollView *scroll = nil;
+    [self drawnResolveScrollView:&scroll offset:&offset
+                    forceCommit:YES changed:NULL stable:NULL];
+    self.drawnAnchorOffset = offset;
+    self.drawnLastOffset = offset;
+    [self drawnRefreshTabSelection];
+    [self drawnArmCollapseSuppressionWithTrigger:@"tab-switch"
+                                          scroll:scroll offset:offset];
+    [self drawnSetCollapsed:NO animated:YES
+                    trigger:@"tab-switch" offset:offset];
+}
+
+/// Metadata sync for both drawn players. Same source
+/// (MPNowPlayingInfoCenter), same stale-rate guard, same
+/// optimistic grace, same swipe slide (on the visible player)
+/// as refreshNowPlaying. Called on entry, every heartbeat, and
+/// after actions.
+- (void)refreshDrawnNowPlaying {
+    if (!self.drawnHost) return;
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    // v1.33 test (lyrics toggle): resolved song text (toggle
+    // OFF) or raw Now Playing text (toggle ON) — see
+    // resolveBarMetadataFromInfo:.
+    NSString *title = nil;
+    NSString *artist = nil;
+    NSString *album = nil;
+    [self resolveBarMetadataFromInfo:info title:&title artist:&artist album:&album];
+    if (title.length == 0) title = @"未在播放";
+    NSString *subtitle = [self barSubtitleForDisplayTitle:title artist:artist album:album];
+    // v1.33 test (lyrics smooth): same song-identity rule as the
+    // Safari capsule — lyric lines swap only the title text, no
+    // crossfade/slide/spinner, subtitle marquee uninterrupted.
+    NSString *songTitle = nil;
+    NSString *songIdentity = [self barSongIdentityForInfo:info
+                                             displayTitle:title
+                                                   artist:artist
+                                                    album:album
+                                                songTitle:&songTitle];
+    BOOL trackChanged = songIdentity.length > 0 &&
+        self.lastBarSongIdentity.length > 0 &&
+        ![songIdentity isEqualToString:self.lastBarSongIdentity];
+    if (songIdentity.length > 0) self.lastBarSongIdentity = songIdentity;
+    [self noteBarDisplayTitle:title songIdentity:songIdentity];
+    BOOL slide = NO;
+    BOOL slideLeft = self.slideNext;
+    if (self.slidePending) {
+        if (trackChanged) {
+            slide = YES;
+            self.slidePending = NO;
+            self.slidePendingSince = nil;
+        } else {
+            NSTimeInterval waited = self.slidePendingSince ?
+                [[NSDate date] timeIntervalSinceDate:self.slidePendingSince] : 0;
+            if (waited > kSlidePendingTimeout) {
+                self.slidePending = NO;
+                self.slidePendingSince = nil;
+                [self diagLog:@"FG DRAWN slide timeout (no new title in %.1fs)", waited];
+            }
+        }
+    }
+    self.lastTrackTitle = songTitle.length > 0 ? songTitle : title;
+
+    void (^applyText)(void) = ^{
+        self.drawnExpandedTitle.text = title;
+        self.drawnExpandedSubtitle.text = subtitle;
+        self.drawnPillTitle.text = title;
+        self.drawnPillSubtitle.text = subtitle;
+    };
+
+    UIView *visibleContent = self.drawnCollapsed ? self.drawnPillContent
+                                                  : self.drawnExpandedContent;
+    if (slide && visibleContent) {
+        UIView *snap = [visibleContent snapshotViewAfterScreenUpdates:NO];
+        if (snap) {
+            snap.frame = visibleContent.frame;
+            [visibleContent.superview addSubview:snap];
+            applyText();
+            CGFloat w = visibleContent.bounds.size.width;
+            CGFloat dir = slideLeft ? 1.0 : -1.0;
+            visibleContent.transform = CGAffineTransformMakeTranslation(dir * w, 0);
+            visibleContent.alpha = 0;
+            [UIView animateWithDuration:0.3 delay:0
+                                options:UIViewAnimationOptionCurveEaseInOut
+                             animations:^{
+                snap.transform = CGAffineTransformMakeTranslation(-dir * w, 0);
+                snap.alpha = 0;
+                visibleContent.transform = CGAffineTransformIdentity;
+                visibleContent.alpha = 1;
+            } completion:^(BOOL finished) {
+                [snap removeFromSuperview];
+            }];
+        } else {
+            applyText();
+        }
+    } else if (trackChanged && visibleContent) {
+        applyText();
+        visibleContent.alpha = 0;
+        [UIView animateWithDuration:0.2 animations:^{
+            visibleContent.alpha = 1;
+        }];
+    } else {
+        applyText();
+    }
+
+    // v1.33 test (lyrics smooth): covers are per-song (see the
+    // Safari capsule) — set once per song per surface, so lyric
+    // lines do not flicker the artwork.
+    MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
+    if (![songIdentity isEqualToString:self.lastDrawnCoverIdentity ?: @""] ||
+        (artwork && !self.drawnExpandedCover.image)) {
+        UIImage *image = artwork ? [artwork imageWithSize:CGSizeMake(60, 60)] : nil;
+        if (image || !artwork) {
+            self.drawnExpandedCover.image = image;
+            self.drawnPillCover.image = image;
+            self.lastDrawnCoverIdentity = songIdentity;
+        }
+    }
+
+    NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];
+    BOOL ratePlaying = rate && [rate doubleValue] > 0.0;
+    NSString *rawTitle = ((NSString *)info[MPMediaItemPropertyTitle]).length > 0
+        ? (songTitle.length > 0 ? songTitle : title) : nil;
+    BOOL hasRealTitle = rawTitle.length > 0;
+    // v1.33: rate is only trusted after a real-playback write
+    // (elapsed advancing in writes); Coda's restore write says
+    // rate 1.0 for a paused track, and read-side elapsed is
+    // extrapolated from that rate, so neither proves playback.
+    BOOL playing = ratePlaying && hasRealTitle &&
+        self.seenRealPlaybackWrite;
+    // v1.33 test (lyrics smooth): spinner identity is the song,
+    // so a lyric line never re-enters loading.
+    NSString *identity = rawTitle.length > 0 ? songIdentity : nil;
+    [self notePlaybackSyncRatePlaying:ratePlaying
+                              playing:playing
+                              elapsed:info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
+                         titleChanged:trackChanged
+                             identity:identity];
+}
+
 
 #pragma mark - Notifications
 
@@ -7273,6 +15167,44 @@ static void collectAccessibleElementsInView(UIView *view,
         dispatch_async(dispatch_get_main_queue(), ^{ [self defaultsDidChange:note]; });
         return;
     }
+    // v2.2: NSUserDefaultsDidChangeNotification
+    // fires for EVERY defaults write, including the widget
+    // bridge publishing playback info into the shared suite
+    // ~2x/sec while playing. Sampled stacks proved each fire
+    // ran applyCurrentStyle -> applySafariStyle -> full-tree
+    // locateAccessory sweeps (~50ms, hitch50 twice a second
+    // while scrolling). Snapshot only the plugin's own
+    // settings (standard defaults + widget suite settings);
+    // unrelated bridge/host writes leave the snapshot
+    // unchanged and return immediately. A real settings
+    // change still applies exactly as before. The suite
+    // defaults object is cached once and read raw (no
+    // registerDefaults per fire), so the check itself stays
+    // cheap. First fire has no snapshot and applies once.
+    static NSDictionary *lastSettingsSnapshot = nil;
+    static NSUserDefaults *widgetSuiteDefaults = nil;
+    if (!widgetSuiteDefaults) {
+        widgetSuiteDefaults =
+            [[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()];
+    }
+    NSUserDefaults *std = [NSUserDefaults standardUserDefaults];
+    NSDictionary *snapshot = @{
+        kStyleDefaultsKey: [std objectForKey:kStyleDefaultsKey] ?: [NSNull null],
+        kDiagLogEnabledDefaultsKey: [std objectForKey:kDiagLogEnabledDefaultsKey] ?: [NSNull null],
+        kBarLyricsEnabledDefaultsKey: [std objectForKey:kBarLyricsEnabledDefaultsKey] ?: [NSNull null],
+        kAutoPlayModeDefaultsKey: [std objectForKey:kAutoPlayModeDefaultsKey] ?: [NSNull null],
+        kAutoPlayOnLaunchDefaultsKey: [std objectForKey:kAutoPlayOnLaunchDefaultsKey] ?: [NSNull null],
+        kExploreTopSearchDefaultsKey: [std objectForKey:kExploreTopSearchDefaultsKey] ?: [NSNull null],
+        @"widgetBackgroundMode": [widgetSuiteDefaults objectForKey:@"widgetBackgroundMode"] ?: [NSNull null],
+        @"widgetSpinMode": [widgetSuiteDefaults objectForKey:@"widgetSpinMode"] ?: [NSNull null],
+        @"widgetLyricsEnabled": [widgetSuiteDefaults objectForKey:@"widgetLyricsEnabled"] ?: [NSNull null],
+        @"widgetLogEnabled": [widgetSuiteDefaults objectForKey:@"widgetLogEnabled"] ?: [NSNull null],
+    };
+    if (lastSettingsSnapshot &&
+        [snapshot isEqualToDictionary:lastSettingsSnapshot]) {
+        return;
+    }
+    lastSettingsSnapshot = snapshot;
     [self applyCurrentStyle];
 }
 
@@ -7329,6 +15261,14 @@ static void collectAccessibleElementsInView(UIView *view,
     // implementation — this call is NOT recursion at runtime.
     [self codaTweak_viewWillAppear:animated];
     [[CodaTweakManager sharedManager] nowPlayingDismissalWillBeginFromViewController:self];
+    // Page change (push/pop/tab): refresh bar colour
+    // detection immediately, not after freeze+sustain.
+    // A modal appearing itself is skipped by the
+    // manager's modal guard in each burst phase.
+    if (self.presentingViewController == nil) {
+        [[CodaTweakManager sharedManager]
+            appearancePageChangeRefresh:@"will-appear"];
+    }
 }
 
 /// TRACE BUILD: log the presentation, then call the original (which
@@ -7366,6 +15306,10 @@ static void collectAccessibleElementsInView(UIView *view,
     if (old != selectedIndex) {
         [[CodaTweakManager sharedManager] diagLog:@"TRACE tabs selectedIndex %ld->%ld",
             (long)old, (long)selectedIndex];
+        [[CodaTweakManager sharedManager]
+            cancelDismissalShrinkForInteraction:@"tab-switch"];
+        [[CodaTweakManager sharedManager]
+            appearancePageChangeRefresh:@"tab-switch"];
     }
 }
 
@@ -7437,6 +15381,41 @@ static void CodaInstallSelectedIndexSwizzle(void) {
     });
 }
 
+/// v1.33 test (lyrics toggle): observe every Now Playing write
+/// so the true song metadata is cached at track start, before
+/// 0.1.8's lock-screen lyric lines overwrite title/artist.
+/// Observation only — the info dict is passed through untouched,
+/// so the lock screen keeps showing lyrics either way.
+@interface MPNowPlayingInfoCenter (CodaTweakLyrics)
+- (void)codaTweak_setNowPlayingInfo:(NSDictionary *)info;
+@end
+
+// v2.2: coalesced Now Playing forwarding reverted.
+// Sampling proved the scroll hitch was defaultsDidChange sweeping
+// the accessory tree (round8 snapshot gate), not the system
+// setter (origNowPlaying ~0), so every write forwards as before
+// and lock-screen progress/lyrics carry no low-frequency risk.
+@implementation MPNowPlayingInfoCenter (CodaTweakLyrics)
+- (void)codaTweak_setNowPlayingInfo:(NSDictionary *)info {
+    [[CodaTweakManager sharedManager] noteNowPlayingInfoWrite:info];
+    // After the exchange this selector holds the ORIGINAL setter.
+    [self codaTweak_setNowPlayingInfo:info];
+}
+@end
+
+static void CodaInstallNowPlayingInfoSwizzle(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [MPNowPlayingInfoCenter class];
+        Method orig = class_getInstanceMethod(cls, @selector(setNowPlayingInfo:));
+        Method replacement = class_getInstanceMethod(cls, @selector(codaTweak_setNowPlayingInfo:));
+        if (orig && replacement) {
+            method_exchangeImplementations(orig, replacement);
+        }
+    });
+}
+
+
 #pragma mark - Constructor (entry point)
 
 __attribute__((constructor)) static void CodaTweakInit(void) {
@@ -7448,6 +15427,10 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         // playback still works) in builds other than build 15.
         if (![manager checkTargetApp]) return;
         manager.enabled = YES;
+        // v1.33 test (lyrics toggle): hook Now Playing writes
+        // now, synchronously at load, so the first track-start
+        // write is seen and cached.
+        CodaInstallNowPlayingInfoSwizzle();
         manager.directPlaybackAvailable = [manager checkDirectPlayback];
 
         // v1.27 crash fix #2 — crash breadcrumbs: the in-memory log
@@ -7508,9 +15491,12 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
             // TRACE BUILD: start the trace now if the diagnostic
             // log was already ON (it persists across launches);
             // otherwise traceStart runs when the switch is flipped.
-            if (manager.diagLogEnabled) [manager traceStart];
+            if (manager.diagLogEnabled) { [manager traceStart]; }
             [manager startInstallRetryTimer];
             [manager installIfNeeded];
+            // Test (autoplay mode): launch entry auto-play
+            // for 首次进入 / 每次打开, once per launch.
+            [manager scheduleAutoPlayForEntry:@"launch"];
             // Poll for the Settings page so its nav bar gets the
             // "x插件" entry button (v3) — backup to the swizzle.
             [manager startSettingsEntryTimer];
