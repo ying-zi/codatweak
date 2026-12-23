@@ -1275,6 +1275,30 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 - (void)handleLyricTap:(UITapGestureRecognizer *)tap {
     if (tap.state != UIGestureRecognizerStateEnded) return;
+    if (self.fullLyrics &&
+        [tap.view isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *full = (UIScrollView *)tap.view;
+        // A tap right after scrolling is a scroll stop, not a seek.
+        BOOL justScrolled = full.isDragging || full.isDecelerating ||
+            [NSDate timeIntervalSinceReferenceDate] -
+                self.lastLyricScroll < 0.4;
+        if (justScrolled) return;
+        CGPoint point = [tap locationInView:full];
+        for (NSUInteger i = 0; i < self.hostLyrics.count; i++) {
+            UIView *label = [full viewWithTag:8100 + (NSInteger)i];
+            if (label && CGRectContainsPoint(label.frame, point)) {
+                double time =
+                    [self.hostLyrics[i][@"t"] doubleValue];
+                YZLog(@"lyrics tap seek line=%lu time=%.2f",
+                      (unsigned long)i, time);
+                YZSeekTo(time);
+                self.lastFullIndex = -2;   // recenter on the line
+                [self updateFullLyrics:full];
+                return;
+            }
+        }
+        // Blank area: fall through to cover page.
+    }
     self.fullLyrics = !self.fullLyrics;
     if (self.fullLyrics) self.lastFullIndex = -2;
     [self refreshPlayer];
