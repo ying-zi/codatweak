@@ -306,6 +306,7 @@ static BOOL YZSeekTo(double seconds) {
 + (NSArray<NSDictionary *> *)lyricLines:(id)service;
 + (double)playbackTime:(id)service;
 + (NSInteger)currentTrackID:(id)service;
++ (BOOL)isPlaying:(id)service;
 + (NSArray<NSDictionary *> *)upcomingRows:(id)service;
 + (BOOL)isLiked:(id)account trackID:(NSInteger)trackID;
 + (void)toggleLike:(id)account trackID:(NSInteger)trackID
@@ -417,6 +418,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL swipeEligible;
 @property (nonatomic, assign) BOOL swipeCommitted;
 @property (nonatomic, assign) CGPoint swipeStart;
+@property (nonatomic, assign) BOOL launchSequenceDone;
+@property (nonatomic, assign) NSInteger autoplayAttempts;
 + (instancetype)shared;
 - (void)install;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
@@ -743,6 +746,65 @@ static NSUInteger YZMusicLibraryContext(void) {
     [self layoutBarInWindow:window];
     [self refreshBar];
     if ([self isPlayerOpen]) [self refreshPlayer];
+    [self launchSequenceIfNeeded];
+}
+
+/// Launch behavior: land on the custom player page and start
+/// playback once the host queue/session restore completes.
+/// Runs once per process; waits for the tab UI + active app so
+/// host initialization is not disturbed. Autoplay goes through
+/// PlayerService.togglePlayPause (the host's only play entry;
+/// restored sessions re-resolve inside it) after checking the
+/// host isPlaying state, so an already-playing track is never
+/// paused. Native foreground playback is not subject to
+/// web-style autoplay limits; AVAudioSession is host-managed.
+- (void)launchSequenceIfNeeded {
+    if (self.launchSequenceDone) return;
+    if (UIApplication.sharedApplication.applicationState !=
+        UIApplicationStateActive) return;
+    if (!self.tabs || !self.tabs.view.window) return;
+    self.launchSequenceDone = YES;
+    YZLog(@"launch: main UI ready, opening player + autoplay");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (![self isPlayerOpen] &&
+            !self.tabs.presentedViewController) {
+            [self openPlayer];
+        }
+        [self autoplayAttempt];
+    });
+}
+
+- (void)autoplayAttempt {
+    id svc = YZPlayerService();
+    NSInteger trackID = svc ? [YZBridge currentTrackID:svc] : 0;
+    BOOL hostPlaying = svc && [YZBridge isPlaying:svc];
+    YZLog(@"autoplay attempt %ld track=%ld hostPlaying=%d ratePlaying=%d",
+          (long)self.autoplayAttempts, (long)trackID,
+          hostPlaying, [self isPlaying]);
+    if (hostPlaying || [self isPlaying]) return;   // already playing
+    if (svc && trackID != 0) {
+        YZTogglePlayPause();
+        // Verify shortly after; retry a few times while the
+        // restored stream resolves, then stop (user control).
+        if (++self.autoplayAttempts < 6) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(2.0 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                    [self autoplayAttempt];
+                });
+        }
+        return;
+    }
+    // Queue/session not restored yet: wait and retry.
+    if (++self.autoplayAttempts < 15) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self autoplayAttempt];
+        });
+    } else {
+        YZLog(@"autoplay: gave up, no restored track");
+    }
 }
 
 - (void)hideNativeChrome {
