@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.3";
+static NSString *const kVersion = @"YingziPlayer v1.4";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -599,18 +599,17 @@ static NSUInteger YZMusicLibraryContext(void) {
     return texts;
 }
 
-/// [prev2, prev, current, next] for the four-line preview,
-/// from host PlayerService.lyrics at the current playback time.
+/// [prev, current, next, next2] for the four-line preview:
+/// the highlighted row is fixed at row 2 (index 1). Before the
+/// first line starts singing, only the bottom two rows show
+/// (first two lines, unhighlighted); once singing starts the
+/// window rolls up so the current line sits in row 2.
 - (NSArray<NSString *> *)previewLines {
     [self refreshHostLyrics];
     NSInteger idx = [self currentLyricIndex:[self playbackTime]];
-    // Before the first line starts, show the first line in the
-    // current row instead of 暂无歌词.
-    NSInteger anchor = MAX(idx, 0);
     NSMutableArray<NSString *> *out = [NSMutableArray array];
-    for (NSInteger offset = -2; offset <= 1; offset++) {
-        NSInteger i = anchor + offset;
-        if (idx < 0) i = offset + 2;   // first line at current row
+    for (NSInteger row = 0; row < 4; row++) {
+        NSInteger i = idx < 0 ? row - 2 : idx + row - 1;
         [out addObject:(i >= 0 && i < (NSInteger)self.hostLyrics.count)
             ? self.hostLyrics[i][@"s"] : @""];
     }
@@ -1068,13 +1067,13 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIView *lyricArea = [[UIView alloc] init];
     lyricArea.tag = 8020;
     [root addSubview:lyricArea];
-    NSArray<NSNumber *> *alphas = @[@0.35, @0.55, @1.0, @0.55];
+    NSArray<NSNumber *> *alphas = @[@0.55, @1.0, @0.55, @0.35];
     for (NSUInteger i = 0; i < 4; i++) {
         UILabel *label = [[UILabel alloc] init];
         label.tag = 8021 + (NSInteger)i;
         label.textColor = [[UIColor whiteColor]
             colorWithAlphaComponent:alphas[i].doubleValue];
-        label.font = i == 2
+        label.font = i == 1
             ? [UIFont systemFontOfSize:25 weight:UIFontWeightBold]
             : [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
         label.numberOfLines = 2;
@@ -1165,6 +1164,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)handleLyricTap:(UITapGestureRecognizer *)tap {
     if (tap.state != UIGestureRecognizerStateEnded) return;
     self.fullLyrics = !self.fullLyrics;
+    if (self.fullLyrics) self.lastFullIndex = -2;
     [self refreshPlayer];
 }
 
@@ -1259,7 +1259,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (i == 2 && text.length == 0) {
             text = self.hostLyrics.count > 0 ? @"" : @"暂无歌词";
         }
-        if (i == 2) {
+        if (i == 1) {
             // Karaoke wipe owns the current row (refreshLyricsOnly);
             // plain text only before the first line / no lyrics.
             NSInteger idx = [self currentLyricIndex:[self playbackTime]];
@@ -1620,7 +1620,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 /// Full-screen lyrics with native parameters (AppleMusicLyricsColumn):
 /// 36pt bold, 25pt row spacing, 28pt horizontal padding, current
-/// row anchored at 36% of the viewport, distance opacity past 0.30 /
+/// row anchored at 50% of the viewport (screen center), distance
 /// future max(0.30, 0.58 - 0.055*d), karaoke wipe on the active row.
 - (void)layoutFullLyrics:(UIScrollView *)full {
     [self refreshHostLyrics];
@@ -1637,7 +1637,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         CGFloat fontSize = 36;
         UIFont *font = [UIFont systemFontOfSize:fontSize
             weight:UIFontWeightBold];
-        CGFloat y = full.bounds.size.height * 0.36;
+        CGFloat y = full.bounds.size.height * 0.62;
         if (self.hostLyrics.count == 0) {
             UILabel *empty = [[UILabel alloc] initWithFrame:
                 CGRectMake(28, y, width - 56, 48)];
@@ -1666,7 +1666,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             y += label.frame.size.height + 25;
         }
         full.contentSize = CGSizeMake(width,
-            y + full.bounds.size.height * 0.64);
+            y + full.bounds.size.height * 0.5);
     }
     [self updateFullLyrics:full];
 }
@@ -1704,15 +1704,30 @@ static NSUInteger YZMusicLibraryContext(void) {
         }
     }
     if (idx != self.lastFullIndex) {
+        NSInteger previousIndex = self.lastFullIndex;
         self.lastFullIndex = idx;
         UILabel *current = [full viewWithTag:8100 + anchor];
         BOOL browsing = full.isDragging || full.isDecelerating ||
             [NSDate timeIntervalSinceReferenceDate] -
                 self.lastLyricScroll < 4;
         if (current && !browsing) {
+            // Anchor at true screen center, not viewport center:
+            // the lyrics viewport starts below the safe area.
+            // Before the first line starts, it rests middle-lower
+            // (~62% of screen) and rolls up into the center anchor
+            // as singing begins; the highlighted line then stays
+            // centered while lyrics scroll upward from the bottom.
+            CGFloat anchorRatio = idx < 0 ? 0.62 : 0.5;
+            CGFloat screenAnchor = full.superview
+                ? full.superview.bounds.size.height * anchorRatio -
+                      full.frame.origin.y
+                : full.bounds.size.height * anchorRatio;
             CGFloat target = MAX(0, CGRectGetMidY(current.frame) -
-                full.bounds.size.height * 0.36);
-            [full setContentOffset:CGPointMake(0, target) animated:YES];
+                screenAnchor);
+            // First positioning (enter page / track change) jumps
+            // straight to center; later line changes animate.
+            [full setContentOffset:CGPointMake(0, target)
+                          animated:previousIndex != -2];
         }
     }
 }
@@ -1735,7 +1750,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         [self updateFullLyrics:[root viewWithTag:8030]];
     } else {
         UIView *lyricArea = [root viewWithTag:8020];
-        UILabel *current = [lyricArea viewWithTag:8023];
+        UILabel *current = [lyricArea viewWithTag:8022];
         NSInteger idx = [self currentLyricIndex:now];
         if (current && idx >= 0 &&
             idx < (NSInteger)self.hostLyrics.count) {
