@@ -38,7 +38,22 @@ jobs:
             -framework MediaPlayer -framework QuartzCore -framework CoreGraphics
           file YingziPlayer.dylib
           otool -L YingziPlayer.dylib
-          strings YingziPlayer.dylib | grep -F 'YingziPlayer v1.1'
+          strings YingziPlayer.dylib | grep -F 'YingziPlayer v1.2'
+          # Load-failure guard (v1.1 dlopen died on flat-namespace
+          # _OBJC_CLASS_$_YZBridge): the bridge class symbol must be
+          # DEFINED in this dylib, and no undefined symbol may be
+          # left for flat-namespace resolution.
+          nm YingziPlayer.dylib | grep -E ' [TtDdSs] _OBJC_CLASS_\$_YZBridge$'
+          if nm -u YingziPlayer.dylib | grep -E 'YZBridge|toggleLike'; then
+            echo 'FAIL: undefined bridge/host symbol left for dyld'; exit 1
+          fi
+          if command -v dyld_info >/dev/null; then
+            dyld_info -bind YingziPlayer.dylib | tee /tmp/binds.txt
+            if grep -i 'flat' /tmp/binds.txt; then
+              echo 'FAIL: flat-namespace bind present'; exit 1
+            fi
+          fi
+          echo 'symbol checks passed'
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
