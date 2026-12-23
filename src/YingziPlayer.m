@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.6";
+static NSString *const kVersion = @"YingziPlayer v1.5.7";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -791,6 +791,9 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL swipeCommitted;
 @property (nonatomic, assign) CGPoint swipeStart;
 @property (nonatomic, assign) BOOL launchSequenceDone;
+// Player was open when the host rotated to landscape (shake-to-
+// rotate Cover Flow): suspended until portrait returns.
+@property (nonatomic, assign) BOOL landscapeSuspendedPlayer;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1167,6 +1170,12 @@ static NSUInteger YZMusicLibraryContext(void) {
         [NSDate date].timeIntervalSince1970 + 5.0;
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES
         block:^(NSTimer *t) { [[YZPlugin shared] tick]; }];
+    // Rotation (incl. host shake-to-rotate) must hand the screen
+    // back to the host landscape UI promptly, not on the 0.5s tick.
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIDeviceOrientationDidChangeNotification
+        object:nil queue:[NSOperationQueue mainQueue]
+        usingBlock:^(NSNotification *n) { [[YZPlugin shared] tick]; }];
     // First frames matter: tick immediately and at 50ms for the
     // first two seconds so the custom bar is in place before the
     // host chrome can flash (previously first tick waited 0.5s).
@@ -1207,9 +1216,29 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.tabs = [self findTabsIn:window.rootViewController];
         if (!self.tabs) return;
     }
+    if ([self isLandscapeWindow:window]) {
+        // Host landscape (Cover Flow + its own chrome bar) lives
+        // in the main window; our full-screen modal player and
+        // window-level bar covered it. Suspend both, remember
+        // the player was open, leave native chrome as-is.
+        if (!self.bar.hidden) self.bar.hidden = YES;
+        if ([self isPlayerOpen]) {
+            self.landscapeSuspendedPlayer = YES;
+            YZLog(@"landscape: suspending custom player + bar");
+            [self dismissPlayerAnimated:NO completion:nil];
+        }
+        return;
+    }
+    if (self.bar.hidden) self.bar.hidden = NO;
     [self hideNativeChrome];
     [self layoutBarInWindow:window];
     [self refreshBar];
+    if (self.landscapeSuspendedPlayer &&
+        !self.tabs.presentedViewController) {
+        self.landscapeSuspendedPlayer = NO;
+        YZLog(@"portrait: restoring custom player");
+        [self openPlayer];
+    }
     if ([self isPlayerOpen]) [self refreshPlayer];
     [self launchSequenceIfNeeded];
 }
@@ -1581,12 +1610,20 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 #pragma mark Player page
 
+- (BOOL)isLandscapeWindow:(UIWindow *)window {
+    if (!window) return NO;
+    // Bounds, not device orientation: host shake-to-rotate flips
+    // the interface geometry even with orientation lock on.
+    return window.bounds.size.width > window.bounds.size.height;
+}
+
 - (BOOL)isPlayerOpen {
     return self.playerVC.presentingViewController != nil &&
            !self.playerVC.isBeingDismissed;
 }
 
 - (void)openPlayer {
+    if ([self isLandscapeWindow:[self hostWindow]]) return;
     if ([self isPlayerOpen] || self.tabs.presentedViewController) return;
     if (!self.playerVC) {
         UIViewController *vc = [[UIViewController alloc] init];
