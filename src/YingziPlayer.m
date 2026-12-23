@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.4.5";
+static NSString *const kVersion = @"YingziPlayer v1.4.6";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -702,6 +702,9 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL likedOptimistic;
 @property (nonatomic, assign) NSInteger likedTrackID;
 @property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, assign) double clockAnchorHost;
+@property (nonatomic, assign) NSTimeInterval clockAnchorWall;
+@property (nonatomic, assign) NSInteger clockAnchorTrack;
 @property (nonatomic, copy) NSString *fullLyricsSig;
 @property (nonatomic, assign) NSInteger lastFullIndex;
 @property (nonatomic, assign) NSTimeInterval lastLyricScroll;
@@ -861,12 +864,37 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// stale snapshot and froze lookup at the song start.
 - (double)playbackTime {
     id svc = YZPlayerService();
-    if (svc) {
-        double t = [YZBridge playbackTime:svc];
-        if (t >= 0) return t;
+    double host = -1;
+    if (svc) host = [YZBridge playbackTime:svc];
+    if (host < 0) {
+        return [self.nowPlayingInfo[
+            MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
     }
-    return [self.nowPlayingInfo[
-        MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
+    // Host clock.progress updates in coarse steps (the karaoke
+    // front jumped character to character). Interpolate between
+    // host updates with wall time so the front moves as a
+    // continuous percentage, resyncing whenever the host value
+    // disagrees with the extrapolation (seek / track change).
+    NSTimeInterval wall = [NSDate timeIntervalSinceReferenceDate];
+    NSInteger track = svc ? [YZBridge currentTrackID:svc] : 0;
+    BOOL playing = [self isPlaying] ||
+        (svc && [YZBridge isPlaying:svc]);
+    double extrapolated = self.clockAnchorHost +
+        (playing ? wall - self.clockAnchorWall : 0);
+    if (self.clockAnchorWall == 0 || track != self.clockAnchorTrack ||
+        fabs(host - extrapolated) > 0.35) {
+        self.clockAnchorHost = host;
+        self.clockAnchorWall = wall;
+        self.clockAnchorTrack = track;
+        return host;
+    }
+    if (!playing) {
+        self.clockAnchorHost = host;
+        self.clockAnchorWall = wall;
+        return host;
+    }
+    // Never run more than 1s ahead of the host value.
+    return MIN(extrapolated, host + 1.0);
 }
 
 - (NSInteger)currentLyricIndex:(double)elapsed {
@@ -974,7 +1002,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (self.displayLink) return;
     self.displayLink = [CADisplayLink displayLinkWithTarget:self
         selector:@selector(displayTick)];
-    self.displayLink.preferredFramesPerSecond = 60;
+    self.displayLink.preferredFrameRateRange =
+        CAFrameRateRangeMake(60, 120, 120);
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop]
         forMode:NSRunLoopCommonModes];
 }
@@ -1568,21 +1597,50 @@ static NSUInteger YZMusicLibraryContext(void) {
     previewCover.clipsToBounds = YES;
     previewCover.layer.cornerRadius = 12;
     [preview addSubview:previewCover];
+    // Preview mirrors the main page pixel for pixel (same cover
+    // frame, title row, action icons, progress line) so the
+    // swipe reads as one fixed page sliding, with no size jump
+    // or centered title flash at commit (v1.4.5 feedback).
+    previewCover.layer.cornerCurve = kCACornerCurveContinuous;
     UILabel *previewTitle = [[UILabel alloc] init];
     previewTitle.tag = 8072;
     previewTitle.textColor = [UIColor whiteColor];
-    previewTitle.font = [UIFont systemFontOfSize:20
-        weight:UIFontWeightBold];
-    previewTitle.textAlignment = NSTextAlignmentCenter;
+    previewTitle.font = [UIFont systemFontOfSize:19
+        weight:UIFontWeightSemibold];
+    previewTitle.numberOfLines = 1;
+    previewTitle.lineBreakMode = NSLineBreakByTruncatingTail;
     [preview addSubview:previewTitle];
     UILabel *previewArtist = [[UILabel alloc] init];
     previewArtist.tag = 8073;
     previewArtist.textColor =
         [[UIColor whiteColor] colorWithAlphaComponent:0.65];
-    previewArtist.font = [UIFont systemFontOfSize:15
-        weight:UIFontWeightMedium];
-    previewArtist.textAlignment = NSTextAlignmentCenter;
+    previewArtist.font = [UIFont systemFontOfSize:14];
+    previewArtist.numberOfLines = 1;
+    previewArtist.lineBreakMode = NSLineBreakByTruncatingTail;
     [preview addSubview:previewArtist];
+    NSArray<NSString *> *previewIcons =
+        @[@"star", @"text.bubble", @"list.bullet"];
+    for (NSUInteger i = 0; i < 3; i++) {
+        UIImageView *icon = [[UIImageView alloc] init];
+        icon.tag = 8077 + (NSInteger)i;
+        icon.contentMode = UIViewContentModeCenter;
+        UIImageSymbolConfiguration *cfg =
+            [UIImageSymbolConfiguration
+                configurationWithPointSize:(i == 0 ? 22 : 20)
+                weight:(i == 0 ? UIImageSymbolWeightRegular
+                               : UIImageSymbolWeightMedium)];
+        icon.image = [[UIImage systemImageNamed:previewIcons[i]]
+            imageByApplyingSymbolConfiguration:cfg];
+        icon.tintColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:(i == 0 ? 1 : 0.65)];
+        [preview addSubview:icon];
+    }
+    UIView *previewLine = [[UIView alloc] init];
+    previewLine.tag = 8080;
+    previewLine.backgroundColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.25];
+    previewLine.layer.cornerRadius = 1.5;
+    [preview addSubview:previewLine];
     [root addSubview:preview];
 
     UIPanGestureRecognizer *swipe = [[UIPanGestureRecognizer alloc]
@@ -1712,7 +1770,15 @@ static NSUInteger YZMusicLibraryContext(void) {
     preview.hidden = row.count == 0;
     if (row.count == 0) return;
     CGFloat width = root.bounds.size.width;
-    CGFloat side = MIN(width - 48, 320);
+    CGFloat height = root.bounds.size.height;
+    CGFloat safeTop = root.safeAreaInsets.top;
+    CGFloat safeBottom = root.window
+        ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
+    CGFloat barTop = height - safeBottom - kBarBottomGap - width * 0.15;
+    CGFloat progressY = barTop - 18;
+    CGFloat titleRowY = progressY - 62;
+    CGFloat side = MIN(width - 48,
+                       MAX(160, titleRowY - safeTop - 190));
     // Whole-page blurred background from the precached cover, so
     // the incoming page never shows a black stage.
     preview.frame = root.bounds;
@@ -1724,7 +1790,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     previewBg.image = [pic isKindOfClass:[NSString class]]
         ? (self.bgCache[pic] ?: self.coverCache[pic]) : nil;
     UIImageView *cover = [preview viewWithTag:8071];
-    cover.frame = CGRectMake((width - side) / 2, 120, side, side);
+    cover.frame = CGRectMake((width - side) / 2, safeTop + 24, side, side);
     cover.image = [pic isKindOfClass:[NSString class]]
         ? self.coverCache[pic] : nil;
     cover.alpha = cover.image ? 1 : 0;
@@ -1758,11 +1824,17 @@ static NSUInteger YZMusicLibraryContext(void) {
         }
     }
     UILabel *title = [preview viewWithTag:8072];
-    title.frame = CGRectMake(24, 120 + side + 24, width - 48, 28);
+    title.frame = CGRectMake(24, titleRowY, width - 48 - 150, 26);
     title.text = row[@"name"];
     UILabel *artist = [preview viewWithTag:8073];
-    artist.frame = CGRectMake(24, 120 + side + 56, width - 48, 22);
+    artist.frame = CGRectMake(24, titleRowY + 27, width - 48 - 150, 20);
     artist.text = row[@"artist"];
+    for (NSUInteger i = 0; i < 3; i++) {
+        [preview viewWithTag:8077 + (NSInteger)i].frame =
+            CGRectMake(width - 24 - 150 + 50 * i, titleRowY, 44, 44);
+    }
+    [preview viewWithTag:8080].frame =
+        CGRectMake(24, progressY + 0.5, width - 48, 3);
 }
 
 - (void)handlePlayerSwipe:(UIPanGestureRecognizer *)pan {
@@ -1874,15 +1946,11 @@ static NSUInteger YZMusicLibraryContext(void) {
             [self applySwipeOffset:0 root:view];
             preview.hidden = YES;
             self.swipeDirection = 0;
+            // Preview layout is pixel-identical to the main page,
+            // so swapping preview -> main at offset 0 is invisible.
+            // The old 70pt settle-in re-entry made the whole page
+            // flash/jump after every commit (v1.4.5 feedback).
             [self refreshPlayer];
-            // New page settles in from the entry edge.
-            [self applySwipeOffset:-direction * 70 root:view];
-            [UIView animateWithDuration:0.32 delay:0
-                usingSpringWithDamping:0.9 initialSpringVelocity:0
-                options:UIViewAnimationOptionCurveEaseOut
-                animations:^{
-                    [self applySwipeOffset:0 root:view];
-                } completion:nil];
         }];
 }
 
