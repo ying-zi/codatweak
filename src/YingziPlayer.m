@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.11";
+static NSString *const kVersion = @"YingziPlayer v1.5.12";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -1365,7 +1365,29 @@ static NSUInteger YZMusicLibraryContext(void) {
         }
         return;
     }
-    if (self.bar.hidden) self.bar.hidden = NO;
+    // Host modal/sheet (settings etc.) presented: hide our bar
+    // so it does not cover the sheet's bottom. Our own player
+    // (and sheets it presents) keeps the bar. Generic presented-
+    // chain check, not tied to any specific host page.
+    BOOL foreignModal = NO;
+    if (![self isPlayerOpen]) {
+        UIViewController *presented =
+            window.rootViewController.presentedViewController;
+        while (presented) {
+            if (presented != self.playerVC) {
+                foreignModal = YES;
+                break;
+            }
+            presented = presented.presentedViewController;
+        }
+        if (!foreignModal) {
+            presented = self.tabs.presentedViewController;
+            if (presented && presented != self.playerVC) {
+                foreignModal = YES;
+            }
+        }
+    }
+    self.bar.hidden = foreignModal;
     [self hideNativeChrome];
     [self layoutBarInWindow:window];
     [self refreshBar];
