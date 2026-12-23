@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.4.8";
+static NSString *const kVersion = @"YingziPlayer v1.4.9";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -166,7 +166,9 @@ static void YZApplyLyricBlur(UILabel *label, UIImageView *overlay,
         label.alpha = 1;
         return;
     }
-    CGFloat radius = MIN(13.0, 5.0 + (distance - 1) * 2.5);
+    // Middle strength (QQ screenshot): blurred but glyphs still
+    // recognizable; v1.4.5 radius 5+ smeared into a blob.
+    CGFloat radius = MIN(3.6, 2.2 + (distance - 1) * 1.2);
     NSString *key = [NSString stringWithFormat:@"%@|%ld|%.0fx%.0f",
         label.text ?: @"", (long)distance,
         label.bounds.size.width, label.bounds.size.height];
@@ -2073,7 +2075,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             NSInteger distance = i == 3 ? 2 : 1;
             YZApplyLyricBlur(label,
                 [lyricArea viewWithTag:8025 + (NSInteger)i],
-                distance, i == 3 ? 0.28 : 0.45,
+                distance, i == 3 ? 0.38 : 0.55,
                 NSTextAlignmentLeft, YES);
         }
     }
