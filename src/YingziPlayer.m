@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.19";
+static NSString *const kVersion = @"YingziPlayer v1.5.20";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -915,6 +915,17 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, strong) UIButton *rightButton;
 @property (nonatomic, strong) UIView *capsule;
 @property (nonatomic, strong) UIButton *capsulePlay;
+// Away from the player the capsule widens QQ-simple style:
+// cover disc + title/artist, progress ring around its border.
+// On the player it shrinks back to the single play/pause icon.
+@property (nonatomic, strong) UIView *capsuleInfo;
+@property (nonatomic, strong) UIImageView *capsuleCover;
+@property (nonatomic, strong) UILabel *capsuleTitle;
+@property (nonatomic, strong) UILabel *capsuleArtist;
+@property (nonatomic, strong) CAShapeLayer *capsuleRing;
+@property (nonatomic, strong) id capsuleArtwork;
+@property (nonatomic, assign) CGFloat capsuleTargetWidth;
+@property (nonatomic, assign) BOOL capsuleAnimating;
 @property (nonatomic, strong) UIViewController *playerVC;
 @property (nonatomic, assign) BOOL fullLyrics;
 @property (nonatomic, copy) NSString *songTitle;
@@ -1001,6 +1012,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)install;
 - (void)tick;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
+- (void)updateCapsuleRing;
+- (void)layoutCapsuleInfo;
 @end
 
 @implementation YZPlugin
@@ -1397,12 +1410,13 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)displayTick {
-    if (![self isPlayerOpen]) {
-        [self.displayLink invalidate];
-        self.displayLink = nil;
-        return;
+    if ([self isPlayerOpen]) {
+        [self refreshLyricsOnly];
+    } else if (self.bar && !self.bar.hidden) {
+        // Ring progress around the wide capsule, smooth at
+        // display rate; one strokeEnd write per frame.
+        [self updateCapsuleRing];
     }
-    [self refreshLyricsOnly];
 }
 
 #pragma mark Install / tick
@@ -1430,7 +1444,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             plugin.clockAnchorWall = 0;
             [plugin.displayLink invalidate];
             plugin.displayLink = nil;
-            if ([plugin isPlayerOpen]) [plugin startDisplayLink];
+            [plugin startDisplayLink];
             YZLog(@"foreground: lyric clock re-anchored");
             [plugin tick];
         }];
@@ -1521,6 +1535,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         }
     }
     self.bar.hidden = foreignModal;
+    [self startDisplayLink];
     [self hideNativeChrome];
     [self layoutBarInWindow:window];
     [self refreshBar];
@@ -1820,6 +1835,42 @@ static NSUInteger YZMusicLibraryContext(void) {
         initWithTarget:self action:@selector(handleCapsulePan:)];
     [capsule addGestureRecognizer:pan];
 
+    UIView *info = [[UIView alloc] init];
+    info.userInteractionEnabled = NO;
+    info.alpha = 0;
+    [capsule addSubview:info];
+    self.capsuleInfo = info;
+    UIImageView *cover = [[UIImageView alloc] init];
+    cover.contentMode = UIViewContentModeScaleAspectFill;
+    cover.clipsToBounds = YES;
+    cover.backgroundColor = [UIColor colorWithWhite:0.65 alpha:1];
+    [info addSubview:cover];
+    self.capsuleCover = cover;
+    UILabel *title = [[UILabel alloc] init];
+    title.font = [UIFont systemFontOfSize:15
+        weight:UIFontWeightSemibold];
+    title.textColor = [UIColor colorWithWhite:0.12 alpha:0.95];
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
+    [info addSubview:title];
+    self.capsuleTitle = title;
+    UILabel *artist = [[UILabel alloc] init];
+    artist.font = [UIFont systemFontOfSize:12
+        weight:UIFontWeightRegular];
+    artist.textColor = [UIColor colorWithWhite:0.12 alpha:0.55];
+    artist.lineBreakMode = NSLineBreakByTruncatingTail;
+    [info addSubview:artist];
+    self.capsuleArtist = artist;
+    CAShapeLayer *ring = [CAShapeLayer layer];
+    ring.fillColor = [UIColor clearColor].CGColor;
+    ring.strokeColor =
+        [UIColor colorWithRed:0.10 green:0.78 blue:0.62 alpha:1].CGColor;
+    ring.lineWidth = 2.5;
+    ring.lineCap = kCALineCapRound;
+    ring.strokeEnd = 0;
+    ring.opacity = 0;
+    [capsule.layer addSublayer:ring];
+    self.capsuleRing = ring;
+
     self.bar = bar;
 }
 
@@ -1834,7 +1885,11 @@ static NSUInteger YZMusicLibraryContext(void) {
     // QQ simple proportions: circles 15% of width, capsule 36%,
     // side margins 7%, large gaps, bar lifted above safe area.
     CGFloat diameter = width * 0.15;
-    CGFloat capsuleWidth = width * 0.36;
+    // Player: narrow 36% play/pause capsule (QQ proportions).
+    // Other pages: widen to 54% for cover + title/artist;
+    // gaps to the side circles shrink to ~2.5% like QQ simple.
+    CGFloat capsuleWidth = width *
+        ([self isPlayerOpen] ? 0.36 : 0.54);
     CGFloat margin = width * 0.07;
     CGFloat barY = height - YZBarBottomWhitespace(safeBottom) - diameter;
     self.bar.frame = CGRectMake(0, barY, width, diameter);
@@ -1853,10 +1908,94 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (button.imageView) [button bringSubviewToFront:button.imageView];
     }
     CGFloat capsuleX = (width - capsuleWidth) / 2;
-    self.capsule.frame = CGRectMake(capsuleX, 0, capsuleWidth, diameter);
-    [self layoutGlassDisc:self.capsule radius:diameter / 2];
-    self.capsulePlay.frame = self.capsule.bounds;
+    CGRect capsuleFrame =
+        CGRectMake(capsuleX, 0, capsuleWidth, diameter);
+    BOOL widthChanged =
+        fabs(self.capsuleTargetWidth - capsuleWidth) > 1;
+    BOOL firstLayout = self.capsuleTargetWidth == 0;
+    self.capsuleTargetWidth = capsuleWidth;
+    void (^applyCapsule)(void) = ^{
+        self.capsule.frame = capsuleFrame;
+        [self layoutGlassDisc:self.capsule radius:diameter / 2];
+        self.capsulePlay.frame = self.capsule.bounds;
+        [self layoutCapsuleInfo];
+    };
+    if (widthChanged && !firstLayout) {
+        // Info/ring are laid out at final bounds; fade them out
+        // during the width morph so text/ring don't overflow the
+        // still-expanding capsule, fade back on completion.
+        self.capsuleAnimating = YES;
+        self.capsuleInfo.alpha = 0;
+        self.capsuleRing.opacity = 0;
+        [UIView animateWithDuration:0.28 delay:0
+            options:UIViewAnimationOptionCurveEaseInOut |
+                UIViewAnimationOptionBeginFromCurrentState
+            animations:applyCapsule completion:^(BOOL done) {
+                self.capsuleAnimating = NO;
+                [self refreshBar];
+            }];
+    } else if (!CGRectEqualToRect(self.capsule.frame, capsuleFrame)) {
+        applyCapsule();
+    }
     [self.capsule bringSubviewToFront:self.capsulePlay];
+}
+
+
+/// Cover disc + title/artist inside the wide capsule; frames
+/// follow the capsule bounds so the width animation carries them.
+- (void)layoutCapsuleInfo {
+    CGRect b = self.capsule.bounds;
+    self.capsuleInfo.frame = b;
+    CGFloat coverSide = b.size.height - 12;
+    self.capsuleCover.frame =
+        CGRectMake(6, 6, coverSide, coverSide);
+    self.capsuleCover.layer.cornerRadius = coverSide / 2;
+    CGFloat textX = 6 + coverSide + 10;
+    CGFloat textWidth = MAX(0, b.size.width - textX - 14);
+    CGFloat midY = b.size.height / 2;
+    self.capsuleTitle.frame =
+        CGRectMake(textX, midY - 21, textWidth, 20);
+    self.capsuleArtist.frame =
+        CGRectMake(textX, midY + 1, textWidth, 16);
+    // Ring path: capsule perimeter starting top-centre,
+    // clockwise, so progress sweeps like QQ simple's border.
+    CGFloat inset = 1.25;
+    CGRect r = CGRectInset(b, inset, inset);
+    CGFloat radius = r.size.height / 2;
+    CGFloat cx = CGRectGetMidX(r);
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    [path moveToPoint:CGPointMake(cx, CGRectGetMinY(r))];
+    [path addLineToPoint:
+        CGPointMake(CGRectGetMaxX(r) - radius, CGRectGetMinY(r))];
+    [path addArcWithCenter:CGPointMake(
+            CGRectGetMaxX(r) - radius, CGRectGetMidY(r))
+        radius:radius startAngle:-M_PI_2 endAngle:M_PI_2
+        clockwise:YES];
+    [path addLineToPoint:
+        CGPointMake(CGRectGetMinX(r) + radius, CGRectGetMaxY(r))];
+    [path addArcWithCenter:CGPointMake(
+            CGRectGetMinX(r) + radius, CGRectGetMidY(r))
+        radius:radius startAngle:M_PI_2 endAngle:M_PI_2 * 3
+        clockwise:YES];
+    [path closePath];
+    self.capsuleRing.path = path.CGPath;
+    self.capsuleRing.frame = b;
+}
+
+/// Progress fraction -> ring stroke. Cheap enough per frame.
+- (void)updateCapsuleRing {
+    if (!self.capsuleRing || self.capsuleRing.opacity == 0) return;
+    double duration = self.songDuration;
+    if (duration <= 0) {
+        duration = [self.nowPlayingInfo[
+            MPMediaItemPropertyPlaybackDuration] doubleValue];
+    }
+    double fraction = duration > 0
+        ? MAX(0, MIN(1, [self playbackTime] / duration)) : 0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.capsuleRing.strokeEnd = fraction;
+    [CATransaction commit];
 }
 
 - (NSDictionary *)nowPlayingInfo {
@@ -1870,17 +2009,60 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)refreshBar {
-    UIImageSymbolConfiguration *config =
-        [UIImageSymbolConfiguration configurationWithPointSize:22
-            weight:UIImageSymbolWeightSemibold];
-    [self.capsulePlay setImage:
-        [[UIImage systemImageNamed:
-            [self isPlaying] ? @"pause.fill" : @"play.fill"]
-            imageByApplyingSymbolConfiguration:config]
-        forState:UIControlStateNormal];
+    BOOL playerOpen = [self isPlayerOpen];
+    if (playerOpen) {
+        UIImageSymbolConfiguration *config =
+            [UIImageSymbolConfiguration configurationWithPointSize:22
+                weight:UIImageSymbolWeightSemibold];
+        [self.capsulePlay setImage:
+            [[UIImage systemImageNamed:
+                [self isPlaying] ? @"pause.fill" : @"play.fill"]
+                imageByApplyingSymbolConfiguration:config]
+            forState:UIControlStateNormal];
+    } else {
+        // Wide capsule: cover + title/artist, tap still opens
+        // the player; no play icon competing with the text.
+        [self.capsulePlay setImage:nil
+            forState:UIControlStateNormal];
+        NSDictionary *info = self.nowPlayingInfo;
+        NSString *title = self.songTitle.length
+            ? self.songTitle : info[MPMediaItemPropertyTitle];
+        NSString *artist = self.songArtist.length
+            ? self.songArtist : info[MPMediaItemPropertyArtist];
+        if (![self.capsuleTitle.text isEqualToString:title ?: @""]) {
+            self.capsuleTitle.text = title ?: @"";
+        }
+        if (![self.capsuleArtist.text isEqualToString:artist ?: @""]) {
+            self.capsuleArtist.text = artist ?: @"";
+        }
+        id artwork = info[MPMediaItemPropertyArtwork];
+        if (artwork && artwork != self.capsuleArtwork) {
+            self.capsuleArtwork = artwork;
+            self.capsuleCover.image =
+                [(MPMediaItemArtwork *)artwork
+                    imageWithSize:CGSizeMake(120, 120)];
+        }
+    }
+    if (self.capsuleAnimating) {
+        NSInteger selected = self.tabs.selectedIndex;
+        self.leftButton.alpha = 1;
+        self.rightButton.alpha = 1;
+        [self.leftButton viewWithTag:7002].alpha =
+            (!playerOpen && selected == 0) ? 0.35 : 0;
+        [self.rightButton viewWithTag:7002].alpha =
+            (!playerOpen && selected == 2) ? 0.35 : 0;
+        return;
+    }
+    CGFloat infoAlpha = playerOpen ? 0 : 1;
+    if (fabs(self.capsuleInfo.alpha - infoAlpha) > 0.01) {
+        [UIView animateWithDuration:0.2 animations:^{
+            self.capsuleInfo.alpha = infoAlpha;
+        }];
+    }
+    self.capsuleRing.opacity = playerOpen ? 0 : 1;
+    if (!playerOpen) [self updateCapsuleRing];
 
     NSInteger selected = self.tabs.selectedIndex;
-    BOOL playerOpen = [self isPlayerOpen];
     BOOL leftSelected = !playerOpen && selected == 0;
     BOOL rightSelected = !playerOpen && selected == 2;
     // Disc opacity never changes with selection (whole-button
