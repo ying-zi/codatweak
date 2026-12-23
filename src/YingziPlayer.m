@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.15";
+static NSString *const kVersion = @"YingziPlayer v1.5.16";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -2226,7 +2226,13 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     self.fullLyrics = !self.fullLyrics;
     if (self.fullLyrics) self.lastFullIndex = -2;
-    [self refreshPlayer];
+    // 180ms crossfade between cover page and full lyrics,
+    // no hard cut (v1.5.16 feedback).
+    [UIView transitionWithView:self.playerVC.view duration:0.18
+        options:UIViewAnimationOptionTransitionCrossDissolve |
+                UIViewAnimationOptionAllowUserInteraction
+        animations:^{ [self refreshPlayer]; }
+        completion:nil];
 }
 
 - (void)hideLyricScrub {
