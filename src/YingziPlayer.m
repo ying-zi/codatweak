@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.1";
+static NSString *const kVersion = @"YingziPlayer v1.5.2";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -710,6 +710,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, copy) NSString *fullLyricsSig;
 @property (nonatomic, assign) NSInteger lastFullIndex;
 @property (nonatomic, assign) NSTimeInterval lastLyricScroll;
+@property (nonatomic, assign) NSInteger scrubIndex;
+@property (nonatomic, assign) NSTimeInterval scrubHideAt;
 @property (nonatomic, assign) BOOL swipeEligible;
 @property (nonatomic, assign) BOOL swipeCommitted;
 @property (nonatomic, assign) CGPoint swipeStart;
@@ -1509,6 +1511,41 @@ static NSUInteger YZMusicLibraryContext(void) {
         initWithTarget:self action:@selector(handleLyricTap:)];
     [full addGestureRecognizer:blankTap];
 
+    // Lyric scrub overlay (QQ/Kuwo style): while dragging full
+    // lyrics, a play button + dashed line at screen center mark
+    // the aligned line; tapping the button seeks to that line,
+    // tapping anywhere else returns to the cover page.
+    UIView *scrub = [[UIView alloc] init];
+    scrub.tag = 8090;
+    scrub.hidden = YES;
+    scrub.userInteractionEnabled = YES;
+    CAShapeLayer *dash = [CAShapeLayer layer];
+    dash.name = @"yzDash";
+    dash.strokeColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.7].CGColor;
+    dash.lineWidth = 1;
+    dash.lineDashPattern = @[@5, @5];
+    [scrub.layer addSublayer:dash];
+    UIButton *scrubPlay = [UIButton buttonWithType:UIButtonTypeSystem];
+    scrubPlay.tag = 8091;
+    UIImageSymbolConfiguration *playCfg =
+        [UIImageSymbolConfiguration configurationWithPointSize:17
+            weight:UIImageSymbolWeightSemibold];
+    [scrubPlay setImage:[[UIImage systemImageNamed:@"play.fill"]
+        imageByApplyingSymbolConfiguration:playCfg]
+        forState:UIControlStateNormal];
+    scrubPlay.tintColor = [UIColor whiteColor];
+    scrubPlay.backgroundColor =
+        [[UIColor blackColor] colorWithAlphaComponent:0.35];
+    scrubPlay.layer.cornerRadius = 20;
+    scrubPlay.layer.borderWidth = 1;
+    scrubPlay.layer.borderColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.7].CGColor;
+    [scrubPlay addTarget:self action:@selector(handleScrubPlayTap)
+        forControlEvents:UIControlEventTouchUpInside];
+    [scrub addSubview:scrubPlay];
+    [root addSubview:scrub];
+
     UILabel *title = [[UILabel alloc] init];
     title.tag = 8040;
     title.textColor = [UIColor whiteColor];
@@ -1664,30 +1701,84 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (self.fullLyrics &&
         [tap.view isKindOfClass:[UIScrollView class]]) {
         UIScrollView *full = (UIScrollView *)tap.view;
-        // A tap right after scrolling is a scroll stop, not a seek.
-        BOOL justScrolled = full.isDragging || full.isDecelerating ||
-            [NSDate timeIntervalSinceReferenceDate] -
-                self.lastLyricScroll < 0.4;
-        if (justScrolled) return;
-        CGPoint point = [tap locationInView:full];
-        for (NSUInteger i = 0; i < self.hostLyrics.count; i++) {
-            UIView *label = [full viewWithTag:8100 + (NSInteger)i];
-            if (label && CGRectContainsPoint(label.frame, point)) {
-                double time =
-                    [self.hostLyrics[i][@"t"] doubleValue];
-                YZLog(@"lyrics tap seek line=%lu time=%.2f",
-                      (unsigned long)i, time);
-                YZSeekTo(time);
-                self.lastFullIndex = -2;   // recenter on the line
-                [self updateFullLyrics:full];
-                return;
-            }
-        }
-        // Blank area: fall through to cover page.
+        if (full.isDragging) return;
+        // Any tap outside the scrub play button returns to the
+        // cover page (no tap-line-to-seek anymore).
+        [self hideLyricScrub];
     }
     self.fullLyrics = !self.fullLyrics;
     if (self.fullLyrics) self.lastFullIndex = -2;
     [self refreshPlayer];
+}
+
+- (void)hideLyricScrub {
+    UIView *scrub = [self.playerVC.view viewWithTag:8090];
+    scrub.hidden = YES;
+    self.scrubHideAt = 0;
+}
+
+- (void)handleScrubPlayTap {
+    if (self.scrubIndex < 0 ||
+        self.scrubIndex >= (NSInteger)self.hostLyrics.count) return;
+    double time = [self.hostLyrics[self.scrubIndex][@"t"] doubleValue];
+    YZLog(@"lyrics scrub seek line=%ld time=%.2f",
+          (long)self.scrubIndex, time);
+    YZSeekTo(time);
+    [self hideLyricScrub];
+    self.lastFullIndex = -2;   // recenter on the line
+    self.lastLyricScroll = 0;
+    [self updateFullLyrics:[self.playerVC.view viewWithTag:8030]];
+}
+
+/// Position/show the scrub overlay for the line nearest the
+/// screen-center anchor; called while dragging and per frame
+/// until the hide deadline (3s after scrolling stops).
+- (void)updateLyricScrub:(UIScrollView *)full {
+    UIView *root = self.playerVC.view;
+    UIView *scrub = [root viewWithTag:8090];
+    if (!scrub || !self.fullLyrics || full.hidden ||
+        self.hostLyrics.count == 0) {
+        scrub.hidden = YES;
+        return;
+    }
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    BOOL active = full.isDragging || full.isDecelerating ||
+        (self.scrubHideAt > 0 && now < self.scrubHideAt);
+    if (!active) {
+        scrub.hidden = YES;
+        return;
+    }
+    // Overlay is only a 44pt strip at screen center so it never
+    // blocks lyric scrolling/taps elsewhere.
+    CGFloat screenCenter = root.bounds.size.height * 0.5;
+    scrub.frame = CGRectMake(0, screenCenter - 22,
+                             root.bounds.size.width, 44);
+    CGFloat centerY = 22;
+    CGFloat contentCenter = full.contentOffset.y +
+        (screenCenter - full.frame.origin.y);
+    NSInteger best = 0;
+    CGFloat bestDist = CGFLOAT_MAX;
+    for (NSUInteger i = 0; i < self.hostLyrics.count; i++) {
+        UIView *label = [full viewWithTag:8100 + (NSInteger)i];
+        if (!label) continue;
+        CGFloat dist = fabs(CGRectGetMidY(label.frame) - contentCenter);
+        if (dist < bestDist) { bestDist = dist; best = (NSInteger)i; }
+    }
+    self.scrubIndex = best;
+    for (CALayer *layer in scrub.layer.sublayers) {
+        if ([layer.name isEqualToString:@"yzDash"]) {
+            CAShapeLayer *dash = (CAShapeLayer *)layer;
+            UIBezierPath *path = [UIBezierPath bezierPath];
+            [path moveToPoint:CGPointMake(64, centerY)];
+            [path addLineToPoint:
+                CGPointMake(scrub.bounds.size.width - 24, centerY)];
+            dash.path = path.CGPath;
+        }
+    }
+    [scrub viewWithTag:8091].frame =
+        CGRectMake(16, centerY - 20, 40, 40);
+    scrub.hidden = NO;
+    [root bringSubviewToFront:scrub];
 }
 
 /// Follow-finger vertical swipe (short-video feel): the whole
@@ -2492,6 +2583,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 - (void)updateFullLyrics:(UIScrollView *)full {
     if (full.hidden) return;
+    [self updateLyricScrub:full];
     double now = [self playbackTime];
     NSInteger idx = [self currentLyricIndex:now];
     NSInteger anchor = MAX(idx, 0);
@@ -2561,10 +2653,27 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
     self.lastLyricScroll = [NSDate timeIntervalSinceReferenceDate];
+    self.scrubHideAt = 0;
+    [self updateLyricScrub:(UIScrollView *)scrollView];
+}
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView.isDragging || scrollView.isDecelerating) {
+        self.lastLyricScroll = [NSDate timeIntervalSinceReferenceDate];
+        [self updateLyricScrub:(UIScrollView *)scrollView];
+    }
 }
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView
                   willDecelerate:(BOOL)decelerate {
     self.lastLyricScroll = [NSDate timeIntervalSinceReferenceDate];
+    if (!decelerate) {
+        // Keep button/dashed line 3s after stopping (QQ behavior).
+        self.scrubHideAt =
+            [NSDate timeIntervalSinceReferenceDate] + 3;
+    }
+}
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
+    self.lastLyricScroll = [NSDate timeIntervalSinceReferenceDate];
+    self.scrubHideAt = [NSDate timeIntervalSinceReferenceDate] + 3;
 }
 
 /// Light per-frame refresh: preview karaoke, full-lyric wipe and
