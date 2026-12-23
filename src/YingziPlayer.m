@@ -228,6 +228,7 @@ static UIImage *YZBlurredBackgroundImage(UIImage *cover) {
         _sweep = -1;
         self.contentMode = UIViewContentModeRedraw;
         self.backgroundColor = [UIColor clearColor];
+        self.clipsToBounds = NO;
     }
     return self;
 }
@@ -310,9 +311,9 @@ static UIImage *YZBlurredBackgroundImage(UIImage *cover) {
         // and clipping there left the dim layer's top edge showing
         // as a shadow above the bright layer.
         CGRect clip = CGRectMake(usedRect.origin.x + origin.x,
-            fragRect.origin.y + origin.y - 4,
+            fragRect.origin.y + origin.y - 8,
             MAX(0, clipRight - usedRect.origin.x),
-            fragRect.size.height + 8);
+            fragRect.size.height + 16);
         if (clip.size.width > 0) {
             [clips addObject:[NSValue valueWithCGRect:clip]];
         }
