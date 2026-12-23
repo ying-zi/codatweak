@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.1";
+static NSString *const kVersion = @"YingziPlayer v1.2";
 static const CGFloat kBarHeight = 56;
 static const CGFloat kSideDiameter = 56;
 
@@ -260,7 +260,8 @@ static BOOL YZSeekTo(double seconds) {
 + (NSInteger)currentTrackID:(id)service;
 + (NSArray<NSDictionary *> *)upcomingRows:(id)service;
 + (BOOL)isLiked:(id)account trackID:(NSInteger)trackID;
-+ (void)toggleLike:(id)account trackID:(NSInteger)trackID;
++ (void)toggleLike:(id)account trackID:(NSInteger)trackID
+         fnPointer:(NSUInteger)fnPointer;
 + (NSArray<NSDictionary *> *)playlistRows:(id)account;
 + (void)addToPlaylistWithTrackID:(NSInteger)trackID
                       playlistID:(NSInteger)playlistID
@@ -1163,7 +1164,8 @@ static id YZAccountStore(void) {
         if (account && trackID != 0 && gToggleLikeSym) {
             self.likedTrackID = trackID;
             self.likedOptimistic = !self.likedOptimistic;
-            [YZBridge toggleLike:account trackID:trackID];
+            [YZBridge toggleLike:account trackID:trackID
+                       fnPointer:(NSUInteger)gToggleLikeSym];
             [self refreshFavoriteButton];
         }
     }];
