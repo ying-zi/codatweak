@@ -1724,8 +1724,20 @@ __asm__(
     "  blr x16\n"
     "  ldp x20, x30, [sp], #16\n"
     "  ret\n"
+    ".globl _CodaSwiftCallSeek\n"
+    ".private_extern _CodaSwiftCallSeek\n"
+    "_CodaSwiftCallSeek:\n"          // x0 = fn, x1 = self, d0 = seconds
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n"
+    "  mov x20, x1\n"
+    "  mov x0, #0\n"                 // nil completion closure (fn)
+    "  mov x1, #0\n"                 // nil completion closure (ctx)
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n"
+    "  ret\n"
 );
 extern void CodaSwiftCallVoid(uintptr_t fn, id self);
+extern void CodaSwiftCallSeek(uintptr_t fn, id self, double seconds);
 extern void CodaSwiftCallBool(uintptr_t fn, id self, BOOL arg);
 /// TRACE BUILD: same shuffle, but returns the callee's Bool (x0 is
 /// left untouched by the restore). Used ONLY to READ the
@@ -1774,6 +1786,47 @@ static void CodaPlayerCallBool(uintptr_t runtimeAddr, id svc, BOOL arg) {
     if (!svc || runtimeAddr == 0) return;
     if (!CodaIsValidPlayerService(svc)) return;
     CodaSwiftCallBool(runtimeAddr, svc, arg);
+}
+
+/// custom QQ-style player: PlayerService.seek(to:completion:)
+/// resolved by symbol shape (prefix + "4seek2to"), validated like
+/// the other direct calls. NO when unresolved/unverified — the
+/// thin progress bar then stays display-only rather than risking
+/// a wrong-address call.
+static BOOL CodaSeekPlayerService(double seconds) {
+    static uintptr_t seekAddr = 0;
+    static BOOL seekResolved = NO;
+    if (!seekResolved) {
+        seekResolved = YES;
+        const struct nlist_64 *symbols = NULL;
+        const char *strings = NULL;
+        uint32_t count = 0, strsize = 0;
+        uintptr_t slide = 0;
+        if (CodaMainBinarySymtab(&symbols, &strings, &count,
+                                 &strsize, &slide)) {
+            const char *prefix = "_$s8CodaCore13PlayerServiceC";
+            size_t prefixLen = strlen(prefix);
+            for (uint32_t i = 0; i < count; i++) {
+                const struct nlist_64 *nl = &symbols[i];
+                if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+                if (nl->n_value == 0 || nl->n_sect == 0) continue;
+                const char *symName = strings + nl->n_un.n_strx;
+                if (strncmp(symName, prefix, prefixLen) != 0) continue;
+                if (strstr(symName, "4seek2to") == NULL) continue;
+                if (strstr(symName, "acfU") != NULL) continue;
+                uintptr_t addr = (uintptr_t)nl->n_value + slide;
+                if (!CodaAddressIsInTextSegment(addr)) continue;
+                seekAddr = addr;
+                break;
+            }
+        }
+    }
+    if (seekAddr == 0) return NO;
+    if (!CodaResolvePlayerAddresses()) return NO;
+    id svc = CodaPlayerServiceInstance();
+    if (!svc || !CodaIsValidPlayerService(svc)) return NO;
+    CodaSwiftCallSeek(seekAddr, svc, seconds);
+    return YES;
 }
 
 /// TRACE BUILD: read PlayerService.showNowPlaying through the
@@ -2338,6 +2391,13 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, copy) NSString *npCurrentLyricLine;
 @property (nonatomic, copy) NSString *npLyricSongKey;
 @property (nonatomic, strong) NSMutableDictionary *npLyricCache;
+@property (nonatomic, weak) UIView *npQQPanel;
+@property (nonatomic, weak) UILabel *npQQTitleLabel;
+@property (nonatomic, weak) UILabel *npQQArtistLabel;
+@property (nonatomic, weak) UIButton *npQQFavoriteButton;
+@property (nonatomic, weak) UIView *npQQProgressFill;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, id> *npAXElements;
+@property (nonatomic, assign) BOOL npFavoriteLiked;
 @property (nonatomic, weak) UIVisualEffectView *middleCapsule;
 @property (nonatomic, weak) UIView *miniContent;
 @property (nonatomic, weak) UIImageView *coverView;
@@ -6617,6 +6677,7 @@ static void collectAccessibleElementsInView(UIView *view,
             self.npAdjustedController = nil;
         }
         [self.npPreviewView removeFromSuperview];
+        [self.npQQPanel removeFromSuperview];
         for (UIView *mask in self.npMaskViews.allValues) {
             [mask removeFromSuperview];
         }
@@ -6947,6 +7008,24 @@ static void collectAccessibleElementsInView(UIView *view,
             if ([label isEqualToString:@"歌词"]) {
                 self.npLyricsToggleElement = el;
             }
+            if (!self.npAXElements) {
+                self.npAXElements = [NSMutableDictionary dictionary];
+            }
+            self.npAXElements[label] = el;
+            if ([label isEqualToString:@"收藏"] ||
+                [label isEqualToString:@"已收藏"]) {
+                NSString *value = [el respondsToSelector:
+                    @selector(accessibilityValue)]
+                    ? [el accessibilityValue] : nil;
+                UIAccessibilityTraits traits = [el respondsToSelector:
+                    @selector(accessibilityTraits)]
+                    ? [el accessibilityTraits] : 0;
+                self.npFavoriteLiked =
+                    [label isEqualToString:@"已收藏"] ||
+                    (traits & UIAccessibilityTraitSelected) != 0 ||
+                    [value containsString:@"已收藏"] ||
+                    [value containsString:@"已喜欢"];
+            }
             if (([label isEqualToString:@"歌曲评论"] ||
                  [label isEqualToString:@"待播清单"] ||
                  [label isEqualToString:@"播放队列"]) &&
@@ -7012,19 +7091,78 @@ static void collectAccessibleElementsInView(UIView *view,
     return mask;
 }
 
-/// Layout the QQ-style preview over the transport+volume band and
-/// masks over the remaining hidden controls. Artwork mode: preview
-/// visible (it covers transport+volume), lyrics-button masked.
-/// Full-lyrics mode: preview hidden, transport/volume/lyrics-button
-/// masked individually so lyric text stays readable around them.
+/// Forward a tap to a host control by accessibility label
+/// (收藏 / 歌曲评论 / 待播清单 / 歌词), reusing the host's own
+/// action and state. Returns NO when the element is not exposed.
+- (BOOL)activateNowPlayingControlWithLabel:(NSString *)label {
+    id element = self.npAXElements[label];
+    if (!element && [label isEqualToString:@"待播清单"]) {
+        element = self.npAXElements[@"播放队列"];
+    }
+    BOOL ok = NO;
+    if (element && [element respondsToSelector:@selector(accessibilityActivate)]) {
+        ok = [element accessibilityActivate];
+    }
+    [self diagLog:@"NPADJ forward %@ ok=%d", label, ok];
+    return ok;
+}
+
+- (void)handleQQFavoriteTap:(UIButton *)sender {
+    [self activateNowPlayingControlWithLabel:@"收藏"];
+}
+- (void)handleQQCommentTap:(UIButton *)sender {
+    [self activateNowPlayingControlWithLabel:@"歌曲评论"];
+}
+- (void)handleQQQueueTap:(UIButton *)sender {
+    [self activateNowPlayingControlWithLabel:@"待播清单"];
+}
+
+/// Seek via PlayerService.seek(to:completion:) resolved by symbol
+/// prefix at runtime; validated like the other direct calls.
+/// Swift convention: self in x20, seconds in d0, nil completion
+/// closure in x0/x1 (see CodaSwiftCallSeek trampoline below the
+/// other PlayerService trampolines — declared here via the
+/// seek helper in the bridge section).
+- (void)seekNowPlayingToFraction:(double)fraction {
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+    if (duration <= 0) duration = self.cachedSongDuration;
+    if (duration <= 0) return;
+    double target = MAX(0, MIN(duration, fraction * duration));
+    BOOL ok = CodaSeekPlayerService(target);
+    [self diagLog:@"NPADJ seek frac=%.3f target=%.1f ok=%d",
+        fraction, target, ok];
+}
+
+- (void)handleQQProgressGesture:(UIGestureRecognizer *)gesture {
+    UIView *track = gesture.view;
+    if (!track || track.bounds.size.width <= 0) return;
+    if (gesture.state == UIGestureRecognizerStateEnded ||
+        gesture.state == UIGestureRecognizerStateChanged) {
+        CGFloat x = [gesture locationInView:track].x;
+        double fraction = MAX(0, MIN(1, x / track.bounds.size.width));
+        if (gesture.state == UIGestureRecognizerStateEnded) {
+            [self seekNowPlayingToFraction:fraction];
+        }
+    }
+}
+
+/// QQ简洁版 layout (artwork mode): one plugin panel covers the
+/// host's whole lower stack (metadata / progress / transport /
+/// volume / utility — all hidden underneath), and inside it:
+/// lyric preview lines in the middle area, the title/artist row
+/// sunk to just above the three-button bar with 收藏/评论/播放列表
+/// on its right, and a thin progress bar under that row.
+/// Full-lyrics / comments / queue modes: panel hidden, host page
+/// shows, transport+volume+lyrics-button masked individually.
 - (void)layoutNowPlayingPreviewInView:(UIView *)root {
     [self scanNowPlayingAccessibilityInView:root];
     BOOL artwork = [self nowPlayingShowsArtwork];
+    BOOL qqMode = artwork && !self.npPanelOpen;
     NSDictionary<NSString *, NSValue *> *frames = self.npAXFrames ?: @{};
     CGFloat width = root.bounds.size.width;
     CGFloat height = root.bounds.size.height;
 
-    // Utility row top (comments/queue/lyrics buttons) bounds the band.
     CGFloat utilityMinY = 0;
     for (NSString *label in @[@"歌曲评论", @"待播清单", @"播放队列", @"歌词"]) {
         NSValue *v = frames[label];
@@ -7034,30 +7172,18 @@ static void collectAccessibleElementsInView(UIView *view,
         }
     }
     if (utilityMinY > 0) self.npUtilityMinY = utilityMinY;
-    CGFloat bandBottom = utilityMinY > 0 ? utilityMinY - 10 : height - 150;
 
-    // Transport row top bounds the band above.
-    CGFloat transportMinY = 0;
-    for (NSString *label in @[@"上一首", @"下一首", @"播放", @"暂停",
-                              @"随机播放", @"循环模式"]) {
-        NSValue *v = frames[label];
-        if (v) {
-            CGFloat y = CGRectGetMinY(v.CGRectValue);
-            if (transportMinY == 0 || y < transportMinY) transportMinY = y;
-        }
-    }
-    CGFloat bandTop = transportMinY > 0 ? transportMinY - 8
-                                        : bandBottom - 150;
-    if (bandBottom - bandTop < 70) bandTop = bandBottom - 150;
-
-    // Preview container.
-    UIView *preview = self.npPreviewView;
-    if (!preview) {
+    // Build the QQ panel once.
+    UIView *panel = self.npQQPanel;
+    if (!panel) {
         UIVisualEffectView *blur = [[UIVisualEffectView alloc]
             initWithEffect:[UIBlurEffect effectWithStyle:
                 UIBlurEffectStyleSystemUltraThinMaterialDark]];
-        blur.layer.cornerRadius = 16;
-        blur.layer.masksToBounds = YES;
+        UIView *content = blur.contentView;
+
+        UIView *lyricArea = [[UIView alloc] init];
+        lyricArea.tag = 9300;
+        [content addSubview:lyricArea];
         NSMutableArray<UILabel *> *labels = [NSMutableArray array];
         NSArray<NSNumber *> *alphas = @[@0.35, @0.55, @1.0, @0.55];
         for (NSUInteger i = 0; i < 4; i++) {
@@ -7065,49 +7191,171 @@ static void collectAccessibleElementsInView(UIView *view,
             label.textColor = [[UIColor whiteColor]
                 colorWithAlphaComponent:alphas[i].doubleValue];
             label.font = i == 2
-                ? [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold]
+                ? [UIFont systemFontOfSize:21 weight:UIFontWeightSemibold]
                 : [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
             label.numberOfLines = 1;
             label.lineBreakMode = NSLineBreakByTruncatingTail;
-            [blur.contentView addSubview:label];
+            [lyricArea addSubview:label];
             [labels addObject:label];
         }
         self.npPreviewLabels = labels;
-        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        UITapGestureRecognizer *lyricTap = [[UITapGestureRecognizer alloc]
             initWithTarget:self action:@selector(handleLyricPreviewTap:)];
-        [blur addGestureRecognizer:tap];
-        preview = blur;
-        self.npPreviewView = preview;
+        [lyricArea addGestureRecognizer:lyricTap];
+
+        UILabel *title = [[UILabel alloc] init];
+        title.textColor = [UIColor whiteColor];
+        title.font = [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
+        title.numberOfLines = 1;
+        title.lineBreakMode = NSLineBreakByTruncatingTail;
+        [content addSubview:title];
+        self.npQQTitleLabel = title;
+
+        UILabel *artist = [[UILabel alloc] init];
+        artist.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.65];
+        artist.font = [UIFont systemFontOfSize:14 weight:UIFontWeightRegular];
+        artist.numberOfLines = 1;
+        artist.lineBreakMode = NSLineBreakByTruncatingTail;
+        [content addSubview:artist];
+        self.npQQArtistLabel = artist;
+
+        NSArray<NSString *> *icons = @[@"heart", @"text.bubble", @"list.bullet"];
+        NSArray<NSString *> *actions = @[@"handleQQFavoriteTap:",
+            @"handleQQCommentTap:", @"handleQQQueueTap:"];
+        for (NSUInteger i = 0; i < icons.count; i++) {
+            UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+            UIImageSymbolConfiguration *config =
+                [UIImageSymbolConfiguration configurationWithPointSize:21
+                    weight:UIImageSymbolWeightRegular];
+            [button setImage:[[UIImage systemImageNamed:icons[i]]
+                imageByApplyingSymbolConfiguration:config]
+                forState:UIControlStateNormal];
+            button.tintColor = [UIColor whiteColor];
+            button.tag = 9100 + (NSInteger)i;
+            [button addTarget:self action:NSSelectorFromString(actions[i])
+                forControlEvents:UIControlEventTouchUpInside];
+            [content addSubview:button];
+            if (i == 0) self.npQQFavoriteButton = button;
+        }
+
+        // 24pt-tall transparent hit area, 3pt visual line centred.
+        UIView *track = [[UIView alloc] init];
+        track.backgroundColor = [UIColor clearColor];
+        [content addSubview:track];
+        track.tag = 9200;
+        UIView *line = [[UIView alloc] init];
+        line.backgroundColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:0.25];
+        line.layer.cornerRadius = 1.5;
+        line.tag = 9201;
+        line.userInteractionEnabled = NO;
+        [track addSubview:line];
+        UIView *fill = [[UIView alloc] init];
+        fill.backgroundColor = [UIColor whiteColor];
+        fill.layer.cornerRadius = 1.5;
+        [line addSubview:fill];
+        self.npQQProgressFill = fill;
+        UITapGestureRecognizer *seekTap = [[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleQQProgressGesture:)];
+        [track addGestureRecognizer:seekTap];
+        UIPanGestureRecognizer *seekPan = [[UIPanGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleQQProgressGesture:)];
+        [track addGestureRecognizer:seekPan];
+
+        panel = blur;
+        self.npQQPanel = panel;
     }
-    if (preview.superview != root) [root addSubview:preview];
-    preview.frame = CGRectMake(20, bandTop, MAX(0, width - 40),
-                               MAX(0, bandBottom - bandTop));
-    preview.hidden = !artwork || self.npPanelOpen;
-    if (artwork && !self.npPanelOpen) {
-        [root bringSubviewToFront:preview];
+    if (panel.superview != root) [root addSubview:panel];
+    panel.hidden = !qqMode;
+
+    if (qqMode) {
+        // Panel covers the host lower stack: from just under the
+        // cover (utility row minus the ~330pt control stack) down
+        // to just above the resident three-button bar.
+        CGFloat safeBottom = root.window.safeAreaInsets.bottom;
+        CGFloat gap = MAX(safeBottom + kBarBottomGap, kBarBottomMin);
+        CGFloat barTop = height - gap - kBarHeight;
+        CGFloat panelBottom = barTop - 6;
+        CGFloat panelTop = utilityMinY > 0 ? utilityMinY - 332
+                                           : panelBottom - 380;
+        panelTop = MAX(120, panelTop);
+        panel.frame = CGRectMake(0, panelTop, width, panelBottom - panelTop);
+        [root bringSubviewToFront:panel];
+
+        CGFloat panelHeight = panel.bounds.size.height;
+        // Title row sunk to the bottom, thin progress under it.
+        CGFloat progressY = panelHeight - 16;
+        CGFloat titleRowY = progressY - 58;
+        CGFloat buttonsWidth = 3 * 48;
+        self.npQQTitleLabel.frame = CGRectMake(24, titleRowY,
+            MAX(0, width - 24 - buttonsWidth - 8), 26);
+        self.npQQArtistLabel.frame = CGRectMake(24, titleRowY + 27,
+            MAX(0, width - 24 - buttonsWidth - 8), 20);
+        NSString *songTitle = self.cachedSongTitle ?: @"";
+        if (![self.npQQTitleLabel.text isEqualToString:songTitle]) {
+            self.npQQTitleLabel.text = songTitle;
+        }
+        NSString *songArtist = self.cachedSongArtist ?: @"";
+        if (![self.npQQArtistLabel.text isEqualToString:songArtist]) {
+            self.npQQArtistLabel.text = songArtist;
+        }
+        for (NSUInteger i = 0; i < 3; i++) {
+            UIButton *button = [panel viewWithTag:9100 + (NSInteger)i];
+            button.frame = CGRectMake(width - buttonsWidth + i * 48 - 12,
+                titleRowY + 2, 48, 48);
+        }
+        // Favorite state sync (heart filled + accent when liked).
+        UIImageSymbolConfiguration *favConfig =
+            [UIImageSymbolConfiguration configurationWithPointSize:21
+                weight:UIImageSymbolWeightRegular];
+        [self.npQQFavoriteButton setImage:
+            [[UIImage systemImageNamed:
+                self.npFavoriteLiked ? @"heart.fill" : @"heart"]
+                imageByApplyingSymbolConfiguration:favConfig]
+            forState:UIControlStateNormal];
+        self.npQQFavoriteButton.tintColor = self.npFavoriteLiked
+            ? [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1]
+            : [UIColor whiteColor];
+
+        UIView *track = [panel viewWithTag:9200];
+        track.frame = CGRectMake(24, progressY - 10, width - 48, 24);
+        UIView *line = [panel viewWithTag:9201];
+        line.frame = CGRectMake(0, 10.5, width - 48, 3);
+        NSDictionary *info =
+            [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+        double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+        if (duration <= 0) duration = self.cachedSongDuration;
+        double elapsed = [info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
+            doubleValue];
+        double fraction = duration > 0
+            ? MAX(0, MIN(1, elapsed / duration)) : 0;
+        self.npQQProgressFill.frame = CGRectMake(0, 0,
+            track.bounds.size.width * fraction, 3);
+
+        // Lyric preview fills the middle area above the title row.
+        UIView *lyricArea = [panel viewWithTag:9300];
+        lyricArea.frame = CGRectMake(0, 0, width, titleRowY);
         NSArray<NSString *> *lines = [self lyricPreviewLines];
-        CGFloat labelHeight = preview.bounds.size.height / 4.0;
+        CGFloat lyricsHeight = MAX(0, titleRowY - 12);
+        CGFloat labelHeight = lyricsHeight / 4.0;
         for (NSUInteger i = 0; i < self.npPreviewLabels.count; i++) {
             UILabel *label = self.npPreviewLabels[i];
-            label.frame = CGRectMake(16, labelHeight * i,
-                preview.bounds.size.width - 32, labelHeight);
+            label.frame = CGRectMake(24, 6 + labelHeight * i,
+                width - 48, labelHeight);
+            label.textAlignment = NSTextAlignmentLeft;
+            label.contentMode = UIViewContentModeCenter;
             NSString *text = i < lines.count ? lines[i] : @"";
             if (![label.text isEqualToString:text]) label.text = text;
         }
-        if (lines.count == 0 || [lines[2] length] == 0) {
-            // No lyric data yet (lock-screen lyrics off in host, or
-            // instrumental): keep the band covered but blank rather
-            // than showing the transport buttons again.
-            self.npPreviewLabels[2].text = @"";
-        }
     }
 
-    // Masks: lyrics utility button always; transport buttons only
-    // in full-lyrics mode (preview covers them in artwork mode).
-    NSMutableSet<NSString *> *wanted = [NSMutableSet setWithObject:@"歌词"];
-    if (!artwork) {
-        [wanted addObjectsFromArray:@[@"上一首", @"下一首", @"播放",
-            @"暂停", @"随机播放", @"循环模式"]];
+    // Masks outside QQ mode: lyrics utility button always (device /
+    // more live in the covered stack or metadata row), transport
+    // buttons in full-lyrics/panel modes.
+    NSMutableSet<NSString *> *wanted = [NSMutableSet set];
+    if (!qqMode) {
+        [wanted addObjectsFromArray:@[@"歌词", @"上一首", @"下一首",
+            @"播放", @"暂停", @"随机播放", @"循环模式"]];
     }
     for (NSString *label in wanted) {
         NSValue *v = frames[label];
