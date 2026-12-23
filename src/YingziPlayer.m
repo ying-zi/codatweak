@@ -308,6 +308,7 @@ static BOOL YZSeekTo(double seconds) {
 + (NSInteger)currentTrackID:(id)service;
 + (BOOL)isPlaying:(id)service;
 + (NSArray<NSDictionary *> *)upcomingRows:(id)service;
++ (NSArray<NSDictionary *> *)neighborRows:(id)service;
 + (BOOL)isLiked:(id)account trackID:(NSInteger)trackID;
 + (void)toggleLike:(id)account trackID:(NSInteger)trackID
          fnPointer:(NSUInteger)fnPointer;
@@ -420,6 +421,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) CGPoint swipeStart;
 @property (nonatomic, assign) BOOL launchSequenceDone;
 @property (nonatomic, assign) NSInteger autoplayAttempts;
+@property (nonatomic, assign) NSInteger swipeDirection;
+@property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
 + (instancetype)shared;
 - (void)install;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
@@ -1225,6 +1228,33 @@ static NSUInteger YZMusicLibraryContext(void) {
         [root addSubview:button];
     }
 
+    UIView *preview = [[UIView alloc] init];
+    preview.tag = 8070;
+    preview.hidden = YES;
+    preview.backgroundColor = [UIColor blackColor];
+    UIImageView *previewCover = [[UIImageView alloc] init];
+    previewCover.tag = 8071;
+    previewCover.contentMode = UIViewContentModeScaleAspectFill;
+    previewCover.clipsToBounds = YES;
+    previewCover.layer.cornerRadius = 12;
+    [preview addSubview:previewCover];
+    UILabel *previewTitle = [[UILabel alloc] init];
+    previewTitle.tag = 8072;
+    previewTitle.textColor = [UIColor whiteColor];
+    previewTitle.font = [UIFont systemFontOfSize:20
+        weight:UIFontWeightBold];
+    previewTitle.textAlignment = NSTextAlignmentCenter;
+    [preview addSubview:previewTitle];
+    UILabel *previewArtist = [[UILabel alloc] init];
+    previewArtist.tag = 8073;
+    previewArtist.textColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.65];
+    previewArtist.font = [UIFont systemFontOfSize:15
+        weight:UIFontWeightMedium];
+    previewArtist.textAlignment = NSTextAlignmentCenter;
+    [preview addSubview:previewArtist];
+    [root addSubview:preview];
+
     UIPanGestureRecognizer *swipe = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(handlePlayerSwipe:)];
     swipe.cancelsTouchesInView = NO;
@@ -1238,34 +1268,151 @@ static NSUInteger YZMusicLibraryContext(void) {
     [self refreshPlayer];
 }
 
-/// Whole-page vertical swipe changes track. Never closes the page.
+/// Follow-finger vertical swipe (short-video feel): the whole
+/// page tracks the finger, the neighboring track preview slides
+/// in from the opposite edge, release past threshold flings the
+/// page out and changes track, otherwise it springs back.
+- (NSArray<UIView *> *)pageContentViews:(UIView *)root {
+    NSMutableArray<UIView *> *views = [NSMutableArray array];
+    for (NSNumber *tag in @[@8010, @8020, @8040, @8041, @8050,
+                            @8060, @8061, @8062]) {
+        UIView *v = [root viewWithTag:tag.integerValue];
+        if (v) [views addObject:v];
+    }
+    return views;
+}
+
+- (void)applySwipeOffset:(CGFloat)dy root:(UIView *)root {
+    for (UIView *v in [self pageContentViews:root]) {
+        v.transform = CGAffineTransformMakeTranslation(0, dy);
+    }
+    UIView *bg = [root viewWithTag:8000];
+    bg.transform = CGAffineTransformMakeTranslation(0, dy * 0.25);
+    UIView *preview = [root viewWithTag:8070];
+    CGFloat height = root.bounds.size.height;
+    CGFloat width = root.bounds.size.width;
+    preview.frame = CGRectMake(0, dy < 0 ? height + dy : -height + dy,
+                               width, height);
+}
+
+- (void)prepareSwipePreview:(NSInteger)direction root:(UIView *)root {
+    // direction: -1 = next (swipe up), +1 = previous (swipe down)
+    if (self.swipeDirection == direction) return;
+    self.swipeDirection = direction;
+    UIView *preview = [root viewWithTag:8070];
+    NSDictionary *row = self.swipeNeighbors.count == 2
+        ? self.swipeNeighbors[direction < 0 ? 1 : 0] : nil;
+    preview.hidden = row.count == 0;
+    if (row.count == 0) return;
+    CGFloat width = root.bounds.size.width;
+    CGFloat side = MIN(width - 48, 320);
+    UIImageView *cover = [preview viewWithTag:8071];
+    cover.frame = CGRectMake((width - side) / 2, 120, side, side);
+    cover.image = nil;
+    NSString *pic = row[@"pic"];
+    if ([pic isKindOfClass:[NSString class]] && pic.length) {
+        NSURL *url = [NSURL URLWithString:pic];
+        if (url) {
+            [[[NSURLSession sharedSession] dataTaskWithURL:url
+                completionHandler:^(NSData *data, NSURLResponse *r,
+                                    NSError *e) {
+                if (!data) return;
+                UIImage *image = [UIImage imageWithData:data];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self.swipeDirection == direction) {
+                        cover.image = image;
+                    }
+                });
+            }] resume];
+        }
+    }
+    UILabel *title = [preview viewWithTag:8072];
+    title.frame = CGRectMake(24, 120 + side + 24, width - 48, 28);
+    title.text = row[@"name"];
+    UILabel *artist = [preview viewWithTag:8073];
+    artist.frame = CGRectMake(24, 120 + side + 56, width - 48, 22);
+    artist.text = row[@"artist"];
+}
+
 - (void)handlePlayerSwipe:(UIPanGestureRecognizer *)pan {
     if (self.fullLyrics) return;   // lyrics scroll wins
     UIView *view = pan.view;
+    CGFloat height = view.bounds.size.height;
     if (pan.state == UIGestureRecognizerStateBegan) {
         CGPoint start = [pan locationInView:view];
         self.swipeStart = start;
         self.swipeCommitted = NO;
+        self.swipeDirection = 0;
         // Bottom band (title/progress/bar) keeps its touches.
-        self.swipeEligible =
-            start.y < view.bounds.size.height - 170;
+        self.swipeEligible = start.y < height - 170;
+        if (self.swipeEligible) {
+            id svc = YZPlayerService();
+            self.swipeNeighbors = svc
+                ? [YZBridge neighborRows:svc] : nil;
+        }
         return;
     }
     if (!self.swipeEligible || self.swipeCommitted) return;
-    if (pan.state == UIGestureRecognizerStateChanged ||
-        pan.state == UIGestureRecognizerStateEnded) {
-        CGPoint now = [pan locationInView:view];
-        CGFloat dy = now.y - self.swipeStart.y;
-        CGFloat dx = now.x - self.swipeStart.x;
-        if (fabs(dy) > 64 && fabs(dy) > fabs(dx) * 1.5) {
-            self.swipeCommitted = YES;
-            UIImpactFeedbackGenerator *gen =
-                [[UIImpactFeedbackGenerator alloc]
-                    initWithStyle:UIImpactFeedbackStyleLight];
-            [gen impactOccurred];
-            if (dy < 0) YZNextTrack(); else YZPreviousTrack();
-        }
+    CGPoint now = [pan locationInView:view];
+    CGFloat dy = now.y - self.swipeStart.y;
+    CGFloat dx = now.x - self.swipeStart.x;
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        if (fabs(dy) < fabs(dx) * 1.2 && fabs(dy) < 24) return;
+        NSInteger direction = dy < 0 ? -1 : 1;
+        [self prepareSwipePreview:direction root:view];
+        // Resistance when there is no neighbor that way.
+        UIView *preview = [view viewWithTag:8070];
+        CGFloat offset = preview.hidden ? dy * 0.3 : dy;
+        [self applySwipeOffset:offset root:view];
+        return;
     }
+    if (pan.state == UIGestureRecognizerStateCancelled ||
+        pan.state == UIGestureRecognizerStateFailed) {
+        [UIView animateWithDuration:0.35 delay:0
+            usingSpringWithDamping:0.85 initialSpringVelocity:0
+            options:UIViewAnimationOptionCurveEaseOut animations:^{
+                [self applySwipeOffset:0 root:view];
+            } completion:nil];
+        return;
+    }
+    if (pan.state != UIGestureRecognizerStateEnded) return;
+    CGFloat velocity = [pan velocityInView:view].y;
+    UIView *preview = [view viewWithTag:8070];
+    BOOL commit = !preview.hidden &&
+        fabs(dy) > fabs(dx) &&
+        (fabs(dy) > 90 || fabs(velocity) > 600);
+    if (!commit) {
+        [UIView animateWithDuration:0.4 delay:0
+            usingSpringWithDamping:0.8
+            initialSpringVelocity:fabs(velocity) / MAX(height, 1)
+            options:UIViewAnimationOptionCurveEaseOut animations:^{
+                [self applySwipeOffset:0 root:view];
+            } completion:nil];
+        return;
+    }
+    self.swipeCommitted = YES;
+    NSInteger direction = dy < 0 ? -1 : 1;
+    UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleLight];
+    [gen impactOccurred];
+    [UIView animateWithDuration:0.28 delay:0
+        options:UIViewAnimationOptionCurveEaseOut animations:^{
+            [self applySwipeOffset:direction * height root:view];
+        } completion:^(BOOL finished) {
+            if (direction < 0) YZNextTrack(); else YZPreviousTrack();
+            [self applySwipeOffset:0 root:view];
+            preview.hidden = YES;
+            self.swipeDirection = 0;
+            [self refreshPlayer];
+            // New page settles in from the entry edge.
+            [self applySwipeOffset:-direction * 70 root:view];
+            [UIView animateWithDuration:0.32 delay:0
+                usingSpringWithDamping:0.9 initialSpringVelocity:0
+                options:UIViewAnimationOptionCurveEaseOut
+                animations:^{
+                    [self applySwipeOffset:0 root:view];
+                } completion:nil];
+        }];
 }
 
 - (void)handleProgressGesture:(UIGestureRecognizer *)gesture {
