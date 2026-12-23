@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.8";
+static NSString *const kVersion = @"YingziPlayer v1.5.9";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -602,7 +602,8 @@ static uintptr_t YZLookupSymbolShapeLogged(const char *prefix,
 
 #pragma mark - PlayerService bridge
 
-static uintptr_t gSharedStorage, gToggle, gPrevious, gNext, gSeek, gMetadata;
+static uintptr_t gSharedStorage, gToggle, gPrevious, gNext, gSeek, gMetadata,
+    gShowNowPlayingSetter;
 static BOOL gBridgeResolved;
 
 static void YZResolveBridge(void) {
@@ -620,6 +621,8 @@ static void YZResolveBridge(void) {
     gSeek = YZLookupSymbolShapeLogged("_$s8CodaCore13PlayerServiceC",
                                 "4seek2to", "F", "seek");
     gMetadata = YZLookupSymbol("_$s8CodaCore13PlayerServiceCMa");
+    gShowNowPlayingSetter = YZLookupSymbol(
+        "_$s8CodaCore13PlayerServiceC14showNowPlayingSbvs");
 }
 
 static id YZPlayerService(void) {
@@ -643,6 +646,17 @@ static BOOL YZCallVoid(uintptr_t fn) {
     return YES;
 }
 static BOOL YZTogglePlayPause(void) { YZResolveBridge(); return YZCallVoid(gToggle); }
+/// Close the host native player page (showNowPlaying = false).
+/// Swift property setter: value in x0, self in x20 — the same
+/// trampoline advanceToNext(userInitiated:) already uses.
+static BOOL YZCloseNativePlayer(void) {
+    YZResolveBridge();
+    id svc = YZPlayerService();
+    if (!svc || !gShowNowPlayingSetter ||
+        !YZInTextSegment(gShowNowPlayingSetter)) return NO;
+    YZSwiftBool(gShowNowPlayingSetter, svc, NO);
+    return YES;
+}
 static BOOL YZPreviousTrack(void)   { YZResolveBridge(); return YZCallVoid(gPrevious); }
 static BOOL YZNextTrack(void) {
     YZResolveBridge();
@@ -665,6 +679,7 @@ static BOOL YZSeekTo(double seconds) {
 + (NSInteger)currentTrackID:(id)service;
 + (BOOL)isPlaying:(id)service;
 + (NSDictionary *)lyricsLoadState:(id)service;
++ (BOOL)nativePlayerShown:(id)service;
 + (NSArray<NSDictionary *> *)upcomingRows:(id)service;
 + (NSArray<NSDictionary *> *)neighborRows:(id)service;
 + (BOOL)isLiked:(id)account trackID:(NSInteger)trackID;
@@ -800,6 +815,12 @@ static NSUInteger YZMusicLibraryContext(void) {
 // Player was open when the host rotated to landscape (shake-to-
 // rotate Cover Flow): suspended until portrait returns.
 @property (nonatomic, assign) BOOL landscapeSuspendedPlayer;
+// Was in host landscape last tick; on the portrait edge, if the
+// native player page was opened from the landscape chrome bar,
+// close it and open the custom player instead of leaving the
+// native portrait page under our bar.
+@property (nonatomic, assign) BOOL wasLandscape;
+@property (nonatomic, assign) NSTimeInterval portraitRestoreUntil;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1250,6 +1271,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (!self.tabs) return;
     }
     if ([self isLandscapeWindow:window]) {
+        self.wasLandscape = YES;
         // Host landscape (Cover Flow + its own chrome bar) lives
         // in the main window; our full-screen modal player and
         // window-level bar covered it. Suspend both, remember
@@ -1266,11 +1288,50 @@ static NSUInteger YZMusicLibraryContext(void) {
     [self hideNativeChrome];
     [self layoutBarInWindow:window];
     [self refreshBar];
-    if (self.landscapeSuspendedPlayer &&
-        !self.tabs.presentedViewController) {
+    if (self.wasLandscape) {
+        self.wasLandscape = NO;
+        id svc = YZPlayerService();
+        BOOL nativeShown = svc &&
+            [YZBridge nativePlayerShown:svc];
+        if (nativeShown || self.landscapeSuspendedPlayer) {
+            // Returning to portrait with the native player page
+            // up (opened from the landscape chrome bar) or our
+            // player suspended: hand over to the custom player.
+            self.portraitRestoreUntil =
+                [NSDate timeIntervalSinceReferenceDate] + 3.0;
+            YZLog(@"portrait: nativeShown=%d suspended=%d, "
+                  @"restoring custom player",
+                  nativeShown, self.landscapeSuspendedPlayer);
+        }
         self.landscapeSuspendedPlayer = NO;
-        YZLog(@"portrait: restoring custom player");
-        [self openPlayer];
+    }
+    if (self.portraitRestoreUntil > 0) {
+        id svc = YZPlayerService();
+        BOOL nativeShown = svc &&
+            [YZBridge nativePlayerShown:svc];
+        UIViewController *presented = self.tabs.presentedViewController;
+        BOOL foreignPresented = presented &&
+            presented != self.playerVC;
+        if (nativeShown) {
+            YZLog(@"portrait: closing native player setter=%d",
+                  YZCloseNativePlayer());
+        }
+        if (foreignPresented && ![self isPlayerOpen]) {
+            [presented dismissViewControllerAnimated:NO
+                                          completion:nil];
+        }
+        BOOL cleared = !nativeShown && !foreignPresented;
+        BOOL timedOut = [NSDate timeIntervalSinceReferenceDate] >
+            self.portraitRestoreUntil;
+        if (cleared || timedOut) {
+            self.portraitRestoreUntil = 0;
+            if (![self isPlayerOpen] &&
+                !self.tabs.presentedViewController) {
+                YZLog(@"portrait: opening custom player "
+                      @"(cleared=%d timedOut=%d)", cleared, timedOut);
+                [self openPlayer];
+            }
+        }
     }
     if ([self isPlayerOpen]) [self refreshPlayer];
     [self launchSequenceIfNeeded];
