@@ -624,7 +624,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (NSAttributedString *)karaokeTextForLine:(NSDictionary *)line
                                    nextTime:(double)nextTime
                                          at:(double)now
-                                       font:(UIFont *)font {
+                                       font:(UIFont *)font
+                                  alignment:(NSTextAlignment)alignment {
     NSString *text = line[@"s"] ?: @"";
     double start = [line[@"t"] doubleValue];
     double end = nextTime > start ? nextTime : start + 4;
@@ -665,7 +666,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         range:NSMakeRange(0, text.length)];
     NSMutableParagraphStyle *style =
         [[NSMutableParagraphStyle alloc] init];
-    style.alignment = NSTextAlignmentCenter;
+    style.alignment = alignment;
     style.lineBreakMode = NSLineBreakByWordWrapping;
     [out addAttribute:NSParagraphStyleAttributeName value:style
         range:NSMakeRange(0, text.length)];
@@ -1078,6 +1079,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             : [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
         label.numberOfLines = 2;
         label.lineBreakMode = NSLineBreakByWordWrapping;
+        label.textAlignment = NSTextAlignmentLeft;
         [lyricArea addSubview:label];
     }
     UITapGestureRecognizer *lyricTap = [[UITapGestureRecognizer alloc]
@@ -1686,7 +1688,8 @@ static NSUInteger YZMusicLibraryContext(void) {
                 ? [self.hostLyrics[i + 1][@"t"] doubleValue] : 0;
             label.attributedText = [self
                 karaokeTextForLine:self.hostLyrics[i]
-                nextTime:next at:now font:font];
+                nextTime:next at:now font:font
+                alignment:NSTextAlignmentCenter];
             label.alpha = 1;
         } else {
             if (label.attributedText &&
@@ -1760,7 +1763,8 @@ static NSUInteger YZMusicLibraryContext(void) {
                 karaokeTextForLine:self.hostLyrics[idx]
                 nextTime:next at:now
                 font:[UIFont systemFontOfSize:25
-                    weight:UIFontWeightBold]];
+                    weight:UIFontWeightBold]
+                alignment:NSTextAlignmentLeft];
         }
     }
     UIView *track = [root viewWithTag:8050];
