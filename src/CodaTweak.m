@@ -960,6 +960,9 @@ static NSString * const kAutoPlayModeDefaultsKey = @"CodaTweakAutoPlayMode";
 static NSString * const kAutoPlayOnLaunchDefaultsKey = @"CodaTweakAutoPlayOnLaunchEnabled";
 // v1.35 test: 探索页已在顶部时点底部探索弹出搜索输入, default OFF.
 static NSString * const kExploreTopSearchDefaultsKey = @"CodaTweakExploreTopSearchEnabled";
+// custom: intercept the host Now Playing page with the plugin's own
+// QQ-style full-screen player (default ON; OFF restores host page).
+static NSString * const kCustomPlayerDefaultsKey = @"CodaTweakCustomPlayerEnabled";
 /// Crash breadcrumbs (v1.27 crash fix #2, V127_CRASH_ANALYSIS.md §5):
 /// the in-memory diagnostic log is lost when the app dies, so a
 /// crash leaves no plugin log behind. Before acting on a resolved
@@ -2398,6 +2401,11 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, weak) UIView *npQQProgressFill;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *npAXElements;
 @property (nonatomic, assign) BOOL npFavoriteLiked;
+@property (nonatomic, assign) BOOL customPlayerEnabled;
+@property (nonatomic, strong) UIViewController *customPlayerController;
+@property (nonatomic, assign) BOOL customPlayerFullLyrics;
+@property (nonatomic, strong) NSTimer *customPlayerTimer;
+@property (nonatomic, assign) NSTimeInterval customPlayerForwardingUntil;
 @property (nonatomic, weak) UIVisualEffectView *middleCapsule;
 @property (nonatomic, weak) UIView *miniContent;
 @property (nonatomic, weak) UIImageView *coverView;
@@ -2826,6 +2834,11 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)recordLyricPreviewLine:(NSString *)line atElapsed:(double)elapsed;
 - (void)layoutNowPlayingPreviewInView:(UIView *)root;
 - (void)handleLyricPreviewTap:(UITapGestureRecognizer *)tap;
+- (void)setCustomPlayerEnabled:(BOOL)enabled;
+- (BOOL)isCustomPlayerOpen;
+- (void)openCustomPlayer;
+- (void)dismissCustomPlayerAnimated:(BOOL)animated;
+- (void)refreshCustomPlayer;
 - (void)handleNowPlayingBlankTap:(UITapGestureRecognizer *)tap;
 // v1.27 fix #16 (passthrough): hitTest forwarding + window
 // recognizers + the 0.4s verify/fallback (defined below their
@@ -3295,7 +3308,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
     if (section == 0) return 1;
-    if (section == 1) return 3; // 自动播放 + 底栏歌词显示 + 探索按钮搜索开关
+    if (section == 1) return 4; // 自动播放 + 底栏歌词显示 + 探索按钮搜索开关 + 简洁播放页
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
@@ -3513,6 +3526,29 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return cell;
     }
     if (indexPath.section == 1) {
+        if (indexPath.row == 3) {
+            // custom: 简洁播放页 intercept switch (default ON).
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaCustomPlayerSwitchCell"];
+            if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                                      reuseIdentifier:@"CodaCustomPlayerSwitchCell"];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"简洁播放页";
+            cell.detailTextLabel.text = @"点胶囊打开插件自绘播放页；歌词需在主程序开启锁屏歌词，关掉恢复原播放页";
+            cell.detailTextLabel.numberOfLines = 0;
+            cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            UISwitch *sw = (UISwitch *)cell.accessoryView;
+            if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+                sw = [[UISwitch alloc] init];
+                cell.accessoryView = sw;
+            }
+            [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+            [sw addTarget:self action:@selector(customPlayerSwitchChanged:)
+         forControlEvents:UIControlEventValueChanged];
+            sw.on = [[CodaTweakManager sharedManager] customPlayerEnabled];
+            return cell;
+        }
         if (indexPath.row == 2) {
             // v1.35 test: 探索按钮搜索开关 (default OFF).
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaExploreSearchSwitchCell"];
@@ -4005,6 +4041,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[CodaTweakManager sharedManager] setExploreTopSearchEnabled:sender.isOn];
 }
 
+- (void)customPlayerSwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setCustomPlayerEnabled:sender.isOn];
+}
+
 #pragma mark - Style change
 
 - (void)segmentedControlChanged:(UISegmentedControl *)sender {
@@ -4071,6 +4111,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // v1.35 test: default OFF.
         id exploreSearch = [[NSUserDefaults standardUserDefaults] objectForKey:kExploreTopSearchDefaultsKey];
         manager.exploreTopSearchEnabled = exploreSearch ? [exploreSearch boolValue] : NO;
+        id customPlayer = [[NSUserDefaults standardUserDefaults] objectForKey:kCustomPlayerDefaultsKey];
+        manager.customPlayerEnabled = customPlayer ? [customPlayer boolValue] : YES;
         manager.lastInfoElapsed = -1;
         manager.realPlaybackAnchorElapsed = -1;
         manager.diagStartTime = CFAbsoluteTimeGetCurrent();
@@ -4618,6 +4660,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kExploreTopSearchDefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self diagLog:@"FG explore-top-search %@", enabled ? @"on" : @"off"];
+}
+
+- (void)setCustomPlayerEnabled:(BOOL)enabled {
+    _customPlayerEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kCustomPlayerDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG custom-player %@", enabled ? @"on" : @"off"];
+    if (!enabled) [self dismissCustomPlayerAnimated:YES];
 }
 
 /// v1.35 test: focus the Explore page search input. SwiftUI
@@ -6671,6 +6721,20 @@ static void collectAccessibleElementsInView(UIView *view,
     UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
     BOOL npUp = top && [self isNowPlayingCoverPresentedInWindow:window] &&
                 !top.isBeingDismissed;
+    // custom player: our own page needs no overlay adjustments, and
+    // a host cover that appears by any other route is replaced by
+    // the custom page (unless we forwarded to it on purpose for
+    // 收藏/评论/播放列表).
+    if (top && top == self.customPlayerController) npUp = NO;
+    else if (npUp && self.customPlayerEnabled &&
+             [NSDate timeIntervalSinceReferenceDate] > self.customPlayerForwardingUntil) {
+        [self diagLog:@"CPLAYER replace host cover"];
+        UIViewController *presenter = top.presentingViewController;
+        if (presenter) [presenter dismissViewControllerAnimated:NO completion:nil];
+        else [top dismissViewControllerAnimated:NO completion:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{ [self openCustomPlayer]; });
+        npUp = NO;
+    }
     if (!npUp) {
         if (self.npAdjustedController) {
             self.npAdjustedController.additionalSafeAreaInsets = UIEdgeInsetsZero;
@@ -7434,6 +7498,424 @@ static void collectAccessibleElementsInView(UIView *view,
         point.y, NSStringFromClass([hit class])];
     [self toggleNowPlayingLyrics];
 }
+
+
+#pragma mark - Custom QQ-style player page (custom)
+
+/// The plugin's own full-screen player, replacing the host Now
+/// Playing cover. No grabber, no tap-cover dismiss, no swipe-down
+/// close: leave via the resident side buttons, swipe up/down to
+/// change track, play/pause on the capsule.
+- (BOOL)isCustomPlayerOpen {
+    return self.customPlayerController != nil &&
+           self.customPlayerController.presentingViewController != nil &&
+           !self.customPlayerController.isBeingDismissed;
+}
+
+- (void)openCustomPlayer {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || [self isCustomPlayerOpen]) return;
+    if (tabs.presentedViewController) return;
+    UIViewController *vc = self.customPlayerController;
+    if (!vc) {
+        vc = [[UIViewController alloc] init];
+        vc.modalPresentationStyle = UIModalPresentationFullScreen;
+        self.customPlayerController = vc;
+        [self buildCustomPlayerView:vc.view];
+    }
+    self.customPlayerFullLyrics = NO;
+    __weak typeof(self) weakSelf = self;
+    [tabs presentViewController:vc animated:YES completion:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf refreshCustomPlayer];
+        UIWindow *window = [strongSelf hostWindow];
+        if (window && strongSelf.barHost.superview == window) {
+            [window bringSubviewToFront:strongSelf.barHost];
+        }
+    }];
+    [self.customPlayerTimer invalidate];
+    self.customPlayerTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
+        repeats:YES block:^(NSTimer *t) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || ![strongSelf isCustomPlayerOpen]) {
+                [t invalidate];
+                return;
+            }
+            [strongSelf refreshCustomPlayer];
+        }];
+    [self diagLog:@"CPLAYER open"];
+}
+
+- (void)dismissCustomPlayerAnimated:(BOOL)animated {
+    [self.customPlayerTimer invalidate];
+    self.customPlayerTimer = nil;
+    UIViewController *vc = self.customPlayerController;
+    if (vc.presentingViewController) {
+        [vc.presentingViewController dismissViewControllerAnimated:animated
+                                                         completion:nil];
+    }
+}
+
+- (void)buildCustomPlayerView:(UIView *)root {
+    root.backgroundColor = [UIColor blackColor];
+    UIImageView *bg = [[UIImageView alloc] init];
+    bg.tag = 9400;
+    bg.contentMode = UIViewContentModeScaleAspectFill;
+    bg.clipsToBounds = YES;
+    [root addSubview:bg];
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect effectWithStyle:
+            UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    blur.tag = 9401;
+    blur.userInteractionEnabled = NO;
+    [root addSubview:blur];
+    UIView *shade = [[UIView alloc] init];
+    shade.tag = 9402;
+    shade.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.25];
+    shade.userInteractionEnabled = NO;
+    [root addSubview:shade];
+
+    UIImageView *cover = [[UIImageView alloc] init];
+    cover.tag = 9410;
+    cover.contentMode = UIViewContentModeScaleAspectFill;
+    cover.clipsToBounds = YES;
+    cover.layer.cornerRadius = 12;
+    cover.layer.cornerCurve = kCACornerCurveContinuous;
+    cover.backgroundColor = [UIColor tertiarySystemFillColor];
+    [root addSubview:cover];
+
+    // Four lyric preview lines (tap -> full lyrics).
+    UIView *lyricArea = [[UIView alloc] init];
+    lyricArea.tag = 9420;
+    [root addSubview:lyricArea];
+    NSArray<NSNumber *> *alphas = @[@0.35, @0.55, @1.0, @0.55];
+    for (NSUInteger i = 0; i < 4; i++) {
+        UILabel *label = [[UILabel alloc] init];
+        label.tag = 9421 + (NSInteger)i;
+        label.textColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:alphas[i].doubleValue];
+        label.font = i == 2
+            ? [UIFont systemFontOfSize:21 weight:UIFontWeightSemibold]
+            : [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+        label.numberOfLines = 1;
+        label.lineBreakMode = NSLineBreakByTruncatingTail;
+        [lyricArea addSubview:label];
+    }
+    UITapGestureRecognizer *lyricTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleCustomLyricTap:)];
+    [lyricArea addGestureRecognizer:lyricTap];
+
+    // Full lyrics scroll (hidden until lyric tap).
+    UIScrollView *full = [[UIScrollView alloc] init];
+    full.tag = 9430;
+    full.hidden = YES;
+    full.showsVerticalScrollIndicator = NO;
+    [root addSubview:full];
+    UITapGestureRecognizer *blankTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleCustomLyricTap:)];
+    [full addGestureRecognizer:blankTap];
+
+    UILabel *title = [[UILabel alloc] init];
+    title.tag = 9440;
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
+    title.numberOfLines = 1;
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
+    [root addSubview:title];
+    UILabel *artist = [[UILabel alloc] init];
+    artist.tag = 9441;
+    artist.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.65];
+    artist.font = [UIFont systemFontOfSize:14 weight:UIFontWeightRegular];
+    artist.numberOfLines = 1;
+    artist.lineBreakMode = NSLineBreakByTruncatingTail;
+    [root addSubview:artist];
+
+    NSArray<NSString *> *icons = @[@"heart", @"text.bubble", @"list.bullet"];
+    NSArray<NSString *> *actions = @[@"handleCustomFavoriteTap:",
+        @"handleCustomCommentTap:", @"handleCustomQueueTap:"];
+    for (NSUInteger i = 0; i < icons.count; i++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIImageSymbolConfiguration *config =
+            [UIImageSymbolConfiguration configurationWithPointSize:21
+                weight:UIImageSymbolWeightRegular];
+        [button setImage:[[UIImage systemImageNamed:icons[i]]
+            imageByApplyingSymbolConfiguration:config]
+            forState:UIControlStateNormal];
+        button.tintColor = [UIColor whiteColor];
+        button.tag = 9450 + (NSInteger)i;
+        [button addTarget:self action:NSSelectorFromString(actions[i])
+            forControlEvents:UIControlEventTouchUpInside];
+        [root addSubview:button];
+    }
+
+    UIView *track = [[UIView alloc] init];
+    track.tag = 9460;
+    [root addSubview:track];
+    UIView *line = [[UIView alloc] init];
+    line.tag = 9461;
+    line.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.25];
+    line.layer.cornerRadius = 1.5;
+    line.userInteractionEnabled = NO;
+    [track addSubview:line];
+    UIView *fill = [[UIView alloc] init];
+    fill.tag = 9462;
+    fill.backgroundColor = [UIColor whiteColor];
+    fill.layer.cornerRadius = 1.5;
+    [line addSubview:fill];
+    UITapGestureRecognizer *seekTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleQQProgressGesture:)];
+    [track addGestureRecognizer:seekTap];
+    UIPanGestureRecognizer *seekPan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleQQProgressGesture:)];
+    [track addGestureRecognizer:seekPan];
+
+    UIPanGestureRecognizer *swipe = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleCustomPlayerSwipe:)];
+    swipe.cancelsTouchesInView = NO;
+    swipe.delegate = (id<UIGestureRecognizerDelegate>)self;
+    [root addGestureRecognizer:swipe];
+}
+
+- (void)handleCustomLyricTap:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    self.customPlayerFullLyrics = !self.customPlayerFullLyrics;
+    [self refreshCustomPlayer];
+}
+
+- (void)handleCustomPlayerSwipe:(UIPanGestureRecognizer *)pan {
+    if (self.customPlayerFullLyrics) return; // lyrics scroll wins
+    UIView *view = pan.view;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        CGPoint start = [pan locationInView:view];
+        // Bottom band (title row / progress / resident bar) keeps
+        // its own touches.
+        self.npSwipeEligible = start.y < view.bounds.size.height - 170;
+        self.npSwipeStart = start;
+        self.npSwipeCommitted = NO;
+        return;
+    }
+    if (!self.npSwipeEligible || self.npSwipeCommitted) return;
+    if (pan.state == UIGestureRecognizerStateChanged ||
+        pan.state == UIGestureRecognizerStateEnded) {
+        CGPoint now = [pan locationInView:view];
+        CGFloat dy = now.y - self.npSwipeStart.y;
+        CGFloat dx = now.x - self.npSwipeStart.x;
+        if (fabs(dy) > 64 && fabs(dy) > fabs(dx) * 1.5) {
+            self.npSwipeCommitted = YES;
+            [self diagLog:@"CPLAYER swipe dy=%.0f", dy];
+            [self swipeTrackLeft:dy < 0];
+        }
+    }
+}
+
+/// 收藏/评论/播放列表 live only inside the host page (SwiftUI
+/// views + async store calls, no reliable ObjC entry). Forward by
+/// opening the host page and activating its own control; favorite
+/// then returns here, comment/queue stay on the host panel.
+- (void)forwardToHostControl:(NSString *)label returnAfter:(BOOL)returnAfter {
+    self.customPlayerForwardingUntil =
+        [NSDate timeIntervalSinceReferenceDate] + 30;
+    [self dismissCustomPlayerAnimated:NO];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (![strongSelf openNowPlayingViaPublisherSend]) {
+            UIWindow *window = [strongSelf hostWindow];
+            CGPoint center = CGPointMake(window.bounds.size.width / 2,
+                                         window.bounds.size.height - 60);
+            [strongSelf openNowPlayingAtPoint:center];
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf2 = weakSelf;
+            if (!strongSelf2) return;
+            UIWindow *window = [strongSelf2 hostWindow];
+            UIViewController *top =
+                [strongSelf2 topmostPresentedViewControllerInWindow:window];
+            if (top) [strongSelf2 scanNowPlayingAccessibilityInView:top.view];
+            BOOL ok = [strongSelf2 activateNowPlayingControlWithLabel:label];
+            [strongSelf2 diagLog:@"CPLAYER forward %@ ok=%d", label, ok];
+            if (returnAfter) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    __strong typeof(weakSelf) strongSelf3 = weakSelf;
+                    if (!strongSelf3) return;
+                    strongSelf3.customPlayerForwardingUntil = 0;
+                    [strongSelf3 dismissNowPlayingCoverIfNeeded];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        [weakSelf openCustomPlayer];
+                    });
+                });
+            }
+        });
+    });
+}
+
+- (void)handleCustomFavoriteTap:(UIButton *)sender {
+    [self forwardToHostControl:@"收藏" returnAfter:YES];
+}
+- (void)handleCustomCommentTap:(UIButton *)sender {
+    [self forwardToHostControl:@"歌曲评论" returnAfter:NO];
+}
+- (void)handleCustomQueueTap:(UIButton *)sender {
+    [self forwardToHostControl:@"待播清单" returnAfter:NO];
+}
+
+- (void)refreshCustomPlayer {
+    UIViewController *vc = self.customPlayerController;
+    if (!vc || !vc.isViewLoaded) return;
+    UIView *root = vc.view;
+    CGFloat width = root.bounds.size.width;
+    CGFloat height = root.bounds.size.height;
+    if (width <= 0 || height <= 0) return;
+    CGFloat safeTop = root.safeAreaInsets.top;
+    CGFloat safeBottom = root.window ? root.window.safeAreaInsets.bottom
+                                     : root.safeAreaInsets.bottom;
+    CGFloat gap = MAX(safeBottom + kBarBottomGap, kBarBottomMin);
+    CGFloat barTop = height - gap - kBarHeight;
+
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
+    UIImage *coverImage = artwork
+        ? [artwork imageWithSize:CGSizeMake(width, width)] : nil;
+    if (!coverImage) coverImage = self.coverView.image;
+    UIImageView *bg = [root viewWithTag:9400];
+    bg.frame = root.bounds;
+    if (coverImage && bg.image != coverImage) bg.image = coverImage;
+    [root viewWithTag:9401].frame = root.bounds;
+    [root viewWithTag:9402].frame = root.bounds;
+
+    CGFloat progressY = barTop - 18;
+    CGFloat titleRowY = progressY - 62;
+    BOOL fullLyrics = self.customPlayerFullLyrics;
+    UIImageView *cover = [root viewWithTag:9410];
+    CGFloat coverSide = MIN(width - 48, MAX(160, titleRowY - safeTop - 190));
+    cover.frame = CGRectMake((width - coverSide) / 2, safeTop + 24,
+                             coverSide, coverSide);
+    cover.hidden = fullLyrics;
+    if (coverImage && cover.image != coverImage) cover.image = coverImage;
+
+    UIView *lyricArea = [root viewWithTag:9420];
+    CGFloat lyricTop = CGRectGetMaxY(cover.frame) + 16;
+    lyricArea.frame = CGRectMake(0, lyricTop, width,
+                                 MAX(0, titleRowY - lyricTop - 8));
+    lyricArea.hidden = fullLyrics;
+    NSArray<NSString *> *lines = [self lyricPreviewLines];
+    CGFloat labelHeight = lyricArea.bounds.size.height / 4.0;
+    for (NSUInteger i = 0; i < 4; i++) {
+        UILabel *label = [lyricArea viewWithTag:9421 + (NSInteger)i];
+        label.frame = CGRectMake(24, labelHeight * i, width - 48, labelHeight);
+        NSString *text = i < lines.count ? lines[i] : @"";
+        if (i == 2 && text.length == 0) {
+            text = @"暂无歌词（需开启锁屏歌词）";
+        }
+        if (![label.text isEqualToString:text]) label.text = text;
+    }
+
+    UIScrollView *full = [root viewWithTag:9430];
+    full.hidden = !fullLyrics;
+    if (fullLyrics) {
+        full.frame = CGRectMake(0, safeTop + 24, width,
+                                MAX(0, titleRowY - safeTop - 32));
+        [self layoutCustomFullLyrics:full];
+    }
+
+    UILabel *title = [root viewWithTag:9440];
+    UILabel *artist = [root viewWithTag:9441];
+    CGFloat buttonsWidth = 3 * 48;
+    title.frame = CGRectMake(24, titleRowY,
+        MAX(0, width - 24 - buttonsWidth - 8), 26);
+    artist.frame = CGRectMake(24, titleRowY + 27,
+        MAX(0, width - 24 - buttonsWidth - 8), 20);
+    NSString *songTitle = self.cachedSongTitle ?: @"";
+    if (![title.text isEqualToString:songTitle]) title.text = songTitle;
+    NSString *songArtist = self.cachedSongArtist ?: @"";
+    if (![artist.text isEqualToString:songArtist]) artist.text = songArtist;
+    for (NSUInteger i = 0; i < 3; i++) {
+        UIButton *button = [root viewWithTag:9450 + (NSInteger)i];
+        button.frame = CGRectMake(width - buttonsWidth + i * 48 - 12,
+                                  titleRowY + 2, 48, 48);
+    }
+    UIView *track = [root viewWithTag:9460];
+    track.frame = CGRectMake(24, progressY - 10, width - 48, 24);
+    UIView *line = [root viewWithTag:9461];
+    line.frame = CGRectMake(0, 10.5, width - 48, 3);
+    double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+    if (duration <= 0) duration = self.cachedSongDuration;
+    double elapsed = [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
+    double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
+    NSDate *stamp = info[MPNowPlayingInfoPropertyPlaybackDate];
+    if (rate > 0 && stamp) {
+        elapsed += [[NSDate date] timeIntervalSinceDate:stamp] * rate;
+    }
+    double fraction = duration > 0 ? MAX(0, MIN(1, elapsed / duration)) : 0;
+    [root viewWithTag:9462].frame = CGRectMake(0, 0,
+        track.bounds.size.width * fraction, 3);
+    UIWindow *window = [self hostWindow];
+    if (window && self.barHost.superview == window) {
+        [window bringSubviewToFront:self.barHost];
+    }
+}
+
+/// Full lyrics from the accumulated per-song cache (lock-screen
+/// lyric writes). Current line highlighted and kept centred.
+- (void)layoutCustomFullLyrics:(UIScrollView *)full {
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    for (NSDictionary *entry in self.npLyricCache[self.npLyricSongKey ?: @""]) {
+        if ([entry[@"s"] isKindOfClass:[NSString class]]) {
+            [texts addObject:entry[@"s"]];
+        }
+    }
+    if (texts.count == 0 && self.npCurrentLyricLine.length > 0) {
+        [texts addObject:self.npCurrentLyricLine];
+    }
+    NSString *signature = [NSString stringWithFormat:@"%@|%lu|%@",
+        self.npLyricSongKey ?: @"", (unsigned long)texts.count,
+        self.npCurrentLyricLine ?: @""];
+    if ([signature isEqualToString:[full.layer valueForKey:@"cplayerSig"] ?: @""]) {
+        return;
+    }
+    [full.layer setValue:signature forKey:@"cplayerSig"];
+    for (UIView *sub in [full.subviews copy]) [sub removeFromSuperview];
+    CGFloat width = full.bounds.size.width;
+    CGFloat y = 40;
+    CGFloat currentY = -1;
+    if (texts.count == 0) {
+        UILabel *empty = [[UILabel alloc] initWithFrame:
+            CGRectMake(24, y, width - 48, 60)];
+        empty.text = @"暂无歌词\n需在主程序开启锁屏歌词，播放后逐行积累";
+        empty.numberOfLines = 0;
+        empty.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.6];
+        empty.font = [UIFont systemFontOfSize:16];
+        [full addSubview:empty];
+        y += 80;
+    }
+    for (NSString *text in texts) {
+        BOOL current = [text isEqualToString:self.npCurrentLyricLine ?: @""];
+        UILabel *label = [[UILabel alloc] initWithFrame:
+            CGRectMake(24, y, width - 48, 34)];
+        label.text = text;
+        label.numberOfLines = 1;
+        label.lineBreakMode = NSLineBreakByTruncatingTail;
+        label.font = current
+            ? [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold]
+            : [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+        label.textColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:current ? 1.0 : 0.55];
+        [full addSubview:label];
+        if (current) currentY = y;
+        y += 38;
+    }
+    full.contentSize = CGSizeMake(width, y + 40);
+    if (currentY >= 0) {
+        CGFloat target = MAX(0, currentY - full.bounds.size.height / 2);
+        [full setContentOffset:CGPointMake(0, target) animated:YES];
+    }
+}
+
 
 /// A round glass button (49pt, icon only, no label), like Apple Music's
 /// collapsed bar. `image` is the app's own tab-bar item image when
@@ -8629,6 +9111,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (self.playPauseButton && [hit isDescendantOfView:self.playPauseButton]) return nil;
     BOOL insideCapsule = (hit == capsule) || [hit isDescendantOfView:capsule];
     if (!insideCapsule) return nil;
+    // custom player: capsule touch stays with the plugin; the
+    // window tap opens our page instead of the host cover.
+    if (self.customPlayerEnabled) return nil;
     UIWindow *window = capsule.window;
     UIView *target = [self passthroughTargetViewInWindow:window];
     if (target) {
@@ -9030,6 +9515,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (![window isKindOfClass:[UIWindow class]]) window = [self hostWindow];
     if (!window) return;
     CGPoint pointInWindow = [tap locationInView:window];
+    if (self.customPlayerEnabled) {
+        if (![self isCustomPlayerOpen]) [self openCustomPlayer];
+        return;
+    }
     [self diagLog:@"TAP passthrough tap at (%.0f,%.0f) style=safari acc=%p",
         pointInWindow.x, pointInWindow.y, self.accessoryView];
     // Publisher-send first: if the passthrough already opened it,
