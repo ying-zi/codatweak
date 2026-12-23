@@ -68,7 +68,12 @@ private func trackRow(_ track: Any) -> [String: Any]? {
         }
         artist = names.joined(separator: " / ")
     }
-    return ["id": id, "name": name, "artist": artist]
+    var pic = ""
+    if let album = fields["album"],
+       let url = mirrorChildren(album)["picUrl"] as? String {
+        pic = url
+    }
+    return ["id": id, "name": name, "artist": artist, "pic": pic]
 }
 
 private func trackArray(_ value: Any?) -> [[String: Any]] {
@@ -225,6 +230,21 @@ private struct YZThickClosure {
             rows += Array(queue[(index + 1)...])
         }
         return rows
+    }
+
+    /// [previous, next] rows for swipe preview (empty dict when
+    /// none). Next prefers playNextList head, matching advance.
+    @objc static func neighborRows(_ service: AnyObject) -> [[String: Any]] {
+        let shuffle = boolValue(childValue(service, "shuffleEnabled"))
+        let queue = trackArray(childValue(service,
+            shuffle ? "shuffledQueue" : "queue"))
+        let inserted = trackArray(childValue(service, "playNextList"))
+        let index = intValue(childValue(service, "currentIndex")) ?? -1
+        let prev: [String: Any] = index > 0 && index - 1 < queue.count
+            ? queue[index - 1] : [:]
+        let next: [String: Any] = inserted.first
+            ?? (index + 1 < queue.count ? queue[index + 1] : [:])
+        return [prev, next]
     }
 
     @objc static func isLiked(_ account: AnyObject, trackID: Int) -> Bool {
