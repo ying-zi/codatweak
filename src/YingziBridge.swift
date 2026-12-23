@@ -242,7 +242,12 @@ private struct YZThickClosure {
         let index = intValue(childValue(service, "currentIndex")) ?? -1
         let prev: [String: Any] = index > 0 && index - 1 < queue.count
             ? queue[index - 1] : [:]
-        let next: [String: Any] = inserted.first
+        // FM / daily-recommend style sources keep the upcoming
+        // tracks in fmUpcoming, not the queue (PlayerService
+        // advanceFM pops fmUpcoming.removeFirst()); reading it
+        // gives the real next track for preview + precache.
+        let fm = trackArray(childValue(service, "fmUpcoming"))
+        let next: [String: Any] = inserted.first ?? fm.first
             ?? (index + 1 < queue.count ? queue[index + 1] : [:])
         return [prev, next]
     }
