@@ -28,11 +28,27 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.4.3";
+static NSString *const kVersion = @"YingziPlayer v1.4.4";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
 static const CGFloat kSideDiameter = 56;
+
+/// QQ-simple lyric mask: non-highlighted lines sit under a frosted
+/// blur (plus lower alpha), the highlighted line stays sharp.
+/// CIFilter is looked up at runtime so no extra framework link is
+/// needed; if unavailable the alpha fade alone still applies.
+static void YZSetLabelBlurred(UILabel *label, BOOL blurred) {
+    if (!label) return;
+    BOOL isBlurred = label.layer.filters.count > 0;
+    if (isBlurred == blurred) return;
+    if (!blurred) { label.layer.filters = nil; return; }
+    Class filterClass = NSClassFromString(@"CIFilter");
+    if (!filterClass) return;
+    id blur = [filterClass filterWithName:@"CIGaussianBlur"];
+    [blur setValue:@2.0 forKey:@"inputRadius"];
+    if (blur) label.layer.filters = @[blur];
+}
 
 #pragma mark - Diagnostics
 // Every native chain logs each step (symbol resolved? ids? rows?
@@ -428,6 +444,14 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *coverCache;
 @property (nonatomic, assign) NSInteger precachedTrackID;
+// Swipe-commit placeholder: preview content held on the page until
+// host metadata catches up to the target track (flash-back fix).
+@property (nonatomic, assign) NSInteger pendingTrackID;
+@property (nonatomic, copy) NSString *pendingTitle;
+@property (nonatomic, copy) NSString *pendingArtist;
+@property (nonatomic, strong) UIImage *pendingCover;
+@property (nonatomic, assign) NSTimeInterval pendingUntil;
+@property (nonatomic, strong) MPMediaItemArtwork *pendingOldArtwork;
 + (instancetype)shared;
 - (void)install;
 - (void)tick;
@@ -1173,6 +1197,8 @@ static NSUInteger YZMusicLibraryContext(void) {
         label.numberOfLines = 2;
         label.lineBreakMode = NSLineBreakByWordWrapping;
         label.textAlignment = NSTextAlignmentLeft;
+        // QQ mask: every row but the highlight row (index 1) blurred.
+        YZSetLabelBlurred(label, i != 1);
         [lyricArea addSubview:label];
     }
     UITapGestureRecognizer *lyricTap = [[UITapGestureRecognizer alloc]
@@ -1491,6 +1517,31 @@ static NSUInteger YZMusicLibraryContext(void) {
         options:UIViewAnimationOptionCurveEaseOut animations:^{
             [self applySwipeOffset:direction * height root:view];
         } completion:^(BOOL finished) {
+            // Hold the preview (next/prev cover+title) as the page
+            // content until host metadata reaches the target track.
+            // Refreshing straight from Now Playing here flashed the
+            // OLD cover/title back for a beat (host artwork lags).
+            NSDictionary *row = self.swipeNeighbors.count == 2
+                ? self.swipeNeighbors[direction < 0 ? 1 : 0] : nil;
+            if (row.count > 0) {
+                self.pendingTrackID = [row[@"id"] integerValue];
+                self.pendingTitle = row[@"name"];
+                self.pendingArtist = row[@"artist"];
+                NSString *pic = row[@"pic"];
+                UIImageView *previewCover = [preview viewWithTag:8071];
+                self.pendingCover = previewCover.image
+                    ?: ([pic isKindOfClass:[NSString class]]
+                        ? self.coverCache[pic] : nil);
+                self.pendingUntil =
+                    [NSDate timeIntervalSinceReferenceDate] + 5;
+                // Artwork object at commit time: handover waits
+                // until the host swaps in a different one, since
+                // title/trackID update before the cover does.
+                self.pendingOldArtwork =
+                    self.nowPlayingInfo[MPMediaItemPropertyArtwork];
+                YZLog(@"swipe commit pending track=%ld title=%@",
+                      (long)self.pendingTrackID, self.pendingTitle);
+            }
             if (direction < 0) YZNextTrack(); else YZPreviousTrack();
             [self applySwipeOffset:0 root:view];
             preview.hidden = YES;
@@ -1535,6 +1586,31 @@ static NSUInteger YZMusicLibraryContext(void) {
     MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
     UIImage *coverImage = artwork
         ? [artwork imageWithSize:CGSizeMake(width, width)] : nil;
+    // Flash-back guard: while a swipe target is pending, stale host
+    // metadata (old cover/title) must not overwrite the preview
+    // content. Hand over only when the host track ID matches the
+    // target; artwork may still lag one beat after that, so keep
+    // the pending cover until real artwork for the new track lands.
+    BOOL pendingActive = self.pendingTrackID != 0 &&
+        [NSDate timeIntervalSinceReferenceDate] < self.pendingUntil;
+    if (pendingActive) {
+        NSInteger hostTrackID = [self currentTrackID];
+        if (hostTrackID == self.pendingTrackID && coverImage &&
+            artwork != self.pendingOldArtwork) {
+            YZLog(@"swipe pending handover track=%ld",
+                  (long)self.pendingTrackID);
+            self.pendingTrackID = 0;
+            self.pendingCover = nil;
+            self.pendingOldArtwork = nil;
+            pendingActive = NO;
+        } else if (self.pendingCover) {
+            coverImage = self.pendingCover;
+        }
+    } else if (self.pendingTrackID != 0) {
+        self.pendingTrackID = 0;   // timed out; host wins again
+        self.pendingCover = nil;
+        self.pendingOldArtwork = nil;
+    }
     UIImageView *bg = [root viewWithTag:8000];
     bg.frame = root.bounds;
     if (coverImage && bg.image != coverImage) bg.image = coverImage;
@@ -1598,9 +1674,11 @@ static NSUInteger YZMusicLibraryContext(void) {
             CGRectMake(width - 24 - 150 + 50 * i, titleRowY, 44, 44);
     }
     [self refreshFavoriteButton];
-    NSString *songTitle = self.songTitle ?: @"";
+    NSString *songTitle = pendingActive && self.pendingTitle.length
+        ? self.pendingTitle : (self.songTitle ?: @"");
     if (![title.text isEqualToString:songTitle]) title.text = songTitle;
-    NSString *songArtist = self.songArtist ?: @"";
+    NSString *songArtist = pendingActive && self.pendingArtist.length
+        ? self.pendingArtist : (self.songArtist ?: @"");
     if (![artist.text isEqualToString:songArtist]) {
         artist.text = songArtist;
     }
@@ -1928,8 +2006,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 
-/// Full-screen lyrics with native parameters (AppleMusicLyricsColumn):
-/// 36pt bold, 25pt row spacing, 28pt horizontal padding, current
+/// Full-screen lyrics, QQ-simple scale (user: 36pt was too big):
+/// 29pt bold, 18pt row spacing, 28pt horizontal padding, current
 /// row anchored at 50% of the viewport (screen center), distance
 /// future max(0.30, 0.58 - 0.055*d), karaoke wipe on the active row.
 - (void)layoutFullLyrics:(UIScrollView *)full {
@@ -1944,7 +2022,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.fullLyricsSig = signature;
         self.lastFullIndex = -2;
         for (UIView *sub in [full.subviews copy]) [sub removeFromSuperview];
-        CGFloat fontSize = 36;
+        CGFloat fontSize = 29;
         UIFont *font = [UIFont systemFontOfSize:fontSize
             weight:UIFontWeightBold];
         CGFloat y = full.bounds.size.height * 0.60;
@@ -1973,7 +2051,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             label.frame = CGRectMake(28, y, width - 56,
                                      MAX(size.height, fontSize * 1.2));
             [full addSubview:label];
-            y += label.frame.size.height + 25;
+            y += label.frame.size.height + 18;
         }
         full.contentSize = CGSizeMake(width,
             y + full.bounds.size.height * 0.5);
@@ -1986,7 +2064,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     double now = [self playbackTime];
     NSInteger idx = [self currentLyricIndex:now];
     NSInteger anchor = MAX(idx, 0);
-    UIFont *font = [UIFont systemFontOfSize:36 weight:UIFontWeightBold];
+    UIFont *font = [UIFont systemFontOfSize:29 weight:UIFontWeightBold];
     for (NSUInteger i = 0; i < self.hostLyrics.count; i++) {
         UILabel *label = [full viewWithTag:8100 + (NSInteger)i];
         if (!label) continue;
@@ -1999,12 +2077,15 @@ static NSUInteger YZMusicLibraryContext(void) {
                 nextTime:next at:now font:font
                 alignment:NSTextAlignmentCenter];
             label.alpha = 1;
+            YZSetLabelBlurred(label, NO);
         } else {
             if (label.attributedText &&
                 label.tag != 8100 + self.lastFullIndex) {
                 // keep plain text; alpha carries the distance fade
             }
             label.textColor = [UIColor whiteColor];
+            // QQ mask: non-highlighted lines blurred under the fade.
+            YZSetLabelBlurred(label, YES);
             label.alpha = distance < 0 ? 0.30
                 : MAX(0.30, 0.58 - fabs((double)distance) * 0.055);
             if ((NSInteger)i == self.lastFullIndex &&
