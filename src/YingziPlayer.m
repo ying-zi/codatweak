@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.20";
+static NSString *const kVersion = @"YingziPlayer v1.5.21";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -272,11 +272,16 @@ static void YZLayoutImmersiveCover(UIImageView *cover,
         fade = (CAGradientLayer *)cover.layer.mask;
     } else {
         fade = [CAGradientLayer layer];
+        // Long fade at BOTH ends: bottom into lyrics (v1.5.14)
+        // and top into the blurred extension above (v1.5.21 —
+        // the crisp cover top edge against the blurred strip
+        // read as a hard seam / gray bar on light covers).
         fade.colors = @[
+            (id)[UIColor clearColor].CGColor,
             (id)[UIColor blackColor].CGColor,
             (id)[UIColor blackColor].CGColor,
             (id)[UIColor clearColor].CGColor];
-        fade.locations = @[@0, @0.58, @1];
+        fade.locations = @[@0, @0.30, @0.58, @1];
         cover.layer.mask = fade;
     }
     fade.frame = cover.bounds;
@@ -321,13 +326,15 @@ static UIImage *YZCoverTopBlurImage(UIImage *image) {
     return result;
 }
 
-/// Lay out the top extension: fills 0..coverTop (plus a 2pt
-/// overlap under the cover edge), mirrored vertically so its
-/// bottom row matches the cover's top row.
+/// Lay out the top extension: fills 0..coverTop and continues
+/// well under the cover's top fade zone, mirrored vertically.
+/// The cover fades in over it across ~30% of its height, so
+/// blurred extension -> crisp cover is one long gradient with
+/// no hard edge (v1.5.21, same treatment as the bottom).
 static void YZLayoutTopExtension(UIImageView *ext, CGFloat width,
                                  CGFloat coverTop, UIImage *cover) {
     ext.transform = CGAffineTransformIdentity;
-    ext.frame = CGRectMake(0, 0, width, coverTop + 2);
+    ext.frame = CGRectMake(0, 0, width, coverTop + width * 0.34);
     ext.contentMode = UIViewContentModeScaleToFill;
     ext.clipsToBounds = YES;
     ext.transform = CGAffineTransformMakeScale(1, -1);
