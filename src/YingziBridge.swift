@@ -121,6 +121,10 @@ struct YZSongCommentsPage {
     let hotComments: [YZSongComment]
     let total: Int?
     let more: Bool?
+    // Host SongCommentsPage has this fifth field (SongComment.swift:51);
+    // omitting it made our indirect-result buffer smaller than the
+    // host writes — a real ABI mismatch, not a cosmetic one.
+    let hasMore: Bool?
 }
 
 private typealias PlaylistTracksFn = @convention(swift)
@@ -138,7 +142,7 @@ private typealias SongCommentsFn = @convention(swift)
 private typealias ToggleLikeFn = (Int) async -> Void
 private struct YZThickClosure {
     let fn: UInt
-    let context: UnsafeRawPointer
+    let context: UnsafeRawPointer?
 }
 
 // Explicit ObjC name: without it Swift exports
@@ -147,7 +151,9 @@ private struct YZThickClosure {
 // made dlopen fail on v1.1.
 @objc(YZBridge) final class YZBridge: NSObject {
 
-    /// [[t: seconds, s: text], ...] from PlayerService.lyrics.
+    /// [[t: seconds, s: text, w: [[start, duration, text], ...]], ...]
+    /// from PlayerService.lyrics. `w` carries LyricLine.words
+    /// (per-word karaoke timings, LyricsParser.swift:23) when present.
     @objc static func lyricLines(_ service: AnyObject) -> [[String: Any]] {
         guard let stored = childValue(service, "lyrics"),
               let parsed = structWithChild(stored, "lines"),
@@ -158,9 +164,41 @@ private struct YZThickClosure {
             guard let time = fields["time"] as? Double,
                   let text = fields["text"] as? String,
                   !text.isEmpty else { continue }
-            out.append(["t": time, "s": text])
+            var words: [[Any]] = []
+            if let rawWords = fields["words"] {
+                let array = deepFind(rawWords) { $0.displayStyle == .collection }
+                if let array {
+                    for word in Mirror(reflecting: array).children {
+                        let wf = mirrorChildren(word.value)
+                        if let wt = wf["text"] as? String,
+                           let start = wf["start"] as? Double,
+                           let duration = wf["duration"] as? Double {
+                            words.append([start, duration, wt])
+                        }
+                    }
+                }
+            }
+            out.append(["t": time, "s": text, "w": words])
         }
         return out.sorted { ($0["t"] as? Double ?? 0) < ($1["t"] as? Double ?? 0) }
+    }
+
+    /// Live playback position from PlayerService.clock.progress
+    /// (PlaybackClock, PlayerService.swift:83/220). The Now Playing
+    /// elapsed value is a snapshot that does not advance on its own;
+    /// using it froze lyric lookup near the song start (the
+    /// 「暂无歌词」+ copyright-line preview). Includes the host
+    /// lyrics timing offset (lyricsTimingSteps / 10).
+    @objc static func playbackTime(_ service: AnyObject) -> Double {
+        var progress: Double?
+        if let clock = childValue(service, "clock") {
+            progress = deepFind(clock) { $0.subjectType == Double.self } as? Double
+        }
+        if progress == nil, let stored = childValue(service, "progress") {
+            progress = deepFind(stored) { $0.subjectType == Double.self } as? Double
+        }
+        let steps = intValue(childValue(service, "lyricsTimingSteps")) ?? 0
+        return (progress ?? -1) + Double(steps) / 10.0
     }
 
     @objc static func currentTrackID(_ service: AnyObject) -> Int {
@@ -233,27 +271,41 @@ private struct YZThickClosure {
 
     /// Host MusicLibrary.playlistTracks(op:playlistID:trackIDs:).
     @objc static func addToPlaylist(trackID: Int, playlistID: Int,
-                                    fnPointer: UInt,
-                                    completion: @escaping (Bool) -> Void) {
+                                    fnPointer: UInt, context: UInt,
+                                    completion: @escaping (Bool, String?) -> Void) {
         guard trackID != 0, playlistID != 0, fnPointer != 0 else {
-            completion(false); return
+            completion(false, "trackID=\(trackID) playlistID=\(playlistID) fn=\(fnPointer)")
+            return
         }
-        let fn = unsafeBitCast(fnPointer, to: PlaylistTracksFn.self)
+        // Static method on the MusicLibrary enum: Swift passes the
+        // metatype as the closure context (x20). Bitcasting the raw
+        // pointer alone left x20 undefined.
+        let thick = YZThickClosure(
+            fn: fnPointer,
+            context: UnsafeRawPointer(bitPattern: context))
+        let fn = unsafeBitCast(thick, to: PlaylistTracksFn.self)
         Task { @MainActor in
             do {
                 try await fn("add", playlistID, [trackID])
-                completion(true)
+                completion(true, nil)
             } catch {
-                completion(false)
+                completion(false, String(describing: error))
             }
         }
     }
 
     /// Host MusicLibrary.songComments via shape-resolved symbol.
     @objc static func loadComments(trackID: Int, fnPointer: UInt,
-                                   completion: @escaping ([[String: Any]]) -> Void) {
-        guard trackID != 0, fnPointer != 0 else { completion([]); return }
-        let fn = unsafeBitCast(fnPointer, to: SongCommentsFn.self)
+                                   context: UInt,
+                                   completion: @escaping ([[String: Any]], String?) -> Void) {
+        guard trackID != 0, fnPointer != 0 else {
+            completion([], "trackID=\(trackID) fn=\(fnPointer)")
+            return
+        }
+        let thick = YZThickClosure(
+            fn: fnPointer,
+            context: UnsafeRawPointer(bitPattern: context))
+        let fn = unsafeBitCast(thick, to: SongCommentsFn.self)
         Task { @MainActor in
             do {
                 let page = try await fn(trackID, .hot, 0, 0, 30)
@@ -262,9 +314,9 @@ private struct YZThickClosure {
                      "content": $0.content,
                      "likes": $0.likedCount] as [String: Any]
                 }
-                completion(rows)
+                completion(rows, nil)
             } catch {
-                completion([])
+                completion([], String(describing: error))
             }
         }
     }
