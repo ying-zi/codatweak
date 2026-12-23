@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.9";
+static NSString *const kVersion = @"YingziPlayer v1.5.10";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -1053,14 +1053,17 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.clockLastValue = host;
         return host;
     }
-    if (host != self.clockHostSeenValue) {
+    BOOL hostUpdated = host != self.clockHostSeenValue;
+    if (hostUpdated) {
         self.clockHostSeenValue = host;
         self.clockHostSeenWall = wall;
     }
-    // Host clock not moving = paused, loading or buffering,
-    // whatever isPlaying claims. Freeze the front where it is.
-    BOOL hostMoving = wall - self.clockHostSeenWall < 0.8;
-    if (!intent || !hostMoving) {
+    // Freeze only on a truly stagnant host clock (paused /
+    // loading / buffering). The host samples progress every
+    // 200ms when its own player page is not shown (33ms when it
+    // is), so a short stagnation window must not freeze us.
+    BOOL hostStagnant = wall - self.clockHostSeenWall > 1.5;
+    if (!intent || hostStagnant) {
         // Keep the anchor glued to the frozen front so resuming
         // does not lurch forward by the buffered duration.
         self.clockAnchorHost = self.clockLastValue;
@@ -1069,17 +1072,28 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     double extrapolated = self.clockAnchorHost +
         (wall - self.clockAnchorWall);
-    if (host > extrapolated + 0.35) {
-        // Host ahead of extrapolation (coarse step landed):
-        // re-anchor to it. Host behind extrapolation is NOT a
-        // resync reason anymore — that was the snap-back.
-        self.clockAnchorHost = host;
-        self.clockAnchorWall = wall;
-        extrapolated = host;
+    if (hostUpdated) {
+        // Smooth phase lock: pull the anchor a fraction of the
+        // error toward the host value instead of re-anchoring in
+        // one jump. The old hard cap (host + 0.45) pinned the
+        // front between host samples once anchor drift built up
+        // over a long run, so the wipe stepped at the host's
+        // 200ms sampling rate; returning from background
+        // re-anchored via the seek branch and looked smooth
+        // again until drift re-accumulated.
+        double error = host - extrapolated;
+        self.clockAnchorHost += error * 0.25;
+        extrapolated = self.clockAnchorHost +
+            (wall - self.clockAnchorWall);
     }
-    // Never run far ahead of the host value: if the host stalls
-    // next, the front freezes near here instead of retreating.
-    double value = MIN(extrapolated, host + 0.45);
+    // Soft cap: if we run ahead of the host, slow the front
+    // (rate 0.3 on the excess) instead of pinning it, so it
+    // keeps covering continuously while the host catches up.
+    double ahead = extrapolated - host;
+    double value = extrapolated;
+    if (ahead > 0.25) {
+        value = host + 0.25 + (ahead - 0.25) * 0.3;
+    }
     if (value < self.clockLastValue) value = self.clockLastValue;
     self.clockLastValue = value;
     return value;
@@ -1230,6 +1244,32 @@ static NSUInteger YZMusicLibraryContext(void) {
         addObserverForName:UIDeviceOrientationDidChangeNotification
         object:nil queue:[NSOperationQueue mainQueue]
         usingBlock:^(NSNotification *n) { [[YZPlugin shared] tick]; }];
+    // Foreground return: CADisplayLink was paused and the wall
+    // clock kept running, so re-anchor the lyric clock and
+    // restart the link at full rate instead of resuming with a
+    // stale anchor / throttled frame rate.
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidBecomeActiveNotification
+        object:nil queue:[NSOperationQueue mainQueue]
+        usingBlock:^(NSNotification *n) {
+            YZPlugin *plugin = [YZPlugin shared];
+            plugin.clockAnchorWall = 0;
+            [plugin.displayLink invalidate];
+            plugin.displayLink = nil;
+            if ([plugin isPlayerOpen]) [plugin startDisplayLink];
+            YZLog(@"foreground: lyric clock re-anchored");
+            [plugin tick];
+        }];
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+        object:nil queue:[NSOperationQueue mainQueue]
+        usingBlock:^(NSNotification *n) {
+            YZPlugin *plugin = [YZPlugin shared];
+            [plugin.coverCache removeAllObjects];
+            [plugin.bgCache removeAllObjects];
+            [YZBlurCache() removeAllObjects];
+            YZLog(@"memory warning: image caches cleared");
+        }];
     // First frames matter: tick immediately and at 50ms for the
     // first two seconds so the custom bar is in place before the
     // host chrome can flash (previously first tick waited 0.5s).
