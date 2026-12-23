@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.14";
+static NSString *const kVersion = @"YingziPlayer v1.5.15";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -266,10 +266,43 @@ static void YZLayoutImmersiveCover(UIImageView *cover,
             (id)[UIColor blackColor].CGColor,
             (id)[UIColor blackColor].CGColor,
             (id)[UIColor clearColor].CGColor];
-        fade.locations = @[@0, @0.68, @1];
+        fade.locations = @[@0, @0.42, @1];
         cover.layer.mask = fade;
     }
     fade.frame = cover.bounds;
+}
+
+/// Average color of the cover's bottom strip, so the lower
+/// background is tinted from the cover itself (same hue family)
+/// instead of a fixed dark shade — cover + lyrics read as one
+/// picture, no two-region seam (v1.5.15 feedback).
+static UIColor *YZCoverBottomColor(UIImage *image) {
+    if (!image) return nil;
+    CGImageRef cg = image.CGImage;
+    if (!cg) return nil;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (!w || !h) return nil;
+    size_t stripH = MAX(1, h / 8);
+    CGImageRef strip = CGImageCreateWithImageInRect(cg,
+        CGRectMake(0, h - stripH, w, stripH));
+    if (!strip) return nil;
+    unsigned char px[4] = {0, 0, 0, 0};
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, 1, 1, 8, 4, cs,
+        kCGImageAlphaPremultipliedLast);
+    UIColor *color = nil;
+    if (ctx) {
+        CGContextDrawImage(ctx, CGRectMake(0, 0, 1, 1), strip);
+        // Darken a touch for lyric contrast, keep the hue.
+        color = [UIColor colorWithRed:px[0] / 255.0 * 0.72
+                                green:px[1] / 255.0 * 0.72
+                                 blue:px[2] / 255.0 * 0.72
+                                alpha:1];
+        CGContextRelease(ctx);
+    }
+    CGColorSpaceRelease(cs);
+    CGImageRelease(strip);
+    return color;
 }
 
 static void YZSetSkeletonPulse(UIView *view, BOOL on) {
@@ -891,6 +924,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, copy) NSString *pendingTitle;
 @property (nonatomic, copy) NSString *pendingArtist;
 @property (nonatomic, strong) UIImage *pendingCover;
+@property (nonatomic, strong) UIImage *tintSourceImage;
 @property (nonatomic, strong) UIImage *pendingBackground;
 @property (nonatomic, assign) NSTimeInterval pendingUntil;
 @property (nonatomic, strong) MPMediaItemArtwork *pendingOldArtwork;
@@ -2450,6 +2484,12 @@ static NSUInteger YZMusicLibraryContext(void) {
         [[UIColor whiteColor] colorWithAlphaComponent:0.08];
     previewBg.image = [pic isKindOfClass:[NSString class]]
         ? (self.bgCache[pic] ?: self.coverCache[pic]) : nil;
+    UIColor *previewTint = YZCoverBottomColor(
+        [pic isKindOfClass:[NSString class]]
+            ? self.coverCache[pic] : nil);
+    [preview viewWithTag:8076].backgroundColor = previewTint
+        ? [previewTint colorWithAlphaComponent:0.55]
+        : [[UIColor blackColor] colorWithAlphaComponent:0.25];
     UIImageView *cover = [preview viewWithTag:8071];
     YZLayoutImmersiveCover(cover, width, coverHeight);
     cover.image = [pic isKindOfClass:[NSString class]]
@@ -2758,7 +2798,15 @@ static NSUInteger YZMusicLibraryContext(void) {
         ? self.pendingBackground : coverImage;
     if (bgImage && bg.image != bgImage) bg.image = bgImage;
     [root viewWithTag:8001].frame = root.bounds;
-    [root viewWithTag:8002].frame = root.bounds;
+    UIView *shade = [root viewWithTag:8002];
+    shade.frame = root.bounds;
+    if (bgImage && bgImage != self.tintSourceImage) {
+        self.tintSourceImage = bgImage;
+        UIColor *tint = YZCoverBottomColor(bgImage);
+        shade.backgroundColor = tint
+            ? [tint colorWithAlphaComponent:0.55]
+            : [[UIColor blackColor] colorWithAlphaComponent:0.25];
+    }
     UIView *searchButton = [root viewWithTag:8095];
     searchButton.frame = CGRectMake(width - 16 - 44, safeTop + 4, 44, 44);
     searchButton.hidden = self.fullLyrics;
