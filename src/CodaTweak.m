@@ -7846,11 +7846,8 @@ static void collectAccessibleElementsInView(UIView *view,
     double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
     if (duration <= 0) duration = self.cachedSongDuration;
     double elapsed = [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
-    double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
-    NSDate *stamp = info[MPNowPlayingInfoPropertyPlaybackDate];
-    if (rate > 0 && stamp) {
-        elapsed += [[NSDate date] timeIntervalSinceDate:stamp] * rate;
-    }
+    // Elapsed is refreshed by the host writes + our 0.25s timer;
+    // no playback-date extrapolation (key not exposed to ObjC).
     double fraction = duration > 0 ? MAX(0, MIN(1, elapsed / duration)) : 0;
     [root viewWithTag:9462].frame = CGRectMake(0, 0,
         track.bounds.size.width * fraction, 3);
