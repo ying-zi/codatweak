@@ -1,0 +1,214 @@
+// YingziBridge — reads host (Coda) model state via Swift Mirror and
+// calls host native functions. Source evidence (ying-zi/Coda main):
+//   PlayerService.lyrics: ParsedLyrics?   (Core/Player/PlayerService.swift:254)
+//   ParsedLyrics.lines: [LyricLine]       (Core/Models/LyricsParser.swift:39)
+//   LyricLine { id, time, text, ... }     (LyricsParser.swift:11)
+//   PlayerService.queue/shuffledQueue/playNextList/currentIndex/
+//     currentTrack/shuffleEnabled         (PlayerService.swift:122-291)
+//   Track { id, name, artists, ... }      (Core/Models/Track.swift:40)
+//   AccountStore.likedTrackIDs: Set<Int>  (Core/Storage/AccountStore.swift:12)
+//   AccountStore.toggleLike(trackID:) async (AccountStore.swift:333)
+//   MusicLibrary.songComments(id:sort:offset:before:limit:)
+//     async throws -> SongCommentsPage    (MusicLibrary+Routing.swift:194)
+//   SongComment { commentId, user{nickname}, content, likedCount }
+//                                         (Core/Models/SongComment.swift)
+// @Published wrappers are unwrapped by recursive Mirror search, so
+// no field offsets are hardcoded.
+
+import Foundation
+
+// MARK: - Mirror helpers
+
+private func childValue(_ value: Any, _ label: String) -> Any? {
+    for child in Mirror(reflecting: value).children {
+        if child.label == label || child.label == "_" + label {
+            return child.value
+        }
+    }
+    return nil
+}
+
+/// Depth-first search for a value whose Mirror satisfies `match`.
+private func deepFind(_ value: Any, depth: Int = 0,
+                      match: (Mirror) -> Bool) -> Any? {
+    if depth > 6 { return nil }
+    let mirror = Mirror(reflecting: value)
+    if match(mirror) { return value }
+    for child in mirror.children {
+        if let found = deepFind(child.value, depth: depth + 1, match: match) {
+            return found
+        }
+    }
+    return nil
+}
+
+private func mirrorChildren(_ value: Any) -> [String: Any] {
+    var out: [String: Any] = [:]
+    for child in Mirror(reflecting: value).children {
+        if let label = child.label { out[label] = child.value }
+    }
+    return out
+}
+
+/// Unwrap Optional / Published layers down to a struct with `label`.
+private func structWithChild(_ value: Any, _ label: String) -> Any? {
+    deepFind(value) { mirror in
+        mirror.children.contains { $0.label == label }
+    }
+}
+
+private func trackRow(_ track: Any) -> [String: Any]? {
+    let fields = mirrorChildren(track)
+    guard let id = fields["id"] as? Int,
+          let name = fields["name"] as? String else { return nil }
+    var artist = ""
+    if let artists = fields["artists"] {
+        let names = Mirror(reflecting: artists).children.compactMap {
+            mirrorChildren($0.value)["name"] as? String
+        }
+        artist = names.joined(separator: " / ")
+    }
+    return ["id": id, "name": name, "artist": artist]
+}
+
+private func trackArray(_ value: Any?) -> [[String: Any]] {
+    guard let value else { return [] }
+    // The stored property may sit inside Published storage.
+    let array = deepFind(value) { mirror in
+        mirror.displayStyle == .collection &&
+        mirror.children.contains {
+            mirrorChildren($0.value)["id"] is Int &&
+            mirrorChildren($0.value)["name"] is String
+        }
+    }
+    guard let array else { return [] }
+    return Mirror(reflecting: array).children.compactMap {
+        trackRow($0.value)
+    }
+}
+
+private func intValue(_ value: Any?) -> Int? {
+    guard let value else { return nil }
+    if let int = value as? Int { return int }
+    let found = deepFind(value) { $0.subjectType == Int.self }
+    return found as? Int
+}
+
+private func boolValue(_ value: Any?) -> Bool {
+    guard let value else { return false }
+    if let bool = value as? Bool { return bool }
+    let found = deepFind(value) { $0.subjectType == Bool.self }
+    return (found as? Bool) ?? false
+}
+
+// MARK: - Host native function shapes (static MusicLibrary methods)
+
+enum YZSongCommentSort: String { case hot, latest }
+
+struct YZCommentAuthor { let userId: Int; let nickname: String; let avatarUrl: String? }
+struct YZCommentReply { let user: YZCommentAuthor?; let content: String? }
+struct YZSongComment {
+    let commentId: Int
+    let user: YZCommentAuthor
+    let content: String
+    let time: Double
+    var likedCount: Int
+    var liked: Bool
+    let beReplied: [YZCommentReply]
+}
+struct YZSongCommentsPage {
+    let comments: [YZSongComment]
+    let hotComments: [YZSongComment]
+    let total: Int?
+    let more: Bool?
+}
+
+private typealias SongCommentsFn = @convention(swift)
+    (Int, YZSongCommentSort, Int, Double, Int) async throws -> YZSongCommentsPage
+
+// AccountStore.toggleLike(trackID:) async — imported by mangled name.
+// ObjC side verifies the symbol exists in the host before we call it.
+final class YZAccountShim {
+    @_silgen_name("_$s8CodaCore12AccountStoreC10toggleLike7trackIDySi_tYaF")
+    func toggleLike(trackID: Int) async
+}
+
+@objc final class YZBridge: NSObject {
+
+    /// [[t: seconds, s: text], ...] from PlayerService.lyrics.
+    @objc static func lyricLines(_ service: AnyObject) -> [[String: Any]] {
+        guard let stored = childValue(service, "lyrics"),
+              let parsed = structWithChild(stored, "lines"),
+              let lines = mirrorChildren(parsed)["lines"] else { return [] }
+        var out: [[String: Any]] = []
+        for element in Mirror(reflecting: lines).children {
+            let fields = mirrorChildren(element.value)
+            guard let time = fields["time"] as? Double,
+                  let text = fields["text"] as? String,
+                  !text.isEmpty else { continue }
+            out.append(["t": time, "s": text])
+        }
+        return out.sorted { ($0["t"] as? Double ?? 0) < ($1["t"] as? Double ?? 0) }
+    }
+
+    @objc static func currentTrackID(_ service: AnyObject) -> Int {
+        guard let stored = childValue(service, "currentTrack"),
+              let track = structWithChild(stored, "id"),
+              let id = mirrorChildren(track)["id"] as? Int else { return 0 }
+        return id
+    }
+
+    /// Upcoming rows: playNextList + active queue after currentIndex,
+    /// matching PlayerService.upcomingTracks / jumpToUpcoming(at:).
+    @objc static func upcomingRows(_ service: AnyObject) -> [[String: Any]] {
+        let shuffle = boolValue(childValue(service, "shuffleEnabled"))
+        let queue = trackArray(childValue(service,
+            shuffle ? "shuffledQueue" : "queue"))
+        let inserted = trackArray(childValue(service, "playNextList"))
+        let index = intValue(childValue(service, "currentIndex")) ?? -1
+        var rows = inserted
+        if index + 1 < queue.count {
+            rows += Array(queue[(index + 1)...])
+        }
+        return rows
+    }
+
+    @objc static func isLiked(_ account: AnyObject, trackID: Int) -> Bool {
+        guard trackID != 0,
+              let stored = childValue(account, "likedTrackIDs") else {
+            return false
+        }
+        let set = deepFind(stored) { $0.subjectType == Set<Int>.self }
+        return (set as? Set<Int>)?.contains(trackID) ?? false
+    }
+
+    /// Host AccountStore.toggleLike — updates liked set, toasts and
+    /// Now Playing like state itself.
+    @objc static func toggleLike(_ account: AnyObject, trackID: Int) {
+        guard trackID != 0 else { return }
+        let shim = unsafeBitCast(account, to: YZAccountShim.self)
+        Task { @MainActor in
+            await shim.toggleLike(trackID: trackID)
+        }
+    }
+
+    /// Host MusicLibrary.songComments via shape-resolved symbol.
+    @objc static func loadComments(trackID: Int, fnPointer: UInt,
+                                   completion: @escaping ([[String: Any]]) -> Void) {
+        guard trackID != 0, fnPointer != 0 else { completion([]); return }
+        let fn = unsafeBitCast(fnPointer, to: SongCommentsFn.self)
+        Task { @MainActor in
+            do {
+                let page = try await fn(trackID, .hot, 0, 0, 30)
+                let rows = (page.hotComments + page.comments).map {
+                    ["name": $0.user.nickname,
+                     "content": $0.content,
+                     "likes": $0.likedCount] as [String: Any]
+                }
+                completion(rows)
+            } catch {
+                completion([])
+            }
+        }
+    }
+}
