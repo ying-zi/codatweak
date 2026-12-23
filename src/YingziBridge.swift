@@ -206,6 +206,16 @@ private struct YZThickClosure {
         return (progress ?? -1) + Double(steps) / 10.0
     }
 
+    /// Host lyrics load state (PlayerService.swift:265/271):
+    /// lyricsLoadFailed is set when a finished load found no
+    /// lyrics; lyricsSourceLoading while a fetch is in flight.
+    /// Lets the UI stay blank while loading and only show
+    /// 「暂无歌词」once the host confirms there are none.
+    @objc static func lyricsLoadState(_ service: AnyObject) -> [String: Any] {
+        ["loading": boolValue(childValue(service, "lyricsSourceLoading")),
+         "failed": boolValue(childValue(service, "lyricsLoadFailed"))]
+    }
+
     @objc static func isPlaying(_ service: AnyObject) -> Bool {
         boolValue(childValue(service, "isPlaying"))
     }
