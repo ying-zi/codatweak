@@ -24,15 +24,21 @@ jobs:
 
       - name: Build dylib (arm64, min iOS 16.0)
         run: |
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
-            -fobjc-arc -O2 -Wall -dynamiclib \
-            -o YingziPlayer.dylib src/YingziPlayer.m \
+            -fobjc-arc -O2 -Wall -c src/YingziPlayer.m -o YingziPlayer.o
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 \
+            -sdk "$SDK" -O -parse-as-library -c src/YingziBridge.swift \
+            -o YingziBridge.o
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -dynamiclib -o YingziPlayer.dylib YingziPlayer.o YingziBridge.o \
             -Xlinker -install_name -Xlinker @executable_path/Frameworks/YingziPlayer.dylib \
+            -Xlinker -undefined -Xlinker dynamic_lookup \
             -framework UIKit -framework Foundation \
             -framework MediaPlayer -framework QuartzCore -framework CoreGraphics
           file YingziPlayer.dylib
           otool -L YingziPlayer.dylib
-          strings YingziPlayer.dylib | grep -F 'YingziPlayer v1.0'
+          strings YingziPlayer.dylib | grep -F 'YingziPlayer v1.1'
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
