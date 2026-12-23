@@ -29,7 +29,7 @@ jobs:
             -o YingziPlayer.dylib src/YingziPlayer.m \
             -Xlinker -install_name -Xlinker @executable_path/Frameworks/YingziPlayer.dylib \
             -framework UIKit -framework Foundation \
-            -framework MediaPlayer -framework QuartzCore
+            -framework MediaPlayer -framework QuartzCore -framework CoreGraphics
           file YingziPlayer.dylib
           otool -L YingziPlayer.dylib
           strings YingziPlayer.dylib | grep -F 'YingziPlayer v1.0'
