@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.4.1";
+static NSString *const kVersion = @"YingziPlayer v1.4.2-diag";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -779,6 +779,14 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// paused. Native foreground playback is not subject to
 /// web-style autoplay limits; AVAudioSession is host-managed.
 - (void)launchSequenceIfNeeded {
+    // DIAG v1.4.2: autoplay + launch-open disabled to bisect
+    // the v1.4 SIGBUS. Everything else (swizzle-early, swipe,
+    // lyrics seek, karaoke) stays on.
+    if (!self.launchSequenceDone) {
+        self.launchSequenceDone = YES;
+        YZLog(@"diag: launch sequence disabled (no autoplay/open)");
+    }
+    return;
     if (self.launchSequenceDone) return;
     if (UIApplication.sharedApplication.applicationState !=
         UIApplicationStateActive) return;
@@ -2129,6 +2137,7 @@ static void YZInit(void) {
                   [path containsString:@"LiveContainer"];
     if (!isCoda) return;
     NSLog(@"%@ loaded", kVersion);
+    YZLog(@"diag: constructor, swizzling tab controller");
     Method method = class_getInstanceMethod(
         [MPNowPlayingInfoCenter class],
         @selector(setNowPlayingInfo:));
