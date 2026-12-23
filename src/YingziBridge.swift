@@ -233,7 +233,16 @@ private struct YZThickClosure {
     }
 
     /// [previous, next] rows for swipe preview (empty dict when
-    /// none). Next prefers playNextList head, matching advance.
+    /// none).
+    ///
+    /// Next-track rule (user-observed): read the playlist once
+    /// after each track starts/loads. If the queue still has a
+    /// next track (playNextList head first, then queue after
+    /// currentIndex), that is the next track to preload. Only
+    /// when the queue has no next do we fall back to the host
+    /// FM / daily-recommend upcoming logic (fmUpcoming, which
+    /// PlayerService advanceFM pops) to learn what plays next.
+    /// `nextSource` tags which branch supplied the row, for logs.
     @objc static func neighborRows(_ service: AnyObject) -> [[String: Any]] {
         let shuffle = boolValue(childValue(service, "shuffleEnabled"))
         let queue = trackArray(childValue(service,
@@ -242,13 +251,17 @@ private struct YZThickClosure {
         let index = intValue(childValue(service, "currentIndex")) ?? -1
         let prev: [String: Any] = index > 0 && index - 1 < queue.count
             ? queue[index - 1] : [:]
-        // FM / daily-recommend style sources keep the upcoming
-        // tracks in fmUpcoming, not the queue (PlayerService
-        // advanceFM pops fmUpcoming.removeFirst()); reading it
-        // gives the real next track for preview + precache.
-        let fm = trackArray(childValue(service, "fmUpcoming"))
-        let next: [String: Any] = inserted.first ?? fm.first
-            ?? (index + 1 < queue.count ? queue[index + 1] : [:])
+        var next: [String: Any] = [:]
+        var source = "none"
+        if let head = inserted.first {
+            next = head; source = "playNext"
+        } else if index + 1 < queue.count {
+            next = queue[index + 1]; source = "queue"
+        } else if let fm = trackArray(childValue(service,
+                                                 "fmUpcoming")).first {
+            next = fm; source = "fmUpcoming"
+        }
+        if !next.isEmpty { next["nextSource"] = source }
         return [prev, next]
     }
 
