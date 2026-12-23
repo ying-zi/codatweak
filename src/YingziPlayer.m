@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.4";
+static NSString *const kVersion = @"YingziPlayer v1.5.5";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -2365,11 +2365,22 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
 
     if (lyricSnapshot) {
-        // New group starts one row low and slides up into place
-        // while the old snapshot slides up and fades: rows move
-        // continuously, highlight stays on row 2 at rest.
+        // Whole group rolls up first/simultaneously: the new
+        // group starts one row low (next line sitting at row 3)
+        // and slides up while the old snapshot slides up and
+        // fades. The incoming line becomes the highlight DURING
+        // the roll — it starts at frosted-row size/clarity and
+        // grows to full highlight as it lands on row 2 — instead
+        // of switching to highlight in place before scrolling.
         lyricRows.transform =
             CGAffineTransformMakeTranslation(0, labelHeight);
+        UILabel *incoming = [lyricArea viewWithTag:8022];
+        CGFloat rowWidth = MAX(0, width - 48);
+        CGFloat startScale = 0.72;
+        incoming.transform = CGAffineTransformMake(
+            startScale, 0, 0, startScale,
+            -(1 - startScale) * rowWidth / 2, 0);
+        incoming.alpha = 0.6;
         [UIView animateWithDuration:0.45 delay:0
             options:UIViewAnimationOptionCurveEaseInOut |
                     UIViewAnimationOptionAllowUserInteraction
@@ -2378,7 +2389,11 @@ static NSUInteger YZMusicLibraryContext(void) {
                 lyricSnapshot.transform =
                     CGAffineTransformMakeTranslation(0, -labelHeight);
                 lyricSnapshot.alpha = 0;
+                incoming.transform = CGAffineTransformIdentity;
+                incoming.alpha = 1;
             } completion:^(BOOL finished) {
+                incoming.transform = CGAffineTransformIdentity;
+                incoming.alpha = 1;
                 [lyricSnapshot removeFromSuperview];
             }];
     }
@@ -2897,9 +2912,23 @@ static NSUInteger YZMusicLibraryContext(void) {
         [self updateFullLyrics:[root viewWithTag:8030]];
     } else {
         UIView *lyricArea = [root viewWithTag:8020];
+        NSInteger idx = [self currentLyricIndex:now];
+        // Line change must start the group slide in the SAME
+        // frame the highlight text changes. This per-frame path
+        // used to swap the karaoke text instantly while the
+        // slide waited for the 0.5s tick's refreshPlayer, so the
+        // next line first switched in place, then scrolled up
+        // (order reversed, user feedback). refreshPlayer
+        // snapshots the old group and starts the slide; only
+        // then do we write the new highlight text, which rolls
+        // into row 2 with the group.
+        if (idx >= 0 && self.previewIndexValid &&
+            idx == self.lastPreviewIndex + 1) {
+            [self refreshPlayer];
+            lyricArea = [root viewWithTag:8020];
+        }
         YZKaraokeLabel *current =
             (YZKaraokeLabel *)[lyricArea viewWithTag:8022];
-        NSInteger idx = [self currentLyricIndex:now];
         if (current && idx >= 0 &&
             idx < (NSInteger)self.hostLyrics.count) {
             double next = idx + 1 < (NSInteger)self.hostLyrics.count
@@ -2907,7 +2936,9 @@ static NSUInteger YZMusicLibraryContext(void) {
             current.text = self.hostLyrics[idx][@"s"];
             current.sweep = [self karaokeSweepForLine:
                 self.hostLyrics[idx] nextTime:next at:now];
-            current.alpha = 1;
+            // Don't stomp the slide-in alpha/transform transition
+            // (incoming line grows into the highlight mid-roll).
+            if (!current.layer.animationKeys.count) current.alpha = 1;
         } else if (current) {
             current.sweep = -1;
         }
