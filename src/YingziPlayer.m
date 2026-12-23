@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.18";
+static NSString *const kVersion = @"YingziPlayer v1.5.19";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -258,9 +258,14 @@ static UIImageView *YZSkeletonNote(NSInteger tag) {
 /// background / lyrics below, so it still reads as one picture.
 static void YZLayoutImmersiveCover(UIImageView *cover,
                                    CGFloat width,
-                                   CGFloat coverHeight) {
+                                   CGFloat coverHeight,
+                                   CGFloat top) {
     cover.contentMode = UIViewContentModeScaleAspectFit;
-    cover.frame = CGRectMake(0, 0, width, MIN(coverHeight, width));
+    // Shifted below the top safe area (v1.5.19): cover text at
+    // the top edge was hidden behind the Dynamic Island / status
+    // bar. The vacated strip above is filled by the mirrored
+    // blurred top-strip extension (YZCoverTopBlurImage).
+    cover.frame = CGRectMake(0, top, width, MIN(coverHeight, width));
     cover.layer.cornerRadius = 0;
     CAGradientLayer *fade;
     if ([cover.layer.mask isKindOfClass:[CAGradientLayer class]]) {
@@ -275,6 +280,60 @@ static void YZLayoutImmersiveCover(UIImageView *cover,
         cover.layer.mask = fade;
     }
     fade.frame = cover.bounds;
+}
+
+/// Blurred image of the cover's top strip, stretched (mirrored)
+/// into the safe-area strip above the shifted-down cover so the
+/// top reads as the same picture continuing up, no seam and no
+/// two-region split (v1.5.19 feedback). Cached on the source
+/// image pointer: refreshPlayer runs twice a second.
+static UIImage *YZCoverTopBlurImage(UIImage *image) {
+    if (!image) return nil;
+    static __weak UIImage *cachedSource;
+    static UIImage *cachedResult;
+    if (cachedSource == image && cachedResult) return cachedResult;
+    CGImageRef cg = image.CGImage;
+    if (!cg) return nil;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (!w || !h) return nil;
+    size_t stripH = MAX(1, h / 6);
+    CGImageRef strip = CGImageCreateWithImageInRect(cg,
+        CGRectMake(0, 0, w, stripH));
+    if (!strip) return nil;
+    UIImage *stripImage = [UIImage imageWithCGImage:strip];
+    CGImageRelease(strip);
+    CGFloat sw = 160;
+    CGFloat sh = MAX(24, sw * stripImage.size.height /
+                   MAX(stripImage.size.width, 1));
+    UIGraphicsImageRendererFormat *fmt =
+        [[UIGraphicsImageRendererFormat alloc] init];
+    fmt.scale = 1;
+    fmt.opaque = YES;
+    UIImage *small = [[[UIGraphicsImageRenderer alloc]
+        initWithSize:CGSizeMake(sw, sh) format:fmt]
+        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            [stripImage drawInRect:CGRectMake(0, 0, sw, sh)];
+        }];
+    UIImage *result = YZCIBlur(small, 18) ?:
+        YZDownscaleBlur(small, 0.08);
+    cachedSource = image;
+    cachedResult = result;
+    return result;
+}
+
+/// Lay out the top extension: fills 0..coverTop (plus a 2pt
+/// overlap under the cover edge), mirrored vertically so its
+/// bottom row matches the cover's top row.
+static void YZLayoutTopExtension(UIImageView *ext, CGFloat width,
+                                 CGFloat coverTop, UIImage *cover) {
+    ext.transform = CGAffineTransformIdentity;
+    ext.frame = CGRectMake(0, 0, width, coverTop + 2);
+    ext.contentMode = UIViewContentModeScaleToFill;
+    ext.clipsToBounds = YES;
+    ext.transform = CGAffineTransformMakeScale(1, -1);
+    UIImage *blur = YZCoverTopBlurImage(cover);
+    if (ext.image != blur) ext.image = blur;
+    ext.hidden = blur == nil || coverTop <= 0;
 }
 
 /// Average color of the cover's bottom strip, so the lower
@@ -1961,6 +2020,10 @@ static NSUInteger YZMusicLibraryContext(void) {
         [[UIColor blackColor] colorWithAlphaComponent:0.25];
     shade.userInteractionEnabled = NO;
     [root addSubview:shade];
+    UIImageView *topExt = [[UIImageView alloc] init];
+    topExt.tag = 8003;
+    topExt.userInteractionEnabled = NO;
+    [root addSubview:topExt];
 
     UIImageView *cover = [[UIImageView alloc] init];
     cover.tag = 8010;
@@ -2152,6 +2215,10 @@ static NSUInteger YZMusicLibraryContext(void) {
     previewShade.autoresizingMask = UIViewAutoresizingFlexibleWidth |
         UIViewAutoresizingFlexibleHeight;
     [preview addSubview:previewShade];
+    UIImageView *previewTopExt = [[UIImageView alloc] init];
+    previewTopExt.tag = 8069;
+    previewTopExt.userInteractionEnabled = NO;
+    [preview addSubview:previewTopExt];
     UIImageView *previewCover = [[UIImageView alloc] init];
     previewCover.tag = 8071;
     previewCover.contentMode = UIViewContentModeScaleAspectFill;
@@ -2521,7 +2588,10 @@ static NSUInteger YZMusicLibraryContext(void) {
         ? [previewTint colorWithAlphaComponent:0.55]
         : [[UIColor blackColor] colorWithAlphaComponent:0.25];
     UIImageView *cover = [preview viewWithTag:8071];
-    YZLayoutImmersiveCover(cover, width, coverHeight);
+    YZLayoutImmersiveCover(cover, width, coverHeight, safeTop);
+    YZLayoutTopExtension([preview viewWithTag:8069], width, safeTop,
+        [pic isKindOfClass:[NSString class]]
+            ? self.coverCache[pic] : nil);
     cover.image = [pic isKindOfClass:[NSString class]]
         ? self.coverCache[pic] : nil;
     cover.alpha = 1;
@@ -2560,6 +2630,9 @@ static NSUInteger YZMusicLibraryContext(void) {
                             animations:^{
                                 cover.image = image;
                                 previewBg.image = self.bgCache[pic];
+                                YZLayoutTopExtension(
+                                    [preview viewWithTag:8069],
+                                    width, safeTop, image);
                             } completion:nil];
                         note.hidden = YES;
                         YZSetSkeletonPulse(cover, NO);
@@ -2876,8 +2949,11 @@ static NSUInteger YZMusicLibraryContext(void) {
     // Immersive: full-width cover over the upper screen; its
     // faded bottom runs behind the top lyric rows.
     CGFloat coverHeight = MAX(300, titleRowY - 150);
-    YZLayoutImmersiveCover(cover, width, coverHeight);
+    YZLayoutImmersiveCover(cover, width, coverHeight, safeTop);
     cover.hidden = fullLyrics;
+    UIImageView *topExt = [root viewWithTag:8003];
+    YZLayoutTopExtension(topExt, width, safeTop, coverImage);
+    if (fullLyrics) topExt.hidden = YES;
     if (coverImage && cover.image != coverImage) {
         if (cover.image == nil) {
             // Filling a skeleton: crossfade in place, same
