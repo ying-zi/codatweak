@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.17";
+static NSString *const kVersion = @"YingziPlayer v1.5.18";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1845,9 +1845,17 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 - (void)selectTab:(NSInteger)index {
     if ([self isPlayerOpen]) {
-        [self dismissPlayerAnimated:YES completion:^{
-            self.tabs.selectedIndex = index;
-        }];
+        // Switch the underlying tab FIRST, while the full-screen
+        // player still covers it, lay the target out, then drop
+        // the player without animation: one direct cut to the
+        // target page. The old order (animated dismiss, switch
+        // in the completion) revealed the previous tab for a
+        // beat, then jumped — a visible flash (device feedback).
+        self.tabs.selectedIndex = index;
+        [self.tabs.selectedViewController.view layoutIfNeeded];
+        [self.tabs.view layoutIfNeeded];
+        [self dismissPlayerAnimated:NO completion:nil];
+        [self refreshBar];
     } else if (self.tabs.selectedIndex == index) {
         UIViewController *vc = self.tabs.selectedViewController;
         NSMutableArray<UIView *> *stack =
