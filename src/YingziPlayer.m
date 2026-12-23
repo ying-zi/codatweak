@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.13";
+static NSString *const kVersion = @"YingziPlayer v1.5.14";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -246,6 +246,30 @@ static UIImageView *YZSkeletonNote(NSInteger tag) {
     note.userInteractionEnabled = NO;
     note.hidden = YES;
     return note;
+}
+
+/// Immersive cover (v1.5.14): aspectFill across the full width
+/// and upper screen, bottom edge faded out with a gradient
+/// mask into the blurred background / lyrics below. No corner
+/// radius, no stretch (aspectFill crops).
+static void YZLayoutImmersiveCover(UIImageView *cover,
+                                   CGFloat width,
+                                   CGFloat coverHeight) {
+    cover.frame = CGRectMake(0, 0, width, coverHeight);
+    cover.layer.cornerRadius = 0;
+    CAGradientLayer *fade;
+    if ([cover.layer.mask isKindOfClass:[CAGradientLayer class]]) {
+        fade = (CAGradientLayer *)cover.layer.mask;
+    } else {
+        fade = [CAGradientLayer layer];
+        fade.colors = @[
+            (id)[UIColor blackColor].CGColor,
+            (id)[UIColor blackColor].CGColor,
+            (id)[UIColor clearColor].CGColor];
+        fade.locations = @[@0, @0.68, @1];
+        cover.layer.mask = fade;
+    }
+    fade.frame = cover.bounds;
 }
 
 static void YZSetSkeletonPulse(UIView *view, BOOL on) {
@@ -2412,8 +2436,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) - width * 0.15;
     CGFloat progressY = barTop - 18;
     CGFloat titleRowY = progressY - 62;
-    CGFloat side = MIN(width - 48,
-                       MAX(160, titleRowY - safeTop - 190));
+    CGFloat coverHeight = MAX(300, titleRowY - 150);
     // Whole-page blurred background from the precached cover, so
     // the incoming page never shows a black stage. No cover yet:
     // dark skeleton fill under the same blur/shade stack.
@@ -2428,7 +2451,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     previewBg.image = [pic isKindOfClass:[NSString class]]
         ? (self.bgCache[pic] ?: self.coverCache[pic]) : nil;
     UIImageView *cover = [preview viewWithTag:8071];
-    cover.frame = CGRectMake((width - side) / 2, safeTop + 60, side, side);
+    YZLayoutImmersiveCover(cover, width, coverHeight);
     cover.image = [pic isKindOfClass:[NSString class]]
         ? self.coverCache[pic] : nil;
     cover.alpha = 1;
@@ -2746,10 +2769,10 @@ static NSUInteger YZMusicLibraryContext(void) {
     BOOL fullLyrics = self.fullLyrics;
 
     UIImageView *cover = [root viewWithTag:8010];
-    CGFloat coverSide = MIN(width - 48,
-                            MAX(160, titleRowY - safeTop - 190));
-    cover.frame = CGRectMake((width - coverSide) / 2, safeTop + 60,
-                             coverSide, coverSide);
+    // Immersive: full-width cover over the upper screen; its
+    // faded bottom runs behind the top lyric rows.
+    CGFloat coverHeight = MAX(300, titleRowY - 150);
+    YZLayoutImmersiveCover(cover, width, coverHeight);
     cover.hidden = fullLyrics;
     if (coverImage && cover.image != coverImage) {
         if (cover.image == nil) {
@@ -2774,7 +2797,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     YZSetSkeletonPulse(coverNote, !coverNote.hidden);
 
     UIView *lyricArea = [root viewWithTag:8020];
-    CGFloat lyricTop = CGRectGetMaxY(cover.frame) + 16;
+    CGFloat lyricTop = coverHeight - 70;
     lyricArea.frame = CGRectMake(0, lyricTop, width,
                                  MAX(0, titleRowY - lyricTop - 8));
     lyricArea.hidden = fullLyrics;
