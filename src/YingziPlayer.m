@@ -28,9 +28,15 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.12";
+static NSString *const kVersion = @"YingziPlayer v1.5.13";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
+/// Total whitespace under the bar (safe area + gap) halved
+/// (v1.5.13 feedback: library page reserves little at the
+/// bottom, bar sat too high). Bar dips into the safe area.
+static CGFloat YZBarBottomWhitespace(CGFloat safeBottom) {
+    return (safeBottom + kBarBottomGap) / 2;
+}
 static const CGFloat kBarHeight = 56;
 static const CGFloat kSideDiameter = 56;
 
@@ -1703,7 +1709,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat diameter = width * 0.15;
     CGFloat capsuleWidth = width * 0.36;
     CGFloat margin = width * 0.07;
-    CGFloat barY = height - safeBottom - kBarBottomGap - diameter;
+    CGFloat barY = height - YZBarBottomWhitespace(safeBottom) - diameter;
     self.bar.frame = CGRectMake(0, barY, width, diameter);
     self.barDiameter = diameter;
 
@@ -1760,6 +1766,13 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)handleLeftTap  { [self selectTab:0]; }
+/// Magnifier: close our player, land on host explore tab
+/// (index 1 = search). Bar shows neither side selected there.
+- (void)handleSearchTap {
+    YZLog(@"search tap: open explore tab");
+    self.fullLyrics = NO;
+    [self selectTab:1];
+}
 - (void)handleRightTap { [self selectTab:2]; }
 
 - (void)selectTab:(NSInteger)index {
@@ -2118,6 +2131,25 @@ static NSUInteger YZMusicLibraryContext(void) {
     [preview addSubview:previewLine];
     [root addSubview:preview];
 
+    // Top-right magnifier: opens host explore (search) tab.
+    // Cover shifted down (safeTop+60) to reserve this corner.
+    UIButton *search = [UIButton buttonWithType:UIButtonTypeSystem];
+    search.tag = 8095;
+    UIImageSymbolConfiguration *searchCfg =
+        [UIImageSymbolConfiguration configurationWithPointSize:22
+            weight:UIImageSymbolWeightSemibold];
+    [search setImage:[[UIImage systemImageNamed:@"magnifyingglass"]
+        imageByApplyingSymbolConfiguration:searchCfg]
+        forState:UIControlStateNormal];
+    search.tintColor = [UIColor whiteColor];
+    search.layer.shadowColor = [UIColor blackColor].CGColor;
+    search.layer.shadowOpacity = 0.35;
+    search.layer.shadowRadius = 4;
+    search.layer.shadowOffset = CGSizeMake(0, 1);
+    [search addTarget:self action:@selector(handleSearchTap)
+        forControlEvents:UIControlEventTouchUpInside];
+    [root addSubview:search];
+
     UIPanGestureRecognizer *swipe = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(handlePlayerSwipe:)];
     swipe.cancelsTouchesInView = NO;
@@ -2377,7 +2409,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat safeTop = root.safeAreaInsets.top;
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
-    CGFloat barTop = height - safeBottom - kBarBottomGap - width * 0.15;
+    CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) - width * 0.15;
     CGFloat progressY = barTop - 18;
     CGFloat titleRowY = progressY - 62;
     CGFloat side = MIN(width - 48,
@@ -2396,7 +2428,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     previewBg.image = [pic isKindOfClass:[NSString class]]
         ? (self.bgCache[pic] ?: self.coverCache[pic]) : nil;
     UIImageView *cover = [preview viewWithTag:8071];
-    cover.frame = CGRectMake((width - side) / 2, safeTop + 24, side, side);
+    cover.frame = CGRectMake((width - side) / 2, safeTop + 60, side, side);
     cover.image = [pic isKindOfClass:[NSString class]]
         ? self.coverCache[pic] : nil;
     cover.alpha = 1;
@@ -2644,7 +2676,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat safeTop = root.safeAreaInsets.top;
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
-    CGFloat barTop = height - safeBottom - kBarBottomGap - width * 0.15;
+    CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) - width * 0.15;
 
     NSDictionary *info = self.nowPlayingInfo;
     MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
@@ -2704,6 +2736,10 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (bgImage && bg.image != bgImage) bg.image = bgImage;
     [root viewWithTag:8001].frame = root.bounds;
     [root viewWithTag:8002].frame = root.bounds;
+    UIView *searchButton = [root viewWithTag:8095];
+    searchButton.frame = CGRectMake(width - 16 - 44, safeTop + 4, 44, 44);
+    searchButton.hidden = self.fullLyrics;
+    [root bringSubviewToFront:searchButton];
 
     CGFloat progressY = barTop - 18;
     CGFloat titleRowY = progressY - 62;
@@ -2712,7 +2748,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIImageView *cover = [root viewWithTag:8010];
     CGFloat coverSide = MIN(width - 48,
                             MAX(160, titleRowY - safeTop - 190));
-    cover.frame = CGRectMake((width - coverSide) / 2, safeTop + 24,
+    cover.frame = CGRectMake((width - coverSide) / 2, safeTop + 60,
                              coverSide, coverSide);
     cover.hidden = fullLyrics;
     if (coverImage && cover.image != coverImage) {
