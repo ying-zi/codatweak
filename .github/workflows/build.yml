@@ -1,40 +1,42 @@
 name: Build CodaTweak dylib
 
-# Builds the Safari-style bottom-bar dylib for official Coda 0.1.6-beta1.
-# The dylib only uses stable system APIs (UIKit, MediaPlayer, ...), so it
-# does NOT need the iOS 26 SDK — a macos-15 runner (Xcode 16) is enough.
-# No macos-26 runner wait.
-
 on:
   push:
     branches: [main, custom]
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Show toolchain
+      - name: Show toolchain and require iOS 26+ SDK
         run: |
           xcodebuild -version
           xcrun -sdk iphoneos clang --version
+          SDK_VERSION=$(xcrun -sdk iphoneos --show-sdk-version)
+          echo "iphoneos SDK $SDK_VERSION"
+          python3 -c "import sys; v=tuple(map(int,'$SDK_VERSION'.split('.'))); sys.exit(0 if v >= (26,0) else 1)"
 
       - name: Build dylib (arm64, min iOS 16.0)
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
-            -dynamiclib \
-            -install_name @executable_path/Frameworks/CodaTweak.dylib \
-            -fobjc-arc -O2 \
-            -o CodaTweak.dylib src/CodaTweak.m \
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -c src/CodaTweak.m -o CodaTweak.o
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -c src/WidgetBridge.m -o WidgetBridge.o
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -O -emit-library \
+            -o CodaTweak.dylib src/WidgetReload.swift CodaTweak.o WidgetBridge.o \
+            -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaTweak.dylib \
             -framework UIKit -framework Foundation \
             -framework CoreGraphics -framework QuartzCore \
-            -framework MediaPlayer -framework AVFoundation
+            -framework MediaPlayer -framework AVFoundation -framework WidgetKit
           file CodaTweak.dylib
           otool -L CodaTweak.dylib
-          otool -l CodaTweak.dylib | grep -A2 LC_ID_DYLIB
+          strings CodaTweak.dylib | grep -F 'CodaTweak v2.4'
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
