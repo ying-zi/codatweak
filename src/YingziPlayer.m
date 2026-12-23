@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.10";
+static NSString *const kVersion = @"YingziPlayer v1.5.11";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -454,11 +454,18 @@ __asm__(
     "  mov x16, x0\n  mov x20, x1\n  mov x0, x2\n  mov x1, x3\n"
     "  blr x16\n"
     "  ldp x20, x30, [sp], #16\n  ret\n"
+    ".globl _YZSwiftDoubleGetter\n.private_extern _YZSwiftDoubleGetter\n"
+    "_YZSwiftDoubleGetter:\n"       // x0=fn x1=self -> d0
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n  mov x20, x1\n  mov x0, #0\n"
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n  ret\n"
 );
 extern void YZSwiftVoid(uintptr_t fn, id self);
 extern void YZSwiftBool(uintptr_t fn, id self, BOOL arg);
 extern void YZSwiftSeek(uintptr_t fn, id self, double seconds);
 extern void YZSwiftTwoInts(uintptr_t fn, id self, long a, long b);
+extern double YZSwiftDoubleGetter(uintptr_t fn, id self);
 
 #pragma mark - Host binary symbol resolution
 
@@ -603,7 +610,7 @@ static uintptr_t YZLookupSymbolShapeLogged(const char *prefix,
 #pragma mark - PlayerService bridge
 
 static uintptr_t gSharedStorage, gToggle, gPrevious, gNext, gSeek, gMetadata,
-    gShowNowPlayingSetter;
+    gShowNowPlayingSetter, gLyricsCursorTime;
 static BOOL gBridgeResolved;
 
 static void YZResolveBridge(void) {
@@ -623,6 +630,13 @@ static void YZResolveBridge(void) {
     gMetadata = YZLookupSymbol("_$s8CodaCore13PlayerServiceCMa");
     gShowNowPlayingSetter = YZLookupSymbol(
         "_$s8CodaCore13PlayerServiceC14showNowPlayingSbvs");
+    gLyricsCursorTime = YZLookupSymbol(
+        "_$s8CodaCore12LyricsCursorC12playbackTimeSdvg");
+    if (!gLyricsCursorTime) {
+        gLyricsCursorTime = YZLookupSymbolShapeLogged(
+            "_$s8CodaCore12LyricsCursorC", "12playbackTime",
+            "Sdvg", "lyricsCursor.playbackTime");
+    }
 }
 
 static id YZPlayerService(void) {
@@ -680,6 +694,7 @@ static BOOL YZSeekTo(double seconds) {
 + (BOOL)isPlaying:(id)service;
 + (NSDictionary *)lyricsLoadState:(id)service;
 + (BOOL)nativePlayerShown:(id)service;
++ (id)lyricsCursor:(id)service;
 + (NSArray<NSDictionary *> *)upcomingRows:(id)service;
 + (NSArray<NSDictionary *> *)neighborRows:(id)service;
 + (BOOL)isLiked:(id)account trackID:(NSInteger)trackID;
@@ -1024,6 +1039,32 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// real seek (host jump) or track change.
 - (double)playbackTime {
     id svc = YZPlayerService();
+    // Native mechanism first: the host karaoke view draws from
+    // LyricsCursor.playbackTime — anchor + rate projection,
+    // slew-corrected on engine samples, frozen (rate 0) while
+    // buffering. Reading that same projected time per frame is
+    // what makes the wipe continuous; our own extrapolation
+    // from the coarse published progress quantized it.
+    if (svc && gLyricsCursorTime &&
+        YZInTextSegment(gLyricsCursorTime)) {
+        id cursor = [YZBridge lyricsCursor:svc];
+        if (cursor) {
+            double native = YZSwiftDoubleGetter(
+                gLyricsCursorTime, cursor);
+            if (isfinite(native) && native >= 0 &&
+                (self.songDuration <= 0 ||
+                 native <= self.songDuration + 60)) {
+                static BOOL loggedNativeClock;
+                if (!loggedNativeClock) {
+                    loggedNativeClock = YES;
+                    YZLog(@"lyric clock: native LyricsCursor "
+                          @"playbackTime=%.3f", native);
+                }
+                self.clockLastValue = native;
+                return native;
+            }
+        }
+    }
     double host = -1;
     if (svc) host = [YZBridge playbackTime:svc];
     if (host < 0) {
