@@ -2324,6 +2324,20 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) BOOL npSwipeCommitted;
 @property (nonatomic, assign) CGPoint npSwipeStart;
 @property (nonatomic, assign) BOOL npSwipeEligible;
+// custom QQ-style player: lyric preview overlay + control masks.
+@property (nonatomic, weak) UIView *npPreviewView;
+@property (nonatomic, strong) NSArray<UILabel *> *npPreviewLabels;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIView *> *npMaskViews;
+@property (nonatomic, weak) UITapGestureRecognizer *npBlankTap;
+@property (nonatomic, strong) NSDictionary<NSString *, NSValue *> *npAXFrames;
+@property (nonatomic, strong) NSArray<NSString *> *npAXLyricLines;
+@property (nonatomic, strong) NSArray<NSValue *> *npAXLyricFrames;
+@property (nonatomic, assign) BOOL npPanelOpen;
+@property (nonatomic, weak) id npLyricsToggleElement;
+@property (nonatomic, assign) CGFloat npUtilityMinY;
+@property (nonatomic, copy) NSString *npCurrentLyricLine;
+@property (nonatomic, copy) NSString *npLyricSongKey;
+@property (nonatomic, strong) NSMutableDictionary *npLyricCache;
 @property (nonatomic, weak) UIVisualEffectView *middleCapsule;
 @property (nonatomic, weak) UIView *miniContent;
 @property (nonatomic, weak) UIImageView *coverView;
@@ -2748,6 +2762,11 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (BOOL)isNativeMiniPlayerGraphicsView:(UIView *)view inWindow:(UIWindow *)window;
 - (BOOL)activateAccessoryViaAccessibility:(UIView *)accessory inWindow:(UIWindow *)window;
 - (CGRect)accessibilityFrameOf:(id)element;
+// custom QQ-style player (defined with the NP adjustments below).
+- (void)recordLyricPreviewLine:(NSString *)line atElapsed:(double)elapsed;
+- (void)layoutNowPlayingPreviewInView:(UIView *)root;
+- (void)handleLyricPreviewTap:(UITapGestureRecognizer *)tap;
+- (void)handleNowPlayingBlankTap:(UITapGestureRecognizer *)tap;
 // v1.27 fix #16 (passthrough): hitTest forwarding + window
 // recognizers + the 0.4s verify/fallback (defined below their
 // callers).
@@ -4862,6 +4881,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (!self.seenRealPlaybackWrite)
             self.realPlaybackAnchorElapsed = -1;
     }
+    // custom QQ-style player: record lyric lines for the preview.
+    // A title that differs from the cached song title on the same
+    // song is the current lock-screen lyric line; accumulate them
+    // with their elapsed times (persisted per song) so the preview
+    // can show previous/current/next lines. Next lines only exist
+    // after they have played once (or via the AX lyric scrape).
+    if (self.cachedSongTitle.length > 0 &&
+        ![title isEqualToString:self.cachedSongTitle] && elapsed >= 0) {
+        [self recordLyricPreviewLine:title atElapsed:elapsed];
+    }
     self.lastRawInfoTitle = title;
     self.lastRawInfoArtist = artist;
     if (elapsed >= 0) self.lastInfoElapsed = elapsed;
@@ -6563,6 +6592,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     return icon;
 }
 
+// Forward declaration: defined with the accessibility fallback below.
+static void collectAccessibleElementsInView(UIView *view,
+                                            NSMutableArray<id> *out,
+                                            NSMutableSet<NSValue *> *visited,
+                                            NSUInteger *remaining);
+
 #pragma mark - Now Playing page adjustments (custom)
 
 /// custom: while the Safari bar stays resident over the full-screen
@@ -6580,6 +6615,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (self.npAdjustedController) {
             self.npAdjustedController.additionalSafeAreaInsets = UIEdgeInsetsZero;
             self.npAdjustedController = nil;
+        }
+        [self.npPreviewView removeFromSuperview];
+        for (UIView *mask in self.npMaskViews.allValues) {
+            [mask removeFromSuperview];
         }
         return;
     }
@@ -6616,6 +6655,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.npSwipePan = pan;
         [self diagLog:@"NPADJ swipe installed"];
     }
+    // 4) QQ-style lyric preview + control masks + blank tap to
+    // return from full lyrics to the artwork.
+    if (!self.npBlankTap || self.npBlankTap.view != top.view) {
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleNowPlayingBlankTap:)];
+        tap.cancelsTouchesInView = NO;
+        tap.delegate = (id<UIGestureRecognizerDelegate>)self;
+        [top.view addGestureRecognizer:tap];
+        self.npBlankTap = tap;
+    }
+    [self layoutNowPlayingPreviewInView:top.view];
 }
 
 /// Recursive, budgeted walk of the Now Playing subtree hiding:
@@ -6636,11 +6686,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 [volumeViews addObject:v];
             } else {
                 NSString *label = v.accessibilityLabel;
-                if (([label isEqualToString:@"上一首"] ||
-                     [label isEqualToString:@"下一首"]) &&
+                static NSSet *hideLabels = nil;
+                static dispatch_once_t once;
+                dispatch_once(&once, ^{
+                    hideLabels = [NSSet setWithArray:@[
+                        @"上一首", @"下一首", @"播放", @"暂停",
+                        @"随机播放", @"循环模式", @"歌词"]];
+                });
+                if ([hideLabels containsObject:label ?: @""] &&
                     v.bounds.size.width <= 140 && v.bounds.size.height <= 140 &&
                     v.subviews.count <= 2) {
-                    if (!v.hidden) { v.hidden = YES; hiddenSkip++; }
+                    // Not hidden=YES: the preview/masks cover these
+                    // visually, and keeping the view alive keeps its
+                    // accessibility frame available for positioning.
+                    if (v.userInteractionEnabled) hiddenSkip++;
                     v.userInteractionEnabled = NO;
                 }
             }
@@ -6742,7 +6801,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (BOOL)nowPlayingSwipeEligibleAtPoint:(CGPoint)point inView:(UIView *)view {
     // Bottom band (utility row + resident bar) and the progress
     // scrubber band keep their own gestures.
-    if (point.y > view.bounds.size.height - 150) return NO;
+    CGFloat bottomBand = self.npUtilityMinY > 0
+        ? self.npUtilityMinY - 8 : view.bounds.size.height - 150;
+    if (point.y > bottomBand) return NO;
     // Inside a scroll view (lyrics / queue / comments) scrolling wins.
     UIView *hit = [view hitTest:point withEvent:nil];
     for (UIView *v = hit; v && v != view; v = v.superview) {
@@ -6750,6 +6811,380 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if ([v isKindOfClass:[MPVolumeView class]]) return NO;
     }
     return YES;
+}
+
+#pragma mark - QQ-style lyric preview (custom)
+
+/// Host artwork/lyrics state: NowPlayingView keeps it in
+/// @AppStorage("player.singleColumnLyricsVisible"), default true
+/// (lyrics). Artwork mode is the stored false.
+- (BOOL)nowPlayingShowsArtwork {
+    id v = [[NSUserDefaults standardUserDefaults]
+        objectForKey:@"player.singleColumnLyricsVisible"];
+    return v ? ![v boolValue] : NO;
+}
+
+/// Accumulate one lyric line (from the lock-screen lyric title
+/// writes) for the current song, persisted so next lines exist on
+/// replay. Capped: 30 songs, 240 lines per song.
+- (void)recordLyricPreviewLine:(NSString *)line atElapsed:(double)elapsed {
+    if (line.length == 0 || self.cachedSongTitle.length == 0) return;
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%.0f",
+        self.cachedSongTitle, self.cachedSongArtist ?: @"",
+        self.cachedSongDuration];
+    self.npLyricSongKey = key;
+    self.npCurrentLyricLine = line;
+    if (!self.npLyricCache) {
+        NSDictionary *stored = [[NSUserDefaults standardUserDefaults]
+            dictionaryForKey:@"CodaTweakLyricPreviewCache"];
+        self.npLyricCache = stored ? [stored mutableCopy]
+                                    : [NSMutableDictionary dictionary];
+    }
+    NSMutableArray *lines = [self.npLyricCache[key] mutableCopy]
+        ?: [NSMutableArray array];
+    for (NSDictionary *entry in lines) {
+        if ([entry[@"s"] isEqualToString:line] &&
+            fabs([entry[@"t"] doubleValue] - elapsed) < 2.0) return;
+    }
+    [lines addObject:@{@"t": @(elapsed), @"s": line}];
+    [lines sortUsingComparator:^NSComparisonResult(NSDictionary *a,
+                                                   NSDictionary *b) {
+        return [a[@"t"] compare:b[@"t"]];
+    }];
+    while (lines.count > 240) [lines removeObjectAtIndex:0];
+    self.npLyricCache[key] = [lines copy];
+    while (self.npLyricCache.count > 30) {
+        [self.npLyricCache removeObjectForKey:self.npLyricCache.allKeys.firstObject];
+    }
+    [[NSUserDefaults standardUserDefaults]
+        setObject:self.npLyricCache forKey:@"CodaTweakLyricPreviewCache"];
+}
+
+/// Preview lines around the current one: [prev2, prev, current, next].
+/// Source order: AX-scraped host lyric column (has next lines) when
+/// it contains the current line, else the accumulated cache.
+- (NSArray<NSString *> *)lyricPreviewLines {
+    NSString *current = self.npCurrentLyricLine;
+    if (current.length == 0) return @[];
+    NSArray<NSString *> *all = nil;
+    NSUInteger idx = NSNotFound;
+    if (self.npAXLyricLines.count > 2) {
+        NSUInteger found = [self.npAXLyricLines indexOfObject:current];
+        if (found != NSNotFound) { all = self.npAXLyricLines; idx = found; }
+    }
+    if (!all) {
+        if (!self.npLyricCache) {
+            NSDictionary *stored = [[NSUserDefaults standardUserDefaults]
+                dictionaryForKey:@"CodaTweakLyricPreviewCache"];
+            self.npLyricCache = stored ? [stored mutableCopy]
+                                        : [NSMutableDictionary dictionary];
+        }
+        NSMutableArray<NSString *> *texts = [NSMutableArray array];
+        for (NSDictionary *entry in self.npLyricCache[self.npLyricSongKey ?: @""]) {
+            if ([entry[@"s"] isKindOfClass:[NSString class]]) {
+                [texts addObject:entry[@"s"]];
+            }
+        }
+        all = texts;
+        idx = [all indexOfObject:current];
+        if (idx == NSNotFound) {
+            // Current line not cached yet (first play): it is the
+            // last known line, previous ones precede it.
+            NSMutableArray *withCurrent = [texts mutableCopy];
+            [withCurrent addObject:current];
+            all = withCurrent;
+            idx = all.count - 1;
+        }
+    }
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSInteger offset = -2; offset <= 1; offset++) {
+        NSInteger i = (NSInteger)idx + offset;
+        [out addObject:(i >= 0 && i < (NSInteger)all.count) ? all[i] : @""];
+    }
+    return out;
+}
+
+/// Throttled AX scan of the Now Playing subtree: frames of the
+/// controls we hide/cover (SwiftUI children are accessibility
+/// elements, not subviews), the lyrics toggle element, and any
+/// static-text lyric lines the mounted lyric column exposes.
+- (void)scanNowPlayingAccessibilityInView:(UIView *)root {
+    static NSTimeInterval lastScan = 0;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - lastScan < 1.5) return;
+    lastScan = now;
+    NSMutableArray<id> *found = [NSMutableArray array];
+    NSMutableSet<NSValue *> *visited = [NSMutableSet set];
+    NSUInteger remaining = 6000;
+    collectAccessibleElementsInView(root, found, visited, &remaining);
+    static NSSet *controlLabels = nil;
+    static NSSet *uiLabels = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        controlLabels = [NSSet setWithArray:@[
+            @"上一首", @"下一首", @"播放", @"暂停", @"随机播放",
+            @"循环模式", @"歌词", @"歌曲评论", @"待播清单",
+            @"播放队列", @"更多操作", @"收藏", @"已收藏"]];
+        uiLabels = [NSSet setWithArray:@[
+            @"暂无歌词", @"歌词加载失败", @"纯音乐", @"母带",
+            @"正在加载", @"收起播放页", @"歌词翻译", @"罗马音"]];
+    });
+    NSMutableDictionary<NSString *, NSValue *> *frames =
+        [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *lyricTexts = [NSMutableArray array];
+    NSMutableArray<NSValue *> *lyricFrames = [NSMutableArray array];
+    BOOL panelOpen = NO;
+    for (id el in found) {
+        if (![el respondsToSelector:@selector(accessibilityLabel)]) continue;
+        NSString *label = [el accessibilityLabel];
+        if (label.length == 0) continue;
+        CGRect frame = [self accessibilityFrameOf:el];
+        if ([controlLabels containsObject:label]) {
+            if (!CGRectIsEmpty(frame) && !frames[label]) {
+                frames[label] = [NSValue valueWithCGRect:
+                    [root convertRect:frame fromView:nil]];
+            }
+            if ([label isEqualToString:@"歌词"]) {
+                self.npLyricsToggleElement = el;
+            }
+            if (([label isEqualToString:@"歌曲评论"] ||
+                 [label isEqualToString:@"待播清单"] ||
+                 [label isEqualToString:@"播放队列"]) &&
+                [el respondsToSelector:@selector(accessibilityTraits)] &&
+                ([el accessibilityTraits] & UIAccessibilityTraitSelected)) {
+                panelOpen = YES;
+            }
+            continue;
+        }
+        // Candidate lyric line: static text, not a button, not UI
+        // chrome, not the song title/artist, reasonable length.
+        UIAccessibilityTraits traits = [el respondsToSelector:
+            @selector(accessibilityTraits)] ? [el accessibilityTraits] : 0;
+        if ((traits & UIAccessibilityTraitButton) != 0) continue;
+        if ([uiLabels containsObject:label]) continue;
+        if ([label isEqualToString:self.cachedSongTitle ?: @""]) continue;
+        if (label.length < 2 || label.length > 80) continue;
+        if ([label hasPrefix:@"打开专辑"]) continue;
+        if (![lyricTexts containsObject:label]) {
+            [lyricTexts addObject:label];
+            if (!CGRectIsEmpty(frame)) {
+                [lyricFrames addObject:[NSValue valueWithCGRect:
+                    [root convertRect:frame fromView:nil]]];
+            }
+        }
+    }
+    if (frames.count > 0) self.npAXFrames = frames;
+    self.npPanelOpen = panelOpen;
+    if (lyricFrames.count > 0) self.npAXLyricFrames = lyricFrames;
+    if (lyricTexts.count > 2) {
+        BOOL changed = ![lyricTexts isEqualToArray:self.npAXLyricLines ?: @[]];
+        self.npAXLyricLines = lyricTexts;
+        if (changed) {
+            [self diagLog:@"NPADJ ax-lyrics count=%lu first=%@",
+                (unsigned long)lyricTexts.count,
+                lyricTexts.firstObject ?: @""];
+        }
+    }
+    static NSString *lastFrameLog = nil;
+    NSString *frameLog = [NSString stringWithFormat:@"%@",
+        [frames.allKeys sortedArrayUsingSelector:@selector(compare:)]];
+    if (![frameLog isEqualToString:lastFrameLog ?: @""]) {
+        lastFrameLog = frameLog;
+        [self diagLog:@"NPADJ ax-frames %@", frameLog];
+    }
+}
+
+- (UIView *)nowPlayingMaskForKey:(NSString *)key inView:(UIView *)root {
+    if (!self.npMaskViews) {
+        self.npMaskViews = [NSMutableDictionary dictionary];
+    }
+    UIView *mask = self.npMaskViews[key];
+    if (!mask) {
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc]
+            initWithEffect:[UIBlurEffect effectWithStyle:
+                UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        blur.layer.cornerRadius = 12;
+        blur.layer.masksToBounds = YES;
+        mask = blur;
+        self.npMaskViews[key] = mask;
+    }
+    if (mask.superview != root) [root addSubview:mask];
+    return mask;
+}
+
+/// Layout the QQ-style preview over the transport+volume band and
+/// masks over the remaining hidden controls. Artwork mode: preview
+/// visible (it covers transport+volume), lyrics-button masked.
+/// Full-lyrics mode: preview hidden, transport/volume/lyrics-button
+/// masked individually so lyric text stays readable around them.
+- (void)layoutNowPlayingPreviewInView:(UIView *)root {
+    [self scanNowPlayingAccessibilityInView:root];
+    BOOL artwork = [self nowPlayingShowsArtwork];
+    NSDictionary<NSString *, NSValue *> *frames = self.npAXFrames ?: @{};
+    CGFloat width = root.bounds.size.width;
+    CGFloat height = root.bounds.size.height;
+
+    // Utility row top (comments/queue/lyrics buttons) bounds the band.
+    CGFloat utilityMinY = 0;
+    for (NSString *label in @[@"歌曲评论", @"待播清单", @"播放队列", @"歌词"]) {
+        NSValue *v = frames[label];
+        if (v) {
+            CGFloat y = CGRectGetMinY(v.CGRectValue);
+            if (utilityMinY == 0 || y < utilityMinY) utilityMinY = y;
+        }
+    }
+    if (utilityMinY > 0) self.npUtilityMinY = utilityMinY;
+    CGFloat bandBottom = utilityMinY > 0 ? utilityMinY - 10 : height - 150;
+
+    // Transport row top bounds the band above.
+    CGFloat transportMinY = 0;
+    for (NSString *label in @[@"上一首", @"下一首", @"播放", @"暂停",
+                              @"随机播放", @"循环模式"]) {
+        NSValue *v = frames[label];
+        if (v) {
+            CGFloat y = CGRectGetMinY(v.CGRectValue);
+            if (transportMinY == 0 || y < transportMinY) transportMinY = y;
+        }
+    }
+    CGFloat bandTop = transportMinY > 0 ? transportMinY - 8
+                                        : bandBottom - 150;
+    if (bandBottom - bandTop < 70) bandTop = bandBottom - 150;
+
+    // Preview container.
+    UIView *preview = self.npPreviewView;
+    if (!preview) {
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc]
+            initWithEffect:[UIBlurEffect effectWithStyle:
+                UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        blur.layer.cornerRadius = 16;
+        blur.layer.masksToBounds = YES;
+        NSMutableArray<UILabel *> *labels = [NSMutableArray array];
+        NSArray<NSNumber *> *alphas = @[@0.35, @0.55, @1.0, @0.55];
+        for (NSUInteger i = 0; i < 4; i++) {
+            UILabel *label = [[UILabel alloc] init];
+            label.textColor = [[UIColor whiteColor]
+                colorWithAlphaComponent:alphas[i].doubleValue];
+            label.font = i == 2
+                ? [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold]
+                : [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+            label.numberOfLines = 1;
+            label.lineBreakMode = NSLineBreakByTruncatingTail;
+            [blur.contentView addSubview:label];
+            [labels addObject:label];
+        }
+        self.npPreviewLabels = labels;
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleLyricPreviewTap:)];
+        [blur addGestureRecognizer:tap];
+        preview = blur;
+        self.npPreviewView = preview;
+    }
+    if (preview.superview != root) [root addSubview:preview];
+    preview.frame = CGRectMake(20, bandTop, MAX(0, width - 40),
+                               MAX(0, bandBottom - bandTop));
+    preview.hidden = !artwork || self.npPanelOpen;
+    if (artwork && !self.npPanelOpen) {
+        [root bringSubviewToFront:preview];
+        NSArray<NSString *> *lines = [self lyricPreviewLines];
+        CGFloat labelHeight = preview.bounds.size.height / 4.0;
+        for (NSUInteger i = 0; i < self.npPreviewLabels.count; i++) {
+            UILabel *label = self.npPreviewLabels[i];
+            label.frame = CGRectMake(16, labelHeight * i,
+                preview.bounds.size.width - 32, labelHeight);
+            NSString *text = i < lines.count ? lines[i] : @"";
+            if (![label.text isEqualToString:text]) label.text = text;
+        }
+        if (lines.count == 0 || [lines[2] length] == 0) {
+            // No lyric data yet (lock-screen lyrics off in host, or
+            // instrumental): keep the band covered but blank rather
+            // than showing the transport buttons again.
+            self.npPreviewLabels[2].text = @"";
+        }
+    }
+
+    // Masks: lyrics utility button always; transport buttons only
+    // in full-lyrics mode (preview covers them in artwork mode).
+    NSMutableSet<NSString *> *wanted = [NSMutableSet setWithObject:@"歌词"];
+    if (!artwork) {
+        [wanted addObjectsFromArray:@[@"上一首", @"下一首", @"播放",
+            @"暂停", @"随机播放", @"循环模式"]];
+    }
+    for (NSString *label in wanted) {
+        NSValue *v = frames[label];
+        UIView *mask = [self nowPlayingMaskForKey:label inView:root];
+        if (v) {
+            mask.frame = CGRectInset(v.CGRectValue, -2, -2);
+            mask.hidden = NO;
+            [root bringSubviewToFront:mask];
+        } else {
+            mask.hidden = YES;
+        }
+    }
+    for (NSString *key in self.npMaskViews.allKeys) {
+        if (![wanted containsObject:key]) {
+            self.npMaskViews[key].hidden = YES;
+        }
+    }
+    if (self.barHost.superview == root.window) {
+        [root.window bringSubviewToFront:self.barHost];
+    }
+}
+
+/// Toggle host artwork <-> full lyrics, preferring the host's own
+/// lyrics button (accessibility activate), falling back to flipping
+/// its AppStorage defaults key.
+- (void)toggleNowPlayingLyrics {
+    id element = self.npLyricsToggleElement;
+    BOOL ok = NO;
+    if (element && [element respondsToSelector:@selector(accessibilityActivate)]) {
+        ok = [element accessibilityActivate];
+    }
+    [self diagLog:@"NPADJ lyrics-toggle ax=%d artwork=%d",
+        ok, [self nowPlayingShowsArtwork]];
+    if (!ok) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        BOOL artwork = [self nowPlayingShowsArtwork];
+        [defaults setBool:artwork
+                   forKey:@"player.singleColumnLyricsVisible"];
+    }
+}
+
+- (void)handleLyricPreviewTap:(UITapGestureRecognizer *)tap {
+    if (tap.state == UIGestureRecognizerStateEnded) {
+        [self toggleNowPlayingLyrics];
+    }
+}
+
+/// Full-lyrics mode: tapping blank space returns to the artwork
+/// (host logic only collapses its controls). Taps on buttons or in
+/// the bottom utility/progress band are left alone; lyric-line taps
+/// (seek) are approximated by excluding cached button frames only —
+/// logged so device feedback can tighten this if needed.
+- (void)handleNowPlayingBlankTap:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    if ([self nowPlayingShowsArtwork] || self.npPanelOpen) return;
+    UIView *view = tap.view;
+    CGPoint point = [tap locationInView:view];
+    CGFloat bottomBand = self.npUtilityMinY > 0
+        ? self.npUtilityMinY - 8 : view.bounds.size.height - 150;
+    if (point.y > bottomBand) return;
+    for (NSValue *v in self.npAXFrames.allValues) {
+        if (CGRectContainsPoint(CGRectInset(v.CGRectValue, -8, -8), point)) {
+            return;
+        }
+    }
+    for (NSValue *v in self.npAXLyricFrames) {
+        // Tapping a lyric line seeks in the host; only blank space
+        // returns to the artwork.
+        if (CGRectContainsPoint(CGRectInset(v.CGRectValue, -4, -4), point)) {
+            return;
+        }
+    }
+    UIView *hit = [view hitTest:point withEvent:nil];
+    if ([hit isKindOfClass:[UIControl class]]) return;
+    [self diagLog:@"NPADJ blank-tap return artwork y=%.0f hit=%@",
+        point.y, NSStringFromClass([hit class])];
+    [self toggleNowPlayingLyrics];
 }
 
 /// A round glass button (49pt, icon only, no label), like Apple Music's
@@ -7813,6 +8248,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // excludes scroll views and the bottom bands).
     if (gestureRecognizer == self.npSwipePan ||
         otherGestureRecognizer == self.npSwipePan) return YES;
+    // custom QQ-style player: blank tap (return to artwork) observes
+    // alongside the lyrics scroll view's own gestures.
+    if (gestureRecognizer == self.npBlankTap ||
+        otherGestureRecognizer == self.npBlankTap) return YES;
     return NO;
 }
 
