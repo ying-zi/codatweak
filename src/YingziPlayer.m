@@ -1189,12 +1189,23 @@ static NSUInteger YZMusicLibraryContext(void) {
             UIBlurEffectStyleSystemMaterial]];
     glass.layer.cornerRadius = radius;
     glass.layer.cornerCurve = kCACornerCurveContinuous;
-    glass.layer.masksToBounds = YES;
-    // QQ-simple solidity: ultra-thin glass let page content show
-    // through and washed the icons out. Thicker material plus a
-    // milky tint layer keeps the disc readable over any content.
+    // Light-gray solid disc + stroke + soft shadow: milky glass
+    // vanished into white pages in light mode. The gray reads
+    // clearly on white and on the dark player alike; contentView
+    // clips the blur, the outer layer carries border and shadow.
+    glass.layer.masksToBounds = NO;
+    glass.layer.borderWidth = 1;
+    glass.layer.borderColor =
+        [UIColor colorWithWhite:0.55 alpha:0.85].CGColor;
+    glass.layer.shadowColor = [UIColor blackColor].CGColor;
+    glass.layer.shadowOpacity = 0.18;
+    glass.layer.shadowRadius = 8;
+    glass.layer.shadowOffset = CGSizeMake(0, 2);
+    glass.contentView.layer.cornerRadius = radius;
+    glass.contentView.layer.cornerCurve = kCACornerCurveContinuous;
+    glass.contentView.layer.masksToBounds = YES;
     glass.contentView.backgroundColor =
-        [[UIColor whiteColor] colorWithAlphaComponent:0.45];
+        [UIColor colorWithWhite:0.80 alpha:0.94];
     return glass;
 }
 
@@ -1316,6 +1327,11 @@ static NSUInteger YZMusicLibraryContext(void) {
         [button viewWithTag:7001].frame = button.bounds;
         [button viewWithTag:7002].frame = button.bounds;
         [button viewWithTag:7001].layer.cornerRadius = diameter / 2;
+        ((UIVisualEffectView *)[button viewWithTag:7001])
+            .contentView.layer.cornerRadius = diameter / 2;
+        [button viewWithTag:7001].layer.shadowPath =
+            [UIBezierPath bezierPathWithRoundedRect:button.bounds
+                cornerRadius:diameter / 2].CGPath;
         [button viewWithTag:7002].layer.cornerRadius = diameter / 2;
         [button sendSubviewToBack:[button viewWithTag:7001]];
         if (button.imageView) [button bringSubviewToFront:button.imageView];
@@ -1323,6 +1339,11 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat capsuleX = (width - capsuleWidth) / 2;
     self.capsule.frame = CGRectMake(capsuleX, 0, capsuleWidth, diameter);
     self.capsule.layer.cornerRadius = diameter / 2;
+    ((UIVisualEffectView *)self.capsule)
+        .contentView.layer.cornerRadius = diameter / 2;
+    self.capsule.layer.shadowPath =
+        [UIBezierPath bezierPathWithRoundedRect:self.capsule.bounds
+            cornerRadius:diameter / 2].CGPath;
     self.capsulePlay.frame = self.capsule.bounds;
 }
 
