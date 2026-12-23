@@ -201,6 +201,10 @@ private struct YZThickClosure {
         return (progress ?? -1) + Double(steps) / 10.0
     }
 
+    @objc static func isPlaying(_ service: AnyObject) -> Bool {
+        boolValue(childValue(service, "isPlaying"))
+    }
+
     @objc static func currentTrackID(_ service: AnyObject) -> Int {
         guard let stored = childValue(service, "currentTrack"),
               let track = structWithChild(stored, "id"),
