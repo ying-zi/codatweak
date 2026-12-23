@@ -423,8 +423,11 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) NSInteger autoplayAttempts;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *coverCache;
+@property (nonatomic, assign) NSInteger precachedTrackID;
 + (instancetype)shared;
 - (void)install;
+- (void)tick;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
 @end
 
@@ -714,6 +717,15 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)install {
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES
         block:^(NSTimer *t) { [[YZPlugin shared] tick]; }];
+    // First frames matter: tick immediately and at 50ms for the
+    // first two seconds so the custom bar is in place before the
+    // host chrome can flash (previously first tick waited 0.5s).
+    [self tick];
+    for (int i = 1; i <= 40; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(i * 0.05 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{ [self tick]; });
+    }
 }
 
 - (UIWindow *)hostWindow {
@@ -1295,6 +1307,39 @@ static NSUInteger YZMusicLibraryContext(void) {
                                width, height);
 }
 
+/// Pre-download neighbor covers so swipe preview never waits on
+/// the network. Lyrics load after the switch (host pipeline),
+/// they never block the gesture.
+- (void)precacheNeighborCovers {
+    id svc = YZPlayerService();
+    if (!svc) return;
+    NSInteger trackID = [YZBridge currentTrackID:svc];
+    if (trackID != 0 && trackID == self.precachedTrackID) return;
+    self.precachedTrackID = trackID;
+    if (!self.coverCache) self.coverCache = [NSMutableDictionary dictionary];
+    for (NSDictionary *row in [YZBridge neighborRows:svc]) {
+        NSString *pic = row[@"pic"];
+        if (![pic isKindOfClass:[NSString class]] || !pic.length) continue;
+        if (self.coverCache[pic]) continue;
+        NSURL *url = [NSURL URLWithString:pic];
+        if (!url) continue;
+        [[[NSURLSession sharedSession] dataTaskWithURL:url
+            completionHandler:^(NSData *data, NSURLResponse *r,
+                                NSError *e) {
+            if (!data) return;
+            UIImage *image = [UIImage imageWithData:data];
+            if (!image) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.coverCache[pic] = image;
+                if (self.coverCache.count > 12) {
+                    [self.coverCache removeObjectForKey:
+                        self.coverCache.allKeys.firstObject];
+                }
+            });
+        }] resume];
+    }
+}
+
 - (void)prepareSwipePreview:(NSInteger)direction root:(UIView *)root {
     // direction: -1 = next (swipe up), +1 = previous (swipe down)
     if (self.swipeDirection == direction) return;
@@ -1308,9 +1353,13 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat side = MIN(width - 48, 320);
     UIImageView *cover = [preview viewWithTag:8071];
     cover.frame = CGRectMake((width - side) / 2, 120, side, side);
-    cover.image = nil;
     NSString *pic = row[@"pic"];
-    if ([pic isKindOfClass:[NSString class]] && pic.length) {
+    cover.image = [pic isKindOfClass:[NSString class]]
+        ? self.coverCache[pic] : nil;
+    cover.alpha = cover.image ? 1 : 0;
+    cover.backgroundColor = [UIColor tertiarySystemFillColor];
+    if (!cover.image &&
+        [pic isKindOfClass:[NSString class]] && pic.length) {
         NSURL *url = [NSURL URLWithString:pic];
         if (url) {
             [[[NSURLSession sharedSession] dataTaskWithURL:url
@@ -1319,8 +1368,12 @@ static NSUInteger YZMusicLibraryContext(void) {
                 if (!data) return;
                 UIImage *image = [UIImage imageWithData:data];
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    self.coverCache[pic] = image;
                     if (self.swipeDirection == direction) {
                         cover.image = image;
+                        [UIView animateWithDuration:0.25 animations:^{
+                            cover.alpha = 1;
+                        }];
                     }
                 });
             }] resume];
@@ -1530,6 +1583,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (window && self.bar.superview == window) {
         [window bringSubviewToFront:self.bar];
     }
+    [self precacheNeighborCovers];
 }
 
 #pragma mark Favorite / comments / queue (host native)
@@ -2001,6 +2055,30 @@ static void YZSetNowPlayingInfo(id self_, SEL _cmd, NSDictionary *info) {
     gOrigSetNowPlayingInfo(self_, _cmd, info);
 }
 
+#pragma mark - Early native chrome hiding
+
+static void (*gOrigTabWillAppear)(id, SEL, BOOL);
+static void YZTabWillAppear(id self_, SEL _cmd, BOOL animated) {
+    gOrigTabWillAppear(self_, _cmd, animated);
+    UITabBarController *tabs = (UITabBarController *)self_;
+    tabs.tabBar.hidden = YES;
+    tabs.tabBar.alpha = 0;
+    SEL sel = NSSelectorFromString(@"setTabBarHidden:animated:");
+    if ([tabs respondsToSelector:sel]) {
+        ((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(
+            tabs, sel, YES, NO);
+    }
+    [[YZPlugin shared] tick];
+}
+
+static void (*gOrigTabLayout)(id, SEL);
+static void YZTabLayout(id self_, SEL _cmd) {
+    gOrigTabLayout(self_, _cmd);
+    UITabBarController *tabs = (UITabBarController *)self_;
+    if (!tabs.tabBar.hidden) tabs.tabBar.hidden = YES;
+    if (tabs.tabBar.alpha != 0) tabs.tabBar.alpha = 0;
+}
+
 #pragma mark - Entry
 
 __attribute__((constructor))
@@ -2020,7 +2098,21 @@ static void YZInit(void) {
             (void (*)(id, SEL, NSDictionary *))method_getImplementation(method);
         method_setImplementation(method, (IMP)YZSetNowPlayingInfo);
     }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[YZPlugin shared] install];
-    });
+    // Swizzle before any host UI appears: native tab bar is
+    // hidden inside viewWillAppear, before first display.
+    Method appear = class_getInstanceMethod(
+        [UITabBarController class], @selector(viewWillAppear:));
+    if (appear) {
+        gOrigTabWillAppear =
+            (void (*)(id, SEL, BOOL))method_getImplementation(appear);
+        method_setImplementation(appear, (IMP)YZTabWillAppear);
+    }
+    Method layout = class_getInstanceMethod(
+        [UITabBarController class], @selector(viewDidLayoutSubviews));
+    if (layout) {
+        gOrigTabLayout =
+            (void (*)(id, SEL))method_getImplementation(layout);
+        method_setImplementation(layout, (IMP)YZTabLayout);
+    }
+    [[YZPlugin shared] install];
 }
