@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.5";
+static NSString *const kVersion = @"YingziPlayer v1.5.6";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -207,6 +207,58 @@ static UIImage *YZBlurredBackgroundImage(UIImage *cover) {
             [cover drawInRect:CGRectMake(0, 0, w, h)];
         }];
     return YZCIBlur(small, 22) ?: YZDownscaleBlur(small, 0.08);
+}
+
+#pragma mark - Skeleton placeholders
+
+/// Taobao-style loading placeholders for fast swipes with no
+/// precached cover/title yet: grey blocks that pulse gently and
+/// are filled in place when the real content lands (no layout
+/// change, no flash).
+static UIView *YZSkeletonBar(NSInteger tag) {
+    UIView *bar = [[UIView alloc] init];
+    bar.tag = tag;
+    bar.backgroundColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.16];
+    bar.layer.cornerRadius = 6;
+    bar.userInteractionEnabled = NO;
+    bar.hidden = YES;
+    return bar;
+}
+
+static UIImageView *YZSkeletonNote(NSInteger tag) {
+    UIImageSymbolConfiguration *cfg =
+        [UIImageSymbolConfiguration configurationWithPointSize:44
+            weight:UIImageSymbolWeightLight];
+    UIImageView *note = [[UIImageView alloc] initWithImage:
+        [[UIImage systemImageNamed:@"music.note"]
+            imageByApplyingSymbolConfiguration:cfg]];
+    note.tag = tag;
+    note.tintColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.35];
+    note.contentMode = UIViewContentModeCenter;
+    note.userInteractionEnabled = NO;
+    note.hidden = YES;
+    return note;
+}
+
+static void YZSetSkeletonPulse(UIView *view, BOOL on) {
+    if (!view) return;
+    if (on) {
+        if (![view.layer animationForKey:@"yzSkeletonPulse"]) {
+            CABasicAnimation *pulse =
+                [CABasicAnimation animationWithKeyPath:@"opacity"];
+            pulse.fromValue = @0.55;
+            pulse.toValue = @1.0;
+            pulse.duration = 0.7;
+            pulse.autoreverses = YES;
+            pulse.repeatCount = HUGE_VALF;
+            [view.layer addAnimation:pulse
+                              forKey:@"yzSkeletonPulse"];
+        }
+    } else {
+        [view.layer removeAnimationForKey:@"yzSkeletonPulse"];
+    }
 }
 
 #pragma mark - Karaoke label (progress-bar wipe)
@@ -721,6 +773,13 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) double clockAnchorHost;
 @property (nonatomic, assign) NSTimeInterval clockAnchorWall;
 @property (nonatomic, assign) NSInteger clockAnchorTrack;
+// Monotonic lyric clock: last value handed out, and when the
+// host clock value last actually changed (stagnation = loading /
+// buffering, front must freeze instead of running ahead and
+// snapping back).
+@property (nonatomic, assign) double clockLastValue;
+@property (nonatomic, assign) double clockHostSeenValue;
+@property (nonatomic, assign) NSTimeInterval clockHostSeenWall;
 @property (nonatomic, copy) NSString *fullLyricsSig;
 @property (nonatomic, assign) NSInteger lastFullIndex;
 @property (nonatomic, assign) NSInteger lastPreviewIndex;
@@ -895,6 +954,17 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 /// Live position from the host clock; Now Playing elapsed is a
 /// stale snapshot and froze lookup at the song start.
+///
+/// The karaoke front must only advance while the track is truly
+/// playing. While loading/buffering the host still reports
+/// isPlaying (intent) but clock.progress stagnates: the old code
+/// extrapolated up to host+1s, then the >0.35 disagreement check
+/// resynced back to the host value, so the front ran forward and
+/// snapped back over and over (v1.5.5 device feedback). Now:
+/// extrapolation is capped just ahead of the host value, a
+/// stagnant host clock freezes the front, and the value handed
+/// out is monotonic per track — it never retreats except on a
+/// real seek (host jump) or track change.
 - (double)playbackTime {
     id svc = YZPlayerService();
     double host = -1;
@@ -903,31 +973,71 @@ static NSUInteger YZMusicLibraryContext(void) {
         return [self.nowPlayingInfo[
             MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
     }
-    // Host clock.progress updates in coarse steps (the karaoke
-    // front jumped character to character). Interpolate between
-    // host updates with wall time so the front moves as a
-    // continuous percentage, resyncing whenever the host value
-    // disagrees with the extrapolation (seek / track change).
     NSTimeInterval wall = [NSDate timeIntervalSinceReferenceDate];
     NSInteger track = svc ? [YZBridge currentTrackID:svc] : 0;
-    BOOL playing = [self isPlaying] ||
+    BOOL intent = [self isPlaying] ||
         (svc && [YZBridge isPlaying:svc]);
-    double extrapolated = self.clockAnchorHost +
-        (playing ? wall - self.clockAnchorWall : 0);
-    if (self.clockAnchorWall == 0 || track != self.clockAnchorTrack ||
-        fabs(host - extrapolated) > 0.35) {
+    if (self.clockAnchorWall == 0 || track != self.clockAnchorTrack) {
         self.clockAnchorHost = host;
         self.clockAnchorWall = wall;
         self.clockAnchorTrack = track;
+        self.clockHostSeenValue = host;
+        self.clockHostSeenWall = wall;
+        self.clockLastValue = host;
         return host;
     }
-    if (!playing) {
+    // Real seek / restart: host jumped far from where the front
+    // sits. Accept it in either direction and re-anchor.
+    if (fabs(host - self.clockLastValue) > 1.5) {
         self.clockAnchorHost = host;
         self.clockAnchorWall = wall;
+        self.clockHostSeenValue = host;
+        self.clockHostSeenWall = wall;
+        self.clockLastValue = host;
         return host;
     }
-    // Never run more than 1s ahead of the host value.
-    return MIN(extrapolated, host + 1.0);
+    if (host != self.clockHostSeenValue) {
+        self.clockHostSeenValue = host;
+        self.clockHostSeenWall = wall;
+    }
+    // Host clock not moving = paused, loading or buffering,
+    // whatever isPlaying claims. Freeze the front where it is.
+    BOOL hostMoving = wall - self.clockHostSeenWall < 0.8;
+    if (!intent || !hostMoving) {
+        // Keep the anchor glued to the frozen front so resuming
+        // does not lurch forward by the buffered duration.
+        self.clockAnchorHost = self.clockLastValue;
+        self.clockAnchorWall = wall;
+        return self.clockLastValue;
+    }
+    double extrapolated = self.clockAnchorHost +
+        (wall - self.clockAnchorWall);
+    if (host > extrapolated + 0.35) {
+        // Host ahead of extrapolation (coarse step landed):
+        // re-anchor to it. Host behind extrapolation is NOT a
+        // resync reason anymore — that was the snap-back.
+        self.clockAnchorHost = host;
+        self.clockAnchorWall = wall;
+        extrapolated = host;
+    }
+    // Never run far ahead of the host value: if the host stalls
+    // next, the front freezes near here instead of retreating.
+    double value = MIN(extrapolated, host + 0.45);
+    if (value < self.clockLastValue) value = self.clockLastValue;
+    self.clockLastValue = value;
+    return value;
+}
+
+/// Explicit seek from our own UI: re-anchor immediately so the
+/// front lands on the target instead of waiting for the host
+/// jump to exceed the seek threshold.
+- (void)resetClockTo:(double)seconds {
+    NSTimeInterval wall = [NSDate timeIntervalSinceReferenceDate];
+    self.clockAnchorHost = seconds;
+    self.clockAnchorWall = wall;
+    self.clockHostSeenValue = seconds;
+    self.clockHostSeenWall = wall;
+    self.clockLastValue = seconds;
 }
 
 - (NSInteger)currentLyricIndex:(double)elapsed {
@@ -1537,6 +1647,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     cover.layer.cornerCurve = kCACornerCurveContinuous;
     cover.backgroundColor = [UIColor tertiarySystemFillColor];
     [root addSubview:cover];
+    [root addSubview:YZSkeletonNote(8011)];
 
     UIView *lyricArea = [[UIView alloc] init];
     lyricArea.tag = 8020;
@@ -1638,6 +1749,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     artist.numberOfLines = 1;
     artist.lineBreakMode = NSLineBreakByTruncatingTail;
     [root addSubview:artist];
+    [root addSubview:YZSkeletonBar(8042)];
+    [root addSubview:YZSkeletonBar(8043)];
 
     // Thin progress: 24pt hit area, 3pt line.
     UIView *track = [[UIView alloc] init];
@@ -1727,6 +1840,9 @@ static NSUInteger YZMusicLibraryContext(void) {
     // swipe reads as one fixed page sliding, with no size jump
     // or centered title flash at commit (v1.4.5 feedback).
     previewCover.layer.cornerCurve = kCACornerCurveContinuous;
+    [preview addSubview:YZSkeletonNote(8081)];
+    [preview addSubview:YZSkeletonBar(8082)];
+    [preview addSubview:YZSkeletonBar(8083)];
     UILabel *previewTitle = [[UILabel alloc] init];
     previewTitle.tag = 8072;
     previewTitle.textColor = [UIColor whiteColor];
@@ -1802,6 +1918,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     YZLog(@"lyrics scrub seek line=%ld time=%.2f",
           (long)self.scrubIndex, time);
     YZSeekTo(time);
+    [self resetClockTo:time];
     [self hideLyricScrub];
     self.lastFullIndex = -2;   // recenter on the line
     self.lastLyricScroll = 0;
@@ -1865,7 +1982,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// page out and changes track, otherwise it springs back.
 - (NSArray<UIView *> *)pageContentViews:(UIView *)root {
     NSMutableArray<UIView *> *views = [NSMutableArray array];
-    for (NSNumber *tag in @[@8010, @8020, @8040, @8041, @8050,
+    for (NSNumber *tag in @[@8010, @8011, @8020, @8040, @8041,
+                            @8042, @8043, @8050,
                             @8060, @8061, @8062]) {
         UIView *v = [root viewWithTag:tag.integerValue];
         if (v) [views addObject:v];
@@ -2015,8 +2133,11 @@ static NSUInteger YZMusicLibraryContext(void) {
     if ([key isEqualToString:self.swipePreviewKey]) return;
     self.swipePreviewKey = key;
     self.swipeDirection = direction;
-    preview.hidden = row.count == 0;
-    if (row.count == 0) return;
+    // Fast swipe with nothing precached (or no neighbor row at
+    // all) still slides a whole page in: skeleton cover block +
+    // title bars, filled in place when real content lands —
+    // never a blank/black page (v1.5.5 feedback).
+    preview.hidden = NO;
     CGFloat width = root.bounds.size.width;
     CGFloat height = root.bounds.size.height;
     CGFloat safeTop = root.safeAreaInsets.top;
@@ -2028,21 +2149,30 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat side = MIN(width - 48,
                        MAX(160, titleRowY - safeTop - 190));
     // Whole-page blurred background from the precached cover, so
-    // the incoming page never shows a black stage.
+    // the incoming page never shows a black stage. No cover yet:
+    // dark skeleton fill under the same blur/shade stack.
     preview.frame = root.bounds;
     for (NSNumber *tag in @[@8074, @8075, @8076]) {
         [preview viewWithTag:tag.integerValue].frame = preview.bounds;
     }
     NSString *pic = row[@"pic"];
     UIImageView *previewBg = [preview viewWithTag:8074];
+    previewBg.backgroundColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.08];
     previewBg.image = [pic isKindOfClass:[NSString class]]
         ? (self.bgCache[pic] ?: self.coverCache[pic]) : nil;
     UIImageView *cover = [preview viewWithTag:8071];
     cover.frame = CGRectMake((width - side) / 2, safeTop + 24, side, side);
     cover.image = [pic isKindOfClass:[NSString class]]
         ? self.coverCache[pic] : nil;
-    cover.alpha = cover.image ? 1 : 0;
-    cover.backgroundColor = [UIColor tertiarySystemFillColor];
+    cover.alpha = 1;
+    cover.backgroundColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.12];
+    UIImageView *note = [preview viewWithTag:8081];
+    note.frame = cover.frame;
+    note.hidden = cover.image != nil;
+    YZSetSkeletonPulse(cover, cover.image == nil);
+    YZSetSkeletonPulse(note, cover.image == nil);
     if (!cover.image &&
         [pic isKindOfClass:[NSString class]] && pic.length) {
         NSURL *url = [NSURL URLWithString:pic];
@@ -2063,12 +2193,28 @@ static NSUInteger YZMusicLibraryContext(void) {
                     // Only paint if this preview still targets the
                     // same row; a stale download must not overwrite
                     // a preview rebuilt for the refreshed queue.
+                    // Fill the skeleton in place with a crossfade:
+                    // same frame, no layout jump.
                     if ([key isEqualToString:self.swipePreviewKey]) {
-                        cover.image = image;
-                        previewBg.image = self.bgCache[pic];
-                        [UIView animateWithDuration:0.25 animations:^{
-                            cover.alpha = 1;
-                        }];
+                        [UIView transitionWithView:cover duration:0.25
+                            options:UIViewAnimationOptionTransitionCrossDissolve
+                            animations:^{
+                                cover.image = image;
+                                previewBg.image = self.bgCache[pic];
+                            } completion:nil];
+                        note.hidden = YES;
+                        YZSetSkeletonPulse(cover, NO);
+                        YZSetSkeletonPulse(note, NO);
+                    }
+                    // Swipe already committed and the main page is
+                    // holding a skeleton for this target: fill it.
+                    if (self.pendingTrackID ==
+                            [row[@"id"] integerValue] &&
+                        !self.pendingCover) {
+                        self.pendingCover = image;
+                        self.pendingBackground =
+                            self.bgCache[pic];
+                        [self refreshPlayer];
                     }
                 });
             }] resume];
@@ -2080,6 +2226,15 @@ static NSUInteger YZMusicLibraryContext(void) {
     UILabel *artist = [preview viewWithTag:8073];
     artist.frame = CGRectMake(24, titleRowY + 27, width - 48 - 150, 20);
     artist.text = row[@"artist"];
+    UIView *titleBar = [preview viewWithTag:8082];
+    titleBar.frame = CGRectMake(24, titleRowY + 4,
+                                MIN(180, width - 48 - 150), 18);
+    titleBar.hidden = title.text.length > 0;
+    YZSetSkeletonPulse(titleBar, !titleBar.hidden);
+    UIView *artistBar = [preview viewWithTag:8083];
+    artistBar.frame = CGRectMake(24, titleRowY + 30, 110, 14);
+    artistBar.hidden = artist.text.length > 0;
+    YZSetSkeletonPulse(artistBar, !artistBar.hidden);
     for (NSUInteger i = 0; i < 3; i++) {
         [preview viewWithTag:8077 + (NSInteger)i].frame =
             CGRectMake(width - 24 - 150 + 50 * i, titleRowY, 44, 44);
@@ -2198,6 +2353,21 @@ static NSUInteger YZMusicLibraryContext(void) {
                     self.nowPlayingInfo[MPMediaItemPropertyArtwork];
                 YZLog(@"swipe commit pending track=%ld title=%@",
                       (long)self.pendingTrackID, self.pendingTitle);
+            } else {
+                // No neighbor row known (fast swipe / feed source):
+                // hold skeleton placeholders on the main page
+                // until the host lands on the new track (the
+                // abandon path in refreshPlayer) or timeout.
+                self.pendingTrackID = -1;
+                self.pendingTitle = nil;
+                self.pendingArtist = nil;
+                self.pendingCover = nil;
+                self.pendingBackground = nil;
+                self.pendingUntil =
+                    [NSDate timeIntervalSinceReferenceDate] + 5;
+                self.pendingOldArtwork =
+                    self.nowPlayingInfo[MPMediaItemPropertyArtwork];
+                YZLog(@"swipe commit pending skeleton (no neighbor)");
             }
             if (direction < 0) YZNextTrack(); else YZPreviousTrack();
             [self applySwipeOffset:0 root:view];
@@ -2226,7 +2396,10 @@ static NSUInteger YZMusicLibraryContext(void) {
         duration = [self.nowPlayingInfo[
             MPMediaItemPropertyPlaybackDuration] doubleValue];
     }
-    if (duration > 0) YZSeekTo(fraction * duration);
+    if (duration > 0) {
+        YZSeekTo(fraction * duration);
+        [self resetClockTo:fraction * duration];
+    }
 }
 
 - (void)refreshPlayer {
@@ -2276,6 +2449,10 @@ static NSUInteger YZMusicLibraryContext(void) {
             pendingActive = NO;
         } else if (self.pendingCover) {
             coverImage = self.pendingCover;
+        } else {
+            // Pending target with no precached cover: skeleton
+            // block, never the previous track's cover.
+            coverImage = nil;
         }
     } else if (self.pendingTrackID != 0) {
         self.pendingTrackID = 0;   // timed out; host wins again
@@ -2304,7 +2481,27 @@ static NSUInteger YZMusicLibraryContext(void) {
     cover.frame = CGRectMake((width - coverSide) / 2, safeTop + 24,
                              coverSide, coverSide);
     cover.hidden = fullLyrics;
-    if (coverImage && cover.image != coverImage) cover.image = coverImage;
+    if (coverImage && cover.image != coverImage) {
+        if (cover.image == nil) {
+            // Filling a skeleton: crossfade in place, same
+            // frame, no flash/jump.
+            [UIView transitionWithView:cover duration:0.25
+                options:UIViewAnimationOptionTransitionCrossDissolve
+                animations:^{ cover.image = coverImage; }
+                completion:nil];
+        } else {
+            cover.image = coverImage;
+        }
+    } else if (!coverImage && pendingActive) {
+        cover.image = nil;
+    }
+    cover.backgroundColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.12];
+    UIImageView *coverNote = [root viewWithTag:8011];
+    coverNote.frame = cover.frame;
+    coverNote.hidden = fullLyrics || cover.image != nil;
+    YZSetSkeletonPulse(cover, !fullLyrics && cover.image == nil);
+    YZSetSkeletonPulse(coverNote, !coverNote.hidden);
 
     UIView *lyricArea = [root viewWithTag:8020];
     CGFloat lyricTop = CGRectGetMaxY(cover.frame) + 16;
@@ -2415,14 +2612,25 @@ static NSUInteger YZMusicLibraryContext(void) {
             CGRectMake(width - 24 - 150 + 50 * i, titleRowY, 44, 44);
     }
     [self refreshFavoriteButton];
-    NSString *songTitle = pendingActive && self.pendingTitle.length
-        ? self.pendingTitle : (self.songTitle ?: @"");
+    // Pending with no known title/artist: skeleton bars instead
+    // of the previous track's name.
+    NSString *songTitle = pendingActive
+        ? (self.pendingTitle ?: @"") : (self.songTitle ?: @"");
     if (![title.text isEqualToString:songTitle]) title.text = songTitle;
-    NSString *songArtist = pendingActive && self.pendingArtist.length
-        ? self.pendingArtist : (self.songArtist ?: @"");
+    NSString *songArtist = pendingActive
+        ? (self.pendingArtist ?: @"") : (self.songArtist ?: @"");
     if (![artist.text isEqualToString:songArtist]) {
         artist.text = songArtist;
     }
+    UIView *titleBar = [root viewWithTag:8042];
+    titleBar.frame = CGRectMake(24, titleRowY + 4,
+                                MIN(180, width - 48 - 150), 18);
+    titleBar.hidden = songTitle.length > 0;
+    YZSetSkeletonPulse(titleBar, !titleBar.hidden);
+    UIView *artistBar = [root viewWithTag:8043];
+    artistBar.frame = CGRectMake(24, titleRowY + 30, 110, 14);
+    artistBar.hidden = songArtist.length > 0;
+    YZSetSkeletonPulse(artistBar, !artistBar.hidden);
 
     UIView *track = [root viewWithTag:8050];
     track.frame = CGRectMake(24, progressY - 10, width - 48, 24);
