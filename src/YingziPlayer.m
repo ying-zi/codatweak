@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.4.7";
+static NSString *const kVersion = @"YingziPlayer v1.4.8";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -1180,10 +1180,15 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (UIVisualEffectView *)glassViewWithRadius:(CGFloat)radius {
     UIVisualEffectView *glass = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect effectWithStyle:
-            UIBlurEffectStyleSystemUltraThinMaterial]];
+            UIBlurEffectStyleSystemMaterial]];
     glass.layer.cornerRadius = radius;
     glass.layer.cornerCurve = kCACornerCurveContinuous;
     glass.layer.masksToBounds = YES;
+    // QQ-simple solidity: ultra-thin glass let page content show
+    // through and washed the icons out. Thicker material plus a
+    // milky tint layer keeps the disc readable over any content.
+    glass.contentView.backgroundColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.45];
     return glass;
 }
 
@@ -1339,8 +1344,11 @@ static NSUInteger YZMusicLibraryContext(void) {
     BOOL playerOpen = [self isPlayerOpen];
     BOOL leftSelected = !playerOpen && selected == 0;
     BOOL rightSelected = !playerOpen && selected == 2;
-    self.leftButton.alpha = leftSelected ? 1 : 0.75;
-    self.rightButton.alpha = rightSelected ? 1 : 0.75;
+    // Disc opacity never changes with selection (whole-button
+    // alpha made the unselected side wash out); selection shows
+    // only via the ring stroke below.
+    self.leftButton.alpha = 1;
+    self.rightButton.alpha = 1;
     [self.leftButton viewWithTag:7002].alpha = leftSelected ? 0.35 : 0;
     [self.rightButton viewWithTag:7002].alpha = rightSelected ? 0.35 : 0;
 }
