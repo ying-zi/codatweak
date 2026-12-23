@@ -129,14 +129,23 @@ private typealias PlaylistTracksFn = @convention(swift)
 private typealias SongCommentsFn = @convention(swift)
     (Int, YZSongCommentSort, Int, Double, Int) async throws -> YZSongCommentsPage
 
-// AccountStore.toggleLike(trackID:) async — imported by mangled name.
-// ObjC side verifies the symbol exists in the host before we call it.
-final class YZAccountShim {
-    @_silgen_name("_$s8CodaCore12AccountStoreC10toggleLike7trackIDySi_tYaF")
-    func toggleLike(trackID: Int) async
+// AccountStore.toggleLike(trackID:) async — NOT imported by mangled
+// name: a silgen import creates a flat-namespace bind (incl. the Tu
+// thunk) that dyld must resolve at load time and fails the whole
+// dylib if absent. ObjC resolves the host symbol at runtime and
+// passes the pointer; we rebuild the thick closure (fn + context,
+// context = account in x20, matching the method's self) by hand.
+private typealias ToggleLikeFn = (Int) async -> Void
+private struct YZThickClosure {
+    let fn: UInt
+    let context: UnsafeRawPointer
 }
 
-@objc final class YZBridge: NSObject {
+// Explicit ObjC name: without it Swift exports
+// _OBJC_CLASS_$__TtC12YingziBridge8YZBridge while ObjC references
+// _OBJC_CLASS_$_YZBridge, an undefined flat-namespace symbol that
+// made dlopen fail on v1.1.
+@objc(YZBridge) final class YZBridge: NSObject {
 
     /// [[t: seconds, s: text], ...] from PlayerService.lyrics.
     @objc static func lyricLines(_ service: AnyObject) -> [[String: Any]] {
@@ -187,11 +196,16 @@ final class YZAccountShim {
 
     /// Host AccountStore.toggleLike — updates liked set, toasts and
     /// Now Playing like state itself.
-    @objc static func toggleLike(_ account: AnyObject, trackID: Int) {
-        guard trackID != 0 else { return }
-        let shim = unsafeBitCast(account, to: YZAccountShim.self)
+    @objc static func toggleLike(_ account: AnyObject, trackID: Int,
+                                 fnPointer: UInt) {
+        guard trackID != 0, fnPointer != 0 else { return }
+        let thick = YZThickClosure(
+            fn: fnPointer,
+            context: Unmanaged.passUnretained(account).toOpaque())
+        let fn = unsafeBitCast(thick, to: ToggleLikeFn.self)
         Task { @MainActor in
-            await shim.toggleLike(trackID: trackID)
+            _ = account  // keep alive until the call lands
+            await fn(trackID)
         }
     }
 
