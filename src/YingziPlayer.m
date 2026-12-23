@@ -1493,9 +1493,14 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (i == 1) ((YZKaraokeLabel *)label).verticalCenter = YES;
         label.tag = 8021 + (NSInteger)i;
         label.textColor = [UIColor whiteColor];
+        // Highlight row reads several sizes larger than the
+        // frosted rows; during the slide-up the old snapshot
+        // crossfades with the new group, so a line growing into
+        // the highlight (or shrinking out of it) transitions
+        // smoothly instead of jumping size.
         label.font = i == 1
-            ? [UIFont systemFontOfSize:25 weight:UIFontWeightBold]
-            : [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
+            ? [UIFont systemFontOfSize:28 weight:UIFontWeightBold]
+            : [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
         label.numberOfLines = 2;
         label.lineBreakMode = NSLineBreakByWordWrapping;
         label.textAlignment = NSTextAlignmentLeft;
