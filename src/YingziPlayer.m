@@ -28,27 +28,297 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.4.4";
+static NSString *const kVersion = @"YingziPlayer v1.4.5";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
 static const CGFloat kSideDiameter = 56;
 
-/// QQ-simple lyric mask: non-highlighted lines sit under a frosted
-/// blur (plus lower alpha), the highlighted line stays sharp.
-/// CIFilter is looked up at runtime so no extra framework link is
-/// needed; if unavailable the alpha fade alone still applies.
-static void YZSetLabelBlurred(UILabel *label, BOOL blurred) {
-    if (!label) return;
-    BOOL isBlurred = label.layer.filters.count > 0;
-    if (isBlurred == blurred) return;
-    if (!blurred) { label.layer.filters = nil; return; }
-    Class filterClass = NSClassFromString(@"CIFilter");
-    if (!filterClass) return;
-    id blur = [filterClass filterWithName:@"CIGaussianBlur"];
-    [blur setValue:@2.0 forKey:@"inputRadius"];
-    if (blur) label.layer.filters = @[blur];
+/// QQ-simple lyric mask (v1.4.5): non-highlighted lines are
+/// rendered to an image and Gaussian-blurred into an overlay, so
+/// they read as a frosted smear (farther = blurrier + fainter),
+/// while the highlighted line stays sharp. The v1.4.4 attempt
+/// (CIFilter on label.layer.filters, radius 2) was invisible on
+/// device. Core Image classes are looked up at runtime so no
+/// extra framework link is needed; if unavailable, a downscale/
+/// upscale blur gives the same frosted result. Results are
+/// cached per text/font/size/grade; overlays only regenerate
+/// when their key changes (updateFullLyrics runs per frame).
+static NSMutableDictionary<NSString *, UIImage *> *YZBlurCache(void) {
+    static NSMutableDictionary *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    return cache;
 }
+
+static UIImage *YZCIBlur(UIImage *src, CGFloat radius) {
+    Class ciImage = NSClassFromString(@"CIImage");
+    Class ciFilter = NSClassFromString(@"CIFilter");
+    Class ciContext = NSClassFromString(@"CIContext");
+    if (!ciImage || !ciFilter || !ciContext || !src.CGImage) return nil;
+    @try {
+        id input = ((id (*)(id, SEL, CGImageRef))objc_msgSend)(
+            ciImage, @selector(imageWithCGImage:), src.CGImage);
+        id filter = ((id (*)(id, SEL, NSString *))objc_msgSend)(
+            ciFilter, @selector(filterWithName:), @"CIGaussianBlur");
+        if (!input || !filter) return nil;
+        [filter setValue:input forKey:@"inputImage"];
+        [filter setValue:@(radius) forKey:@"inputRadius"];
+        id output = [filter valueForKey:@"outputImage"];
+        CGRect extent = ((CGRect (*)(id, SEL))objc_msgSend)(
+            input, @selector(extent));
+        output = ((id (*)(id, SEL, CGRect))objc_msgSend)(
+            output, @selector(imageByCroppingToRect:), extent);
+        static id sharedCtx;
+        if (!sharedCtx) {
+            sharedCtx = ((id (*)(id, SEL, id))objc_msgSend)(
+                ciContext, @selector(contextWithOptions:), nil);
+        }
+        id ctx = sharedCtx;
+        CGImageRef cg = ((CGImageRef (*)(id, SEL, id, CGRect))objc_msgSend)(
+            ctx, @selector(createCGImage:fromRect:), output, extent);
+        if (!cg) return nil;
+        UIImage *out = [UIImage imageWithCGImage:cg scale:src.scale
+            orientation:UIImageOrientationUp];
+        CGImageRelease(cg);
+        return out;
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
+/// Frosted fallback / background blur: shrink hard, scale back up
+/// with interpolation. Deterministic, no Core Image needed.
+static UIImage *YZDownscaleBlur(UIImage *src, CGFloat factor) {
+    CGSize size = src.size;
+    if (size.width < 2 || size.height < 2) return src;
+    CGSize small = CGSizeMake(MAX(2, size.width * factor),
+                              MAX(2, size.height * factor));
+    UIGraphicsImageRendererFormat *fmt =
+        [[UIGraphicsImageRendererFormat alloc] init];
+    fmt.scale = 1;
+    fmt.opaque = NO;
+    UIImage *tiny = [[[UIGraphicsImageRenderer alloc]
+        initWithSize:small format:fmt]
+        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            [src drawInRect:CGRectMake(0, 0, small.width, small.height)];
+        }];
+    return [[[UIGraphicsImageRenderer alloc]
+        initWithSize:size format:fmt]
+        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            CGContextSetInterpolationQuality(ctx.CGContext,
+                kCGInterpolationHigh);
+            [tiny drawInRect:CGRectMake(0, 0, size.width, size.height)];
+        }];
+}
+
+static UIImage *YZBlurredTextImage(NSString *text, UIFont *font,
+                                   CGSize size, NSTextAlignment align,
+                                   CGFloat radius, BOOL centerVertically) {
+    if (!text.length || size.width < 4 || size.height < 4) return nil;
+    NSString *key = [NSString stringWithFormat:@"%@|%.0f|%.0fx%.0f|%ld|%.0f|%d",
+        text, font.pointSize, size.width, size.height,
+        (long)align, radius, centerVertically];
+    UIImage *cached = YZBlurCache()[key];
+    if (cached) return cached;
+    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+    style.alignment = align;
+    style.lineBreakMode = NSLineBreakByWordWrapping;
+    NSDictionary *attrs = @{NSFontAttributeName: font,
+        NSForegroundColorAttributeName: [UIColor whiteColor],
+        NSParagraphStyleAttributeName: style};
+    CGFloat textHeight = [text boundingRectWithSize:
+        CGSizeMake(size.width, CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin
+        attributes:attrs context:nil].size.height;
+    textHeight = MIN(textHeight, size.height);
+    CGFloat y = centerVertically ? (size.height - textHeight) / 2 : 0;
+    UIGraphicsImageRendererFormat *fmt =
+        [[UIGraphicsImageRendererFormat alloc] init];
+    fmt.scale = [UIScreen mainScreen].scale;
+    fmt.opaque = NO;
+    UIImage *sharp = [[[UIGraphicsImageRenderer alloc]
+        initWithSize:size format:fmt]
+        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            [text drawInRect:CGRectMake(0, y, size.width, textHeight)
+                withAttributes:attrs];
+        }];
+    UIImage *blurred = YZCIBlur(sharp, radius * fmt.scale)
+        ?: YZDownscaleBlur(sharp, MAX(0.04, 1.0 / (radius * 2.2)));
+    if (blurred) {
+        if (YZBlurCache().count > 90) [YZBlurCache() removeAllObjects];
+        YZBlurCache()[key] = blurred;
+    }
+    return blurred;
+}
+
+/// Apply graded frost to a lyric label via its overlay image view.
+/// distance 0 = highlighted: overlay hidden, label sharp at alpha 1.
+/// distance >= 1: label hidden, blurred overlay at the given alpha.
+static const char kYZBlurKey;
+static void YZApplyLyricBlur(UILabel *label, UIImageView *overlay,
+                             NSInteger distance, CGFloat alpha,
+                             NSTextAlignment align, BOOL centerVertically) {
+    if (!label || !overlay) return;
+    overlay.frame = label.frame;
+    if (distance <= 0) {
+        overlay.hidden = YES;
+        label.alpha = 1;
+        return;
+    }
+    CGFloat radius = MIN(13.0, 5.0 + (distance - 1) * 2.5);
+    NSString *key = [NSString stringWithFormat:@"%@|%ld|%.0fx%.0f",
+        label.text ?: @"", (long)distance,
+        label.bounds.size.width, label.bounds.size.height];
+    NSString *lastKey = objc_getAssociatedObject(overlay, &kYZBlurKey);
+    if (![key isEqualToString:lastKey ?: @""] || !overlay.image) {
+        overlay.image = YZBlurredTextImage(label.text ?: @"", label.font,
+            label.bounds.size, align, radius, centerVertically);
+        objc_setAssociatedObject(overlay, &kYZBlurKey, key,
+            OBJC_ASSOCIATION_COPY_NONATOMIC);
+    }
+    if (overlay.image) {
+        overlay.hidden = NO;
+        overlay.alpha = alpha;
+        label.alpha = 0;
+    } else {
+        // No image (empty text / zero size): plain fade fallback.
+        overlay.hidden = YES;
+        label.alpha = alpha;
+    }
+}
+
+/// Blurred full-screen background from a cover: shrink to ~160pt
+/// wide and blur hard; the page's material blur + shade sit on top.
+static UIImage *YZBlurredBackgroundImage(UIImage *cover) {
+    if (!cover) return nil;
+    CGFloat w = 160;
+    CGFloat h = MAX(160, w * cover.size.height / MAX(cover.size.width, 1));
+    UIGraphicsImageRendererFormat *fmt =
+        [[UIGraphicsImageRendererFormat alloc] init];
+    fmt.scale = 1;
+    fmt.opaque = YES;
+    UIImage *small = [[[UIGraphicsImageRenderer alloc]
+        initWithSize:CGSizeMake(w, h) format:fmt]
+        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            [cover drawInRect:CGRectMake(0, 0, w, h)];
+        }];
+    return YZCIBlur(small, 22) ?: YZDownscaleBlur(small, 0.08);
+}
+
+#pragma mark - Karaoke label (progress-bar wipe)
+
+/// Current lyric line drawn as a progress-bar cover: dim text
+/// underneath, bright text clipped to a horizontal front that
+/// advances continuously through characters — half a character
+/// sung = half of it bright. Per-character alpha (v1.4.4) still
+/// read as whole-character jumps on device. sweep is a fractional
+/// character position; sweep < 0 draws plain (not singing yet).
+@interface YZKaraokeLabel : UILabel
+@property (nonatomic, assign) double sweep;
+@property (nonatomic, assign) BOOL verticalCenter;
+@end
+
+@implementation YZKaraokeLabel
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _sweep = -1;
+        self.contentMode = UIViewContentModeRedraw;
+        self.backgroundColor = [UIColor clearColor];
+    }
+    return self;
+}
+- (void)setSweep:(double)sweep {
+    if (fabs(sweep - _sweep) < 0.002) return;
+    _sweep = sweep;
+    [self setNeedsDisplay];
+}
+- (void)setText:(NSString *)text {
+    if (![text isEqualToString:self.text]) {
+        [super setText:text];
+        [self setNeedsDisplay];
+    }
+}
+- (void)drawRect:(CGRect)rect {
+    NSString *text = self.text ?: @"";
+    if (!text.length) return;
+    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+    style.alignment = self.textAlignment;
+    style.lineBreakMode = NSLineBreakByWordWrapping;
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
+        initWithString:text attributes:@{
+            NSFontAttributeName: self.font,
+            NSParagraphStyleAttributeName: style,
+            NSForegroundColorAttributeName:
+                self.sweep < 0 ? [UIColor whiteColor]
+                : [[UIColor whiteColor] colorWithAlphaComponent:0.35]}];
+    NSTextStorage *storage = [[NSTextStorage alloc]
+        initWithAttributedString:attr];
+    NSLayoutManager *lm = [[NSLayoutManager alloc] init];
+    NSTextContainer *tc = [[NSTextContainer alloc] initWithSize:
+        CGSizeMake(self.bounds.size.width, CGFLOAT_MAX)];
+    tc.lineFragmentPadding = 0;
+    tc.maximumNumberOfLines = self.numberOfLines;
+    tc.lineBreakMode = NSLineBreakByWordWrapping;
+    [lm addTextContainer:tc];
+    [storage addLayoutManager:lm];
+    [lm ensureLayoutForTextContainer:tc];
+    CGRect used = [lm usedRectForTextContainer:tc];
+    CGPoint origin = CGPointMake(0,
+        (self.verticalCenter
+            ? (self.bounds.size.height - used.size.height) / 2 : 0)
+        - used.origin.y);
+    NSRange allGlyphs = NSMakeRange(0, lm.numberOfGlyphs);
+    [lm drawGlyphsForGlyphRange:allGlyphs atPoint:origin];
+    if (self.sweep < 0) return;
+    // Clip rects: one per line fragment, right edge at the sweep
+    // front (inside a character when mid-character).
+    NSMutableArray<NSValue *> *clips = [NSMutableArray array];
+    double sweep = self.sweep;
+    [lm enumerateLineFragmentsForGlyphRange:allGlyphs
+        usingBlock:^(CGRect fragRect, CGRect usedRect,
+                     NSTextContainer *container, NSRange glyphRange,
+                     BOOL *stop) {
+        NSRange charRange = [lm characterRangeForGlyphRange:glyphRange
+            actualGlyphRange:nil];
+        CGFloat clipRight;
+        if (sweep <= (double)charRange.location) {
+            clipRight = usedRect.origin.x;
+        } else if (sweep >= (double)(charRange.location +
+                                     charRange.length)) {
+            clipRight = CGRectGetMaxX(usedRect);
+        } else {
+            NSUInteger idx = (NSUInteger)floor(sweep);
+            double frac = sweep - (double)idx;
+            NSUInteger glyphIdx =
+                [lm glyphIndexForCharacterAtIndex:idx];
+            CGRect charRect = [lm boundingRectForGlyphRange:
+                NSMakeRange(glyphIdx, 1) inTextContainer:tc];
+            clipRight = charRect.origin.x +
+                charRect.size.width * (CGFloat)frac;
+        }
+        CGRect clip = CGRectMake(usedRect.origin.x,
+            usedRect.origin.y + origin.y,
+            MAX(0, clipRight - usedRect.origin.x), usedRect.size.height);
+        if (clip.size.width > 0) {
+            [clips addObject:[NSValue valueWithCGRect:clip]];
+        }
+    }];
+    if (clips.count == 0) return;
+    [attr addAttribute:NSForegroundColorAttributeName
+        value:[UIColor whiteColor] range:NSMakeRange(0, text.length)];
+    [storage setAttributedString:attr];
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGContextSaveGState(ctx);
+    CGRect rects[64];
+    NSUInteger n = MIN(clips.count, (NSUInteger)64);
+    for (NSUInteger i = 0; i < n; i++) rects[i] = clips[i].CGRectValue;
+    CGContextClipToRects(ctx, rects, n);
+    [lm drawGlyphsForGlyphRange:allGlyphs atPoint:origin];
+    CGContextRestoreGState(ctx);
+}
+@end
 
 #pragma mark - Diagnostics
 // Every native chain logs each step (symbol resolved? ids? rows?
@@ -443,6 +713,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *coverCache;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *bgCache;
 @property (nonatomic, assign) NSInteger precachedTrackID;
 // Swipe-commit placeholder: preview content held on the page until
 // host metadata catches up to the target track (flash-back fix).
@@ -450,6 +721,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, copy) NSString *pendingTitle;
 @property (nonatomic, copy) NSString *pendingArtist;
 @property (nonatomic, strong) UIImage *pendingCover;
+@property (nonatomic, strong) UIImage *pendingBackground;
 @property (nonatomic, assign) NSTimeInterval pendingUntil;
 @property (nonatomic, strong) MPMediaItemArtwork *pendingOldArtwork;
 + (instancetype)shared;
@@ -654,20 +926,18 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 #pragma mark Karaoke
 
-/// Continuous horizontal karaoke sweep: map playback time to a
-/// fractional character position (word timings when present,
-/// otherwise even spread across the line span), then fade each
-/// character by smoothstep distance from the sweep front so the
-/// highlight glides within characters instead of jumping per char.
-- (NSAttributedString *)karaokeTextForLine:(NSDictionary *)line
-                                   nextTime:(double)nextTime
-                                         at:(double)now
-                                       font:(UIFont *)font
-                                  alignment:(NSTextAlignment)alignment {
+/// Fractional character position of the karaoke front: word
+/// timings when present (linear inside the word being sung, so
+/// half a character sung = 0.5), otherwise even spread across
+/// the line span. YZKaraokeLabel clips bright text at this
+/// front — a progress-bar cover, not per-character jumps.
+- (double)karaokeSweepForLine:(NSDictionary *)line
+                     nextTime:(double)nextTime
+                           at:(double)now {
     NSString *text = line[@"s"] ?: @"";
     double start = [line[@"t"] doubleValue];
     double end = nextTime > start ? nextTime : start + 4;
-    double sweep = -1;   // fractional character position
+    double sweep = -1;
     NSArray *words = line[@"w"];
     if ([words isKindOfClass:[NSArray class]] && words.count > 0) {
         NSUInteger charsBefore = 0;
@@ -697,28 +967,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             MAX(end - start, 0.01)));
         sweep = fraction * text.length;
     }
-    NSMutableAttributedString *out =
-        [[NSMutableAttributedString alloc] initWithString:text];
-    [out addAttribute:NSFontAttributeName value:font
-        range:NSMakeRange(0, text.length)];
-    NSMutableParagraphStyle *style =
-        [[NSMutableParagraphStyle alloc] init];
-    style.alignment = alignment;
-    style.lineBreakMode = NSLineBreakByWordWrapping;
-    [out addAttribute:NSParagraphStyleAttributeName value:style
-        range:NSMakeRange(0, text.length)];
-    // Sweep front spans ~1.5 characters: alpha interpolates
-    // smoothly inside the character being sung.
-    for (NSUInteger i = 0; i < text.length; i++) {
-        double t = (sweep - ((double)i + 0.5)) / 1.5 + 0.5;
-        t = MAX(0, MIN(1, t));
-        double smooth = t * t * (3 - 2 * t);
-        [out addAttribute:NSForegroundColorAttributeName
-            value:[[UIColor whiteColor]
-                colorWithAlphaComponent:0.28 + 0.72 * smooth]
-            range:NSMakeRange(i, 1)];
-    }
-    return out;
+    return sweep;
 }
 
 - (void)startDisplayLink {
@@ -1185,21 +1434,27 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIView *lyricArea = [[UIView alloc] init];
     lyricArea.tag = 8020;
     [root addSubview:lyricArea];
-    NSArray<NSNumber *> *alphas = @[@0.55, @1.0, @0.55, @0.35];
     for (NSUInteger i = 0; i < 4; i++) {
-        UILabel *label = [[UILabel alloc] init];
+        // Row 1 is the highlight row: karaoke wipe label. Other
+        // rows get a blurred-image overlay (tags 8025+i) applied
+        // in refreshPlayer once text/frame are known.
+        UILabel *label = i == 1
+            ? [[YZKaraokeLabel alloc] init] : [[UILabel alloc] init];
+        if (i == 1) ((YZKaraokeLabel *)label).verticalCenter = YES;
         label.tag = 8021 + (NSInteger)i;
-        label.textColor = [[UIColor whiteColor]
-            colorWithAlphaComponent:alphas[i].doubleValue];
+        label.textColor = [UIColor whiteColor];
         label.font = i == 1
             ? [UIFont systemFontOfSize:25 weight:UIFontWeightBold]
             : [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
         label.numberOfLines = 2;
         label.lineBreakMode = NSLineBreakByWordWrapping;
         label.textAlignment = NSTextAlignmentLeft;
-        // QQ mask: every row but the highlight row (index 1) blurred.
-        YZSetLabelBlurred(label, i != 1);
         [lyricArea addSubview:label];
+        UIImageView *frost = [[UIImageView alloc] init];
+        frost.tag = 8025 + (NSInteger)i;
+        frost.hidden = YES;
+        frost.userInteractionEnabled = NO;
+        [lyricArea addSubview:frost];
     }
     UITapGestureRecognizer *lyricTap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleLyricTap:)];
@@ -1280,6 +1535,33 @@ static NSUInteger YZMusicLibraryContext(void) {
     preview.tag = 8070;
     preview.hidden = YES;
     preview.backgroundColor = [UIColor blackColor];
+    // Preview carries its own blurred background + shade (same
+    // stack as the main page) so the incoming page is whole
+    // while sliding — previously plain black until the track
+    // finished loading (v1.4.4 device feedback).
+    UIImageView *previewBg = [[UIImageView alloc] init];
+    previewBg.tag = 8074;
+    previewBg.contentMode = UIViewContentModeScaleAspectFill;
+    previewBg.clipsToBounds = YES;
+    previewBg.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    [preview addSubview:previewBg];
+    UIVisualEffectView *previewBlur = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect effectWithStyle:
+            UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    previewBlur.tag = 8075;
+    previewBlur.userInteractionEnabled = NO;
+    previewBlur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    [preview addSubview:previewBlur];
+    UIView *previewShade = [[UIView alloc] init];
+    previewShade.tag = 8076;
+    previewShade.backgroundColor =
+        [[UIColor blackColor] colorWithAlphaComponent:0.25];
+    previewShade.userInteractionEnabled = NO;
+    previewShade.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    [preview addSubview:previewShade];
     UIImageView *previewCover = [[UIImageView alloc] init];
     previewCover.tag = 8071;
     previewCover.contentMode = UIViewContentModeScaleAspectFill;
@@ -1358,8 +1640,13 @@ static NSUInteger YZMusicLibraryContext(void) {
     for (UIView *v in [self pageContentViews:root]) {
         v.transform = CGAffineTransformMakeTranslation(0, dy);
     }
-    UIView *bg = [root viewWithTag:8000];
-    bg.transform = CGAffineTransformMakeTranslation(0, dy * 0.25);
+    // Background stack stays put while content slides; moving it
+    // (old 0.25 parallax) exposed black root at the edges. The
+    // incoming preview brings its own blurred background.
+    for (NSNumber *tag in @[@8000, @8001, @8002]) {
+        [root viewWithTag:tag.integerValue].transform =
+            CGAffineTransformIdentity;
+    }
     UIView *preview = [root viewWithTag:8070];
     CGFloat height = root.bounds.size.height;
     CGFloat width = root.bounds.size.width;
@@ -1379,10 +1666,17 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (trackID == self.precachedTrackID) return;
     self.precachedTrackID = trackID;
     if (!self.coverCache) self.coverCache = [NSMutableDictionary dictionary];
+    if (!self.bgCache) self.bgCache = [NSMutableDictionary dictionary];
     for (NSDictionary *row in [YZBridge neighborRows:svc]) {
         NSString *pic = row[@"pic"];
         if (![pic isKindOfClass:[NSString class]] || !pic.length) continue;
-        if (self.coverCache[pic]) continue;
+        if (self.coverCache[pic]) {
+            if (!self.bgCache[pic]) {
+                self.bgCache[pic] =
+                    YZBlurredBackgroundImage(self.coverCache[pic]);
+            }
+            continue;
+        }
         NSURL *url = [NSURL URLWithString:pic];
         if (!url) continue;
         [[[NSURLSession sharedSession] dataTaskWithURL:url
@@ -1393,9 +1687,15 @@ static NSUInteger YZMusicLibraryContext(void) {
             if (!image) return;
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.coverCache[pic] = image;
+                // Blurred background ready before the swipe starts.
+                if (!self.bgCache) {
+                    self.bgCache = [NSMutableDictionary dictionary];
+                }
+                self.bgCache[pic] = YZBlurredBackgroundImage(image);
                 if (self.coverCache.count > 12) {
-                    [self.coverCache removeObjectForKey:
-                        self.coverCache.allKeys.firstObject];
+                    NSString *old = self.coverCache.allKeys.firstObject;
+                    [self.coverCache removeObjectForKey:old];
+                    [self.bgCache removeObjectForKey:old];
                 }
             });
         }] resume];
@@ -1413,9 +1713,18 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (row.count == 0) return;
     CGFloat width = root.bounds.size.width;
     CGFloat side = MIN(width - 48, 320);
+    // Whole-page blurred background from the precached cover, so
+    // the incoming page never shows a black stage.
+    preview.frame = root.bounds;
+    for (NSNumber *tag in @[@8074, @8075, @8076]) {
+        [preview viewWithTag:tag.integerValue].frame = preview.bounds;
+    }
+    NSString *pic = row[@"pic"];
+    UIImageView *previewBg = [preview viewWithTag:8074];
+    previewBg.image = [pic isKindOfClass:[NSString class]]
+        ? (self.bgCache[pic] ?: self.coverCache[pic]) : nil;
     UIImageView *cover = [preview viewWithTag:8071];
     cover.frame = CGRectMake((width - side) / 2, 120, side, side);
-    NSString *pic = row[@"pic"];
     cover.image = [pic isKindOfClass:[NSString class]]
         ? self.coverCache[pic] : nil;
     cover.alpha = cover.image ? 1 : 0;
@@ -1433,9 +1742,13 @@ static NSUInteger YZMusicLibraryContext(void) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (!self.coverCache)
                         self.coverCache = [NSMutableDictionary dictionary];
+                    if (!self.bgCache)
+                        self.bgCache = [NSMutableDictionary dictionary];
                     self.coverCache[pic] = image;
+                    self.bgCache[pic] = YZBlurredBackgroundImage(image);
                     if (self.swipeDirection == direction) {
                         cover.image = image;
+                        previewBg.image = self.bgCache[pic];
                         [UIView animateWithDuration:0.25 animations:^{
                             cover.alpha = 1;
                         }];
@@ -1532,6 +1845,21 @@ static NSUInteger YZMusicLibraryContext(void) {
                 self.pendingCover = previewCover.image
                     ?: ([pic isKindOfClass:[NSString class]]
                         ? self.coverCache[pic] : nil);
+                UIImageView *previewBg = [preview viewWithTag:8074];
+                self.pendingBackground = previewBg.image
+                    ?: ([pic isKindOfClass:[NSString class]]
+                        ? self.bgCache[pic] : nil)
+                    ?: (self.pendingCover
+                        ? YZBlurredBackgroundImage(self.pendingCover)
+                        : nil);
+                // Main background takes the preview's blurred
+                // image BEFORE the preview hides: no black frame
+                // between swipe commit and host metadata landing.
+                if (self.pendingBackground) {
+                    UIImageView *mainBg = [view viewWithTag:8000];
+                    mainBg.frame = view.bounds;
+                    mainBg.image = self.pendingBackground;
+                }
                 self.pendingUntil =
                     [NSDate timeIntervalSinceReferenceDate] + 5;
                 // Artwork object at commit time: handover waits
@@ -1601,6 +1929,7 @@ static NSUInteger YZMusicLibraryContext(void) {
                   (long)self.pendingTrackID);
             self.pendingTrackID = 0;
             self.pendingCover = nil;
+            self.pendingBackground = nil;
             self.pendingOldArtwork = nil;
             pendingActive = NO;
         } else if (self.pendingCover) {
@@ -1609,11 +1938,17 @@ static NSUInteger YZMusicLibraryContext(void) {
     } else if (self.pendingTrackID != 0) {
         self.pendingTrackID = 0;   // timed out; host wins again
         self.pendingCover = nil;
+        self.pendingBackground = nil;
         self.pendingOldArtwork = nil;
     }
     UIImageView *bg = [root viewWithTag:8000];
     bg.frame = root.bounds;
-    if (coverImage && bg.image != coverImage) bg.image = coverImage;
+    // Pending: background is the preview's pre-blurred image;
+    // after handover the host cover (blurred by the material
+    // view above it) takes over seamlessly.
+    UIImage *bgImage = (pendingActive && self.pendingBackground)
+        ? self.pendingBackground : coverImage;
+    if (bgImage && bg.image != bgImage) bg.image = bgImage;
     [root viewWithTag:8001].frame = root.bounds;
     [root viewWithTag:8002].frame = root.bounds;
 
@@ -1648,12 +1983,22 @@ static NSUInteger YZMusicLibraryContext(void) {
             // Karaoke wipe owns the current row (refreshLyricsOnly);
             // plain text only before the first line / no lyrics.
             NSInteger idx = [self currentLyricIndex:[self playbackTime]];
-            if (idx < 0 && ![label.text isEqualToString:text]) {
-                label.attributedText = nil;
-                label.text = text;
+            YZKaraokeLabel *karaoke = (YZKaraokeLabel *)label;
+            if (idx < 0) {
+                karaoke.sweep = -1;
+                karaoke.text = text;
             }
-        } else if (![label.text isEqualToString:text]) {
-            label.text = text;
+            karaoke.alpha = 1;
+            [lyricArea viewWithTag:8025 + (NSInteger)i].hidden = YES;
+        } else {
+            if (![label.text isEqualToString:text]) label.text = text;
+            // QQ frost: adjacent rows blurrier/fainter than the
+            // highlight, the far row more so.
+            NSInteger distance = i == 3 ? 2 : 1;
+            YZApplyLyricBlur(label,
+                [lyricArea viewWithTag:8025 + (NSInteger)i],
+                distance, i == 3 ? 0.28 : 0.45,
+                NSTextAlignmentLeft, YES);
         }
     }
 
@@ -2039,18 +2384,25 @@ static NSUInteger YZMusicLibraryContext(void) {
             y += 73;
         }
         for (NSUInteger i = 0; i < self.hostLyrics.count; i++) {
-            UILabel *label = [[UILabel alloc] init];
+            YZKaraokeLabel *label = [[YZKaraokeLabel alloc] init];
             label.tag = 8100 + (NSInteger)i;
             label.numberOfLines = 0;
             label.lineBreakMode = NSLineBreakByWordWrapping;
             label.textAlignment = NSTextAlignmentCenter;
             label.font = font;
+            label.textColor = [UIColor whiteColor];
             label.text = self.hostLyrics[i][@"s"];
             CGSize size = [label sizeThatFits:
                 CGSizeMake(width - 56, CGFLOAT_MAX)];
             label.frame = CGRectMake(28, y, width - 56,
                                      MAX(size.height, fontSize * 1.2));
             [full addSubview:label];
+            UIImageView *frost = [[UIImageView alloc] init];
+            frost.tag = 20000 + (NSInteger)i;
+            frost.frame = label.frame;
+            frost.hidden = YES;
+            frost.userInteractionEnabled = NO;
+            [full addSubview:frost];
             y += label.frame.size.height + 18;
         }
         full.contentSize = CGSizeMake(width,
@@ -2064,35 +2416,39 @@ static NSUInteger YZMusicLibraryContext(void) {
     double now = [self playbackTime];
     NSInteger idx = [self currentLyricIndex:now];
     NSInteger anchor = MAX(idx, 0);
-    UIFont *font = [UIFont systemFontOfSize:29 weight:UIFontWeightBold];
+    // Visible window (+margin) so frost images only render for
+    // lines near the viewport, not the whole song every frame.
+    CGRect visible = CGRectInset(
+        CGRectMake(0, full.contentOffset.y, full.bounds.size.width,
+                   full.bounds.size.height), 0, -240);
     for (NSUInteger i = 0; i < self.hostLyrics.count; i++) {
-        UILabel *label = [full viewWithTag:8100 + (NSInteger)i];
+        YZKaraokeLabel *label =
+            (YZKaraokeLabel *)[full viewWithTag:8100 + (NSInteger)i];
         if (!label) continue;
+        UIImageView *frost =
+            (UIImageView *)[full viewWithTag:20000 + (NSInteger)i];
         NSInteger distance = (NSInteger)i - anchor;
         if ((NSInteger)i == idx) {
             double next = i + 1 < self.hostLyrics.count
                 ? [self.hostLyrics[i + 1][@"t"] doubleValue] : 0;
-            label.attributedText = [self
-                karaokeTextForLine:self.hostLyrics[i]
-                nextTime:next at:now font:font
-                alignment:NSTextAlignmentCenter];
-            label.alpha = 1;
-            YZSetLabelBlurred(label, NO);
+            label.text = self.hostLyrics[i][@"s"];
+            label.sweep = [self karaokeSweepForLine:self.hostLyrics[i]
+                nextTime:next at:now];
+            YZApplyLyricBlur(label, frost, 0, 1,
+                NSTextAlignmentCenter, NO);
         } else {
-            if (label.attributedText &&
-                label.tag != 8100 + self.lastFullIndex) {
-                // keep plain text; alpha carries the distance fade
+            label.sweep = -1;
+            if (!CGRectIntersectsRect(label.frame, visible)) {
+                frost.hidden = YES;
+                label.alpha = 0;
+                continue;
             }
-            label.textColor = [UIColor whiteColor];
-            // QQ mask: non-highlighted lines blurred under the fade.
-            YZSetLabelBlurred(label, YES);
-            label.alpha = distance < 0 ? 0.30
-                : MAX(0.30, 0.58 - fabs((double)distance) * 0.055);
-            if ((NSInteger)i == self.lastFullIndex &&
-                self.lastFullIndex != idx) {
-                label.attributedText = nil;
-                label.text = self.hostLyrics[i][@"s"];
-            }
+            // QQ frost: farther from the highlight = blurrier
+            // and fainter, past lines faintest.
+            CGFloat alpha = distance < 0 ? 0.25
+                : MAX(0.22, 0.50 - fabs((double)distance) * 0.05);
+            YZApplyLyricBlur(label, frost, labs(distance), alpha,
+                NSTextAlignmentCenter, NO);
         }
     }
     if (idx != self.lastFullIndex) {
@@ -2142,18 +2498,19 @@ static NSUInteger YZMusicLibraryContext(void) {
         [self updateFullLyrics:[root viewWithTag:8030]];
     } else {
         UIView *lyricArea = [root viewWithTag:8020];
-        UILabel *current = [lyricArea viewWithTag:8022];
+        YZKaraokeLabel *current =
+            (YZKaraokeLabel *)[lyricArea viewWithTag:8022];
         NSInteger idx = [self currentLyricIndex:now];
         if (current && idx >= 0 &&
             idx < (NSInteger)self.hostLyrics.count) {
             double next = idx + 1 < (NSInteger)self.hostLyrics.count
                 ? [self.hostLyrics[idx + 1][@"t"] doubleValue] : 0;
-            current.attributedText = [self
-                karaokeTextForLine:self.hostLyrics[idx]
-                nextTime:next at:now
-                font:[UIFont systemFontOfSize:25
-                    weight:UIFontWeightBold]
-                alignment:NSTextAlignmentLeft];
+            current.text = self.hostLyrics[idx][@"s"];
+            current.sweep = [self karaokeSweepForLine:
+                self.hostLyrics[idx] nextTime:next at:now];
+            current.alpha = 1;
+        } else if (current) {
+            current.sweep = -1;
         }
     }
     UIView *track = [root viewWithTag:8050];
