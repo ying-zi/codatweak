@@ -1,0 +1,1027 @@
+// YingziPlayer — clean-room Coda enhancement dylib.
+// Two jobs only:
+//   1) Bottom bar: left circle (home), centre capsule (cover/title/
+//      play-pause), right circle (library). Native tab bar and the
+//      mini-player accessory are hidden; icons are drawn by us in
+//      the host's native style (house.fill / library stack glyph,
+//      accent #EC4949 when selected).
+//   2) Own full-screen player page opened from the capsule: cover,
+//      four lyric lines, title/artist sunk above the bar, thin
+//      progress. Swipe up/down changes track, capsule toggles
+//      play/pause, side circles leave. No grabber, no tap-to-close,
+//      no swipe-down close.
+// Playback control: PlayerService Swift methods resolved from the
+// host binary's symbol table and called through x20 trampolines
+// (validated singleton). Track metadata: MPNowPlayingInfoCenter.
+// Lyrics: host lock-screen lyric writes captured via a
+// setNowPlayingInfo: swizzle, accumulated per song.
+// Favorite/comment/queue: no reliable host entry from outside the
+// host page yet — buttons intentionally omitted in v1.
+
+#import <UIKit/UIKit.h>
+#import <MediaPlayer/MediaPlayer.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach-o/nlist.h>
+#include <string.h>
+#include <stdint.h>
+
+static NSString *const kVersion = @"YingziPlayer v1.0";
+static const CGFloat kBarHeight = 56;
+static const CGFloat kSideDiameter = 56;
+
+#pragma mark - Swift calling-convention trampolines
+// Swift methods take self in x20. These shuffle registers, call,
+// and restore the caller's x20/lr.
+__asm__(
+    ".text\n"
+    ".globl _YZSwiftVoid\n.private_extern _YZSwiftVoid\n"
+    "_YZSwiftVoid:\n"                 // x0=fn x1=self
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n  mov x20, x1\n  mov x0, #0\n"
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n  ret\n"
+    ".globl _YZSwiftBool\n.private_extern _YZSwiftBool\n"
+    "_YZSwiftBool:\n"                 // x0=fn x1=self x2=arg
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n  mov x20, x1\n  mov x0, x2\n"
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n  ret\n"
+    ".globl _YZSwiftSeek\n.private_extern _YZSwiftSeek\n"
+    "_YZSwiftSeek:\n"                 // x0=fn x1=self d0=seconds
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n  mov x20, x1\n"
+    "  mov x0, #0\n  mov x1, #0\n"   // nil completion closure
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n  ret\n"
+);
+extern void YZSwiftVoid(uintptr_t fn, id self);
+extern void YZSwiftBool(uintptr_t fn, id self, BOOL arg);
+extern void YZSwiftSeek(uintptr_t fn, id self, double seconds);
+
+#pragma mark - Host binary symbol resolution
+
+static uint32_t YZHostImageIndex(void) {
+    static uint32_t cached = 0;
+    static BOOL done = NO;
+    if (done) return cached;
+    done = YES;
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        const char *base = strrchr(name, '/');
+        base = base ? base + 1 : name;
+        if (strcmp(base, "CodaIOS") == 0 ||
+            strstr(name, "CodaIOS.app") != NULL) {
+            cached = i;
+            return i;
+        }
+    }
+    return 0;
+}
+
+static const void *YZFileOffsetToPtr(const struct mach_header_64 *header,
+                                     uint32_t fileoff, uintptr_t slide) {
+    uintptr_t cursor = (uintptr_t)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cursor;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (fileoff >= seg->fileoff &&
+                fileoff < seg->fileoff + seg->filesize) {
+                return (const void *)(seg->vmaddr +
+                                      (fileoff - seg->fileoff) + slide);
+            }
+        }
+        cursor += lc->cmdsize;
+    }
+    return NULL;
+}
+
+static BOOL YZSymtab(const struct nlist_64 **outSyms, const char **outStrs,
+                     uint32_t *outCount, uint32_t *outStrsize,
+                     uintptr_t *outSlide) {
+    uint32_t idx = YZHostImageIndex();
+    const struct mach_header_64 *header =
+        (const struct mach_header_64 *)_dyld_get_image_header(idx);
+    if (!header || header->magic != MH_MAGIC_64) return NO;
+    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(idx);
+    uintptr_t cursor = (uintptr_t)(header + 1);
+    struct symtab_command *symtab = NULL;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cursor;
+        if (lc->cmd == LC_SYMTAB) { symtab = (struct symtab_command *)lc; break; }
+        cursor += lc->cmdsize;
+    }
+    if (!symtab || symtab->nsyms == 0) return NO;
+    const struct nlist_64 *syms =
+        YZFileOffsetToPtr(header, symtab->symoff, slide);
+    const char *strs = YZFileOffsetToPtr(header, symtab->stroff, slide);
+    if (!syms || !strs) return NO;
+    *outSyms = syms; *outStrs = strs;
+    *outCount = symtab->nsyms; *outStrsize = symtab->strsize;
+    *outSlide = slide;
+    return YES;
+}
+
+static BOOL YZInTextSegment(uintptr_t addr) {
+    uint32_t idx = YZHostImageIndex();
+    const struct mach_header_64 *header =
+        (const struct mach_header_64 *)_dyld_get_image_header(idx);
+    if (!header) return NO;
+    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(idx);
+    uintptr_t cursor = (uintptr_t)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cursor;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (strncmp(seg->segname, "__TEXT", 6) == 0) {
+                uintptr_t start = (uintptr_t)seg->vmaddr + slide;
+                return addr >= start && addr < start + seg->vmsize;
+            }
+        }
+        cursor += lc->cmdsize;
+    }
+    return NO;
+}
+
+/// Exact symbol lookup; returns runtime address or 0.
+static uintptr_t YZLookupSymbol(const char *wanted) {
+    const struct nlist_64 *syms; const char *strs;
+    uint32_t count, strsize; uintptr_t slide;
+    if (!YZSymtab(&syms, &strs, &count, &strsize, &slide)) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct nlist_64 *nl = &syms[i];
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (nl->n_value == 0 || nl->n_sect == 0) continue;
+        if (strcmp(strs + nl->n_un.n_strx, wanted) == 0) {
+            return (uintptr_t)nl->n_value + slide;
+        }
+    }
+    return 0;
+}
+
+/// Symbol lookup by prefix + contains + suffix (for methods whose
+/// mangled name embeds argument labels we only partially know).
+static uintptr_t YZLookupSymbolShape(const char *prefix,
+                                     const char *contains,
+                                     const char *suffix) {
+    const struct nlist_64 *syms; const char *strs;
+    uint32_t count, strsize; uintptr_t slide;
+    if (!YZSymtab(&syms, &strs, &count, &strsize, &slide)) return 0;
+    size_t prefixLen = strlen(prefix), suffixLen = strlen(suffix);
+    for (uint32_t i = 0; i < count; i++) {
+        const struct nlist_64 *nl = &syms[i];
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (nl->n_value == 0 || nl->n_sect == 0) continue;
+        const char *name = strs + nl->n_un.n_strx;
+        size_t len = strlen(name);
+        if (strncmp(name, prefix, prefixLen) != 0) continue;
+        if (contains && !strstr(name, contains)) continue;
+        if (strstr(name, "acfU") || strstr(name, "Tg5")) continue;
+        if (len < suffixLen ||
+            strcmp(name + len - suffixLen, suffix) != 0) continue;
+        uintptr_t addr = (uintptr_t)nl->n_value + slide;
+        if (YZInTextSegment(addr)) return addr;
+    }
+    return 0;
+}
+
+#pragma mark - PlayerService bridge
+
+static uintptr_t gSharedStorage, gToggle, gPrevious, gNext, gSeek, gMetadata;
+static BOOL gBridgeResolved;
+
+static void YZResolveBridge(void) {
+    if (gBridgeResolved) return;
+    gBridgeResolved = YES;
+    gSharedStorage = YZLookupSymbol(
+        "_$s8CodaCore13PlayerServiceC6sharedACvpZ");
+    gToggle = YZLookupSymbol(
+        "_$s8CodaCore13PlayerServiceC15togglePlayPauseyyF");
+    gPrevious = YZLookupSymbol(
+        "_$s8CodaCore13PlayerServiceC8previousyyF");
+    gNext = YZLookupSymbolShape("_$s8CodaCore13PlayerServiceC",
+                                "advanceToNext", "13userInitiatedySb_tF");
+    gSeek = YZLookupSymbolShape("_$s8CodaCore13PlayerServiceC",
+                                "4seek2to", "F");
+    gMetadata = YZLookupSymbol("_$s8CodaCore13PlayerServiceCMa");
+}
+
+static id YZPlayerService(void) {
+    YZResolveBridge();
+    if (!gSharedStorage || !gMetadata) return nil;
+    id svc = *(id *)gSharedStorage;
+    if (!svc) return nil;
+    uintptr_t p = (uintptr_t)svc;
+    if ((p & 0xF) != 0 || p < 0x100000000ULL) return nil;
+    typedef void *(*MetadataFn)(long);
+    void *expected = ((MetadataFn)gMetadata)(0);
+    if (!expected) return nil;
+    if (*(void **)p != expected && *(void **)(p + 8) != expected) return nil;
+    return svc;
+}
+
+static BOOL YZCallVoid(uintptr_t fn) {
+    id svc = YZPlayerService();
+    if (!svc || !fn || !YZInTextSegment(fn)) return NO;
+    YZSwiftVoid(fn, svc);
+    return YES;
+}
+static BOOL YZTogglePlayPause(void) { YZResolveBridge(); return YZCallVoid(gToggle); }
+static BOOL YZPreviousTrack(void)   { YZResolveBridge(); return YZCallVoid(gPrevious); }
+static BOOL YZNextTrack(void) {
+    YZResolveBridge();
+    id svc = YZPlayerService();
+    if (!svc || !gNext || !YZInTextSegment(gNext)) return NO;
+    YZSwiftBool(gNext, svc, YES);   // userInitiated = true
+    return YES;
+}
+static BOOL YZSeekTo(double seconds) {
+    YZResolveBridge();
+    id svc = YZPlayerService();
+    if (!svc || !gSeek || !YZInTextSegment(gSeek)) return NO;
+    YZSwiftSeek(gSeek, svc, seconds);
+    return YES;
+}
+
+#pragma mark - Lyric capture
+
+@interface YZPlugin : NSObject
+@property (nonatomic, weak) UITabBarController *tabs;
+@property (nonatomic, strong) UIView *bar;
+@property (nonatomic, strong) UIButton *leftButton;
+@property (nonatomic, strong) UIButton *rightButton;
+@property (nonatomic, strong) UIView *capsule;
+@property (nonatomic, strong) UIButton *capsulePlay;
+@property (nonatomic, strong) UIViewController *playerVC;
+@property (nonatomic, assign) BOOL fullLyrics;
+@property (nonatomic, copy) NSString *songTitle;
+@property (nonatomic, copy) NSString *songArtist;
+@property (nonatomic, assign) double songDuration;
+@property (nonatomic, copy) NSString *currentLyric;
+@property (nonatomic, copy) NSString *lyricKey;
+@property (nonatomic, strong) NSMutableDictionary *lyricCache;
+@property (nonatomic, assign) BOOL swipeEligible;
+@property (nonatomic, assign) BOOL swipeCommitted;
+@property (nonatomic, assign) CGPoint swipeStart;
++ (instancetype)shared;
+- (void)install;
+- (void)noteNowPlayingWrite:(NSDictionary *)info;
+@end
+
+@implementation YZPlugin
+
++ (instancetype)shared {
+    static YZPlugin *instance;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ instance = [[YZPlugin alloc] init]; });
+    return instance;
+}
+
+#pragma mark Lyrics
+
+/// Host lock-screen lyrics write the current line into the Now
+/// Playing title. A write whose title differs from the song title
+/// (and is not empty) is a lyric line; accumulate it per song.
+- (void)noteNowPlayingWrite:(NSDictionary *)info {
+    NSString *title = info[MPMediaItemPropertyTitle];
+    NSString *artist = info[MPMediaItemPropertyArtist];
+    double duration =
+        [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+    double elapsed =
+        [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
+    if (title.length && artist.length &&
+        ![title isEqualToString:self.songTitle]) {
+        // Could be a new song or a lyric line. A new song also
+        // changes artist or duration; a lyric write keeps them.
+        BOOL sameSong = [artist isEqualToString:self.songArtist ?: @""]
+            && fabs(duration - self.songDuration) < 1.0
+            && self.songTitle.length > 0;
+        if (sameSong) {
+            [self recordLyric:title atElapsed:elapsed];
+            return;
+        }
+    }
+    if (title.length) self.songTitle = title;
+    if (artist.length) self.songArtist = artist;
+    if (duration > 0) self.songDuration = duration;
+}
+
+- (void)recordLyric:(NSString *)line atElapsed:(double)elapsed {
+    if (!line.length || !self.songTitle.length) return;
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%.0f",
+        self.songTitle, self.songArtist ?: @"", self.songDuration];
+    self.lyricKey = key;
+    self.currentLyric = line;
+    if (!self.lyricCache) {
+        NSDictionary *stored = [[NSUserDefaults standardUserDefaults]
+            dictionaryForKey:@"YingziPlayerLyrics"];
+        self.lyricCache = stored ? [stored mutableCopy]
+                                 : [NSMutableDictionary dictionary];
+    }
+    NSMutableArray *lines = [self.lyricCache[key] mutableCopy]
+        ?: [NSMutableArray array];
+    for (NSDictionary *entry in lines) {
+        if ([entry[@"s"] isEqualToString:line] &&
+            fabs([entry[@"t"] doubleValue] - elapsed) < 2.0) return;
+    }
+    [lines addObject:@{@"t": @(elapsed), @"s": line}];
+    [lines sortUsingComparator:^NSComparisonResult(NSDictionary *a,
+                                                   NSDictionary *b) {
+        return [a[@"t"] compare:b[@"t"]];
+    }];
+    while (lines.count > 240) [lines removeObjectAtIndex:0];
+    self.lyricCache[key] = [lines copy];
+    while (self.lyricCache.count > 30) {
+        [self.lyricCache removeObjectForKey:
+            self.lyricCache.allKeys.firstObject];
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:self.lyricCache
+                                              forKey:@"YingziPlayerLyrics"];
+}
+
+- (NSArray<NSString *> *)allLyricLines {
+    if (!self.lyricCache) {
+        NSDictionary *stored = [[NSUserDefaults standardUserDefaults]
+            dictionaryForKey:@"YingziPlayerLyrics"];
+        self.lyricCache = stored ? [stored mutableCopy]
+                                 : [NSMutableDictionary dictionary];
+    }
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    for (NSDictionary *entry in self.lyricCache[self.lyricKey ?: @""]) {
+        if ([entry[@"s"] isKindOfClass:[NSString class]]) {
+            [texts addObject:entry[@"s"]];
+        }
+    }
+    if (texts.count == 0 && self.currentLyric.length) {
+        [texts addObject:self.currentLyric];
+    }
+    return texts;
+}
+
+/// [prev2, prev, current, next] for the four-line preview.
+- (NSArray<NSString *> *)previewLines {
+    NSArray<NSString *> *all = [self allLyricLines];
+    NSString *current = self.currentLyric;
+    if (!current.length || all.count == 0) return @[@"", @"", @"", @""];
+    NSUInteger idx = [all indexOfObject:current];
+    if (idx == NSNotFound) idx = all.count - 1;
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSInteger offset = -2; offset <= 1; offset++) {
+        NSInteger i = (NSInteger)idx + offset;
+        [out addObject:(i >= 0 && i < (NSInteger)all.count) ? all[i] : @""];
+    }
+    return out;
+}
+
+#pragma mark Install / tick
+
+- (void)install {
+    [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES
+        block:^(NSTimer *t) { [[YZPlugin shared] tick]; }];
+}
+
+- (UIWindow *)hostWindow {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.isKeyWindow) return window;
+        }
+    }
+    return nil;
+}
+
+- (UITabBarController *)findTabsIn:(UIViewController *)vc {
+    if (!vc) return nil;
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        return (UITabBarController *)vc;
+    }
+    for (UIViewController *child in vc.childViewControllers) {
+        UITabBarController *found = [self findTabsIn:child];
+        if (found) return found;
+    }
+    return nil;
+}
+
+- (void)tick {
+    UIWindow *window = [self hostWindow];
+    if (!window) return;
+    if (!self.tabs) {
+        self.tabs = [self findTabsIn:window.rootViewController];
+        if (!self.tabs) return;
+    }
+    [self hideNativeChrome];
+    [self layoutBarInWindow:window];
+    [self refreshBar];
+    if ([self isPlayerOpen]) [self refreshPlayer];
+}
+
+- (void)hideNativeChrome {
+    UITabBarController *tabs = self.tabs;
+    SEL sel = NSSelectorFromString(@"setTabBarHidden:animated:");
+    if ([tabs respondsToSelector:sel]) {
+        ((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(tabs, sel, YES, NO);
+    }
+    tabs.tabBar.hidden = YES;
+    // Mini-player accessory: a wide short view near the bottom of
+    // the tab controller's view, not ours, not the tab bar itself.
+    CGFloat height = tabs.view.bounds.size.height;
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithObject:tabs.view];
+    NSInteger budget = 3000;
+    while (stack.count && budget-- > 0) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (v == self.bar) continue;
+        CGRect f = [v convertRect:v.bounds toView:tabs.view];
+        if (v != tabs.view && v != tabs.tabBar &&
+            f.size.width > 220 && f.size.height >= 36 &&
+            f.size.height <= 90 &&
+            CGRectGetMaxY(f) > height - 140 &&
+            CGRectGetMinY(f) > height - 220) {
+            // Only the shallowest such view: don't descend into it.
+            if (v.superview == tabs.view ||
+                v.superview.superview == tabs.view) {
+                v.alpha = 0;
+                v.userInteractionEnabled = NO;
+                continue;
+            }
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+}
+
+#pragma mark Bottom bar
+// Style follows the host custom branch's own PlayerTabBar
+// (GlassTabBar.swift f2c7791): 56pt circles, 12pt spacing,
+// 12pt horizontal margin, 6pt bottom margin above the safe area,
+// ultraThinMaterial, house outline 22pt regular, 26pt face icon,
+// capsule shows only play/pause 22pt semibold, selected circle
+// gets a primary 0.35 stroke and full opacity (0.75 otherwise).
+
+- (UIVisualEffectView *)glassViewWithRadius:(CGFloat)radius {
+    UIVisualEffectView *glass = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect effectWithStyle:
+            UIBlurEffectStyleSystemUltraThinMaterial]];
+    glass.layer.cornerRadius = radius;
+    glass.layer.cornerCurve = kCACornerCurveContinuous;
+    glass.layer.masksToBounds = YES;
+    return glass;
+}
+
+/// Face outline icon, same geometry as the host FaceIcon.
+- (UIImage *)faceIcon {
+    static UIImage *icon;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CGFloat side = 26;
+        UIGraphicsBeginImageContextWithOptions(
+            CGSizeMake(side, side), NO, 0);
+        CGContextRef ctx = UIGraphicsGetCurrentContext();
+        CGFloat line = MAX(1.4, side * 0.06);
+        [[UIColor blackColor] setStroke];
+        [[UIColor blackColor] setFill];
+        CGContextSetLineWidth(ctx, line);
+        CGContextStrokeEllipseInRect(ctx,
+            CGRectInset(CGRectMake(0, 0, side, side), line / 2, line / 2));
+        CGFloat eye = side * 0.09;
+        for (int i = 0; i < 2; i++) {
+            CGFloat cx = side / 2 + (i == 0 ? -side * 0.17 : side * 0.17);
+            CGFloat cy = side / 2 - side * 0.10;
+            CGContextFillEllipseInRect(ctx,
+                CGRectMake(cx - eye / 2, cy - eye / 2, eye, eye));
+        }
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        CGContextAddArc(ctx, side / 2, side * 0.52, side * 0.22,
+                        25 * M_PI / 180, 155 * M_PI / 180, 0);
+        CGContextStrokePath(ctx);
+        UIImage *drawn = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        icon = [drawn imageWithRenderingMode:
+            UIImageRenderingModeAlwaysTemplate];
+    });
+    return icon;
+}
+
+- (UIButton *)roundButtonWithImage:(UIImage *)image action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setImage:image forState:UIControlStateNormal];
+    button.tintColor = [UIColor labelColor];
+    UIVisualEffectView *disc =
+        [self glassViewWithRadius:kSideDiameter / 2];
+    disc.tag = 7001;
+    disc.userInteractionEnabled = NO;
+    [button insertSubview:disc atIndex:0];
+    UIView *ring = [[UIView alloc] init];
+    ring.tag = 7002;
+    ring.userInteractionEnabled = NO;
+    ring.layer.cornerRadius = kSideDiameter / 2;
+    ring.layer.borderWidth = 1;
+    ring.layer.borderColor =
+        [UIColor labelColor].CGColor;
+    ring.alpha = 0;
+    [button addSubview:ring];
+    [button addTarget:self action:action
+        forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
+- (void)buildBar {
+    UIView *bar = [[UIView alloc] init];
+    bar.backgroundColor = [UIColor clearColor];
+
+    UIImageSymbolConfiguration *houseConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:22
+            weight:UIImageSymbolWeightRegular];
+    self.leftButton = [self roundButtonWithImage:
+        [[UIImage systemImageNamed:@"house"]
+            imageByApplyingSymbolConfiguration:houseConfig]
+        action:@selector(handleLeftTap)];
+    [bar addSubview:self.leftButton];
+
+    self.rightButton = [self roundButtonWithImage:[self faceIcon]
+        action:@selector(handleRightTap)];
+    [bar addSubview:self.rightButton];
+
+    UIView *capsule = [self glassViewWithRadius:kBarHeight / 2];
+    [bar addSubview:capsule];
+    self.capsule = capsule;
+    UIButton *play = [UIButton buttonWithType:UIButtonTypeSystem];
+    play.tintColor = [UIColor labelColor];
+    [play addTarget:self action:@selector(handleCapsuleTap)
+        forControlEvents:UIControlEventTouchUpInside];
+    [((UIVisualEffectView *)capsule).contentView addSubview:play];
+    self.capsulePlay = play;
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleCapsulePan:)];
+    [capsule addGestureRecognizer:pan];
+
+    self.bar = bar;
+}
+
+- (void)layoutBarInWindow:(UIWindow *)window {
+    if (!self.bar) [self buildBar];
+    if (self.bar.superview != window) [window addSubview:self.bar];
+    [window bringSubviewToFront:self.bar];
+
+    CGFloat width = window.bounds.size.width;
+    CGFloat height = window.bounds.size.height;
+    CGFloat safeBottom = window.safeAreaInsets.bottom;
+    CGFloat barY = height - safeBottom - 6 - kBarHeight;
+    self.bar.frame = CGRectMake(0, barY, width, kBarHeight);
+
+    self.leftButton.frame = CGRectMake(12, 0,
+                                       kSideDiameter, kSideDiameter);
+    self.rightButton.frame =
+        CGRectMake(width - 12 - kSideDiameter, 0,
+                   kSideDiameter, kSideDiameter);
+    for (UIButton *button in @[self.leftButton, self.rightButton]) {
+        [button viewWithTag:7001].frame = button.bounds;
+        [button viewWithTag:7002].frame = button.bounds;
+    }
+    CGFloat capsuleX = 12 + kSideDiameter + 12;
+    self.capsule.frame = CGRectMake(capsuleX, 0,
+                                    width - capsuleX * 2, kBarHeight);
+    self.capsulePlay.frame = self.capsule.bounds;
+}
+
+- (NSDictionary *)nowPlayingInfo {
+    return [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+}
+
+- (BOOL)isPlaying {
+    NSNumber *rate =
+        self.nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate];
+    return rate.doubleValue > 0;
+}
+
+- (void)refreshBar {
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration configurationWithPointSize:22
+            weight:UIImageSymbolWeightSemibold];
+    [self.capsulePlay setImage:
+        [[UIImage systemImageNamed:
+            [self isPlaying] ? @"pause.fill" : @"play.fill"]
+            imageByApplyingSymbolConfiguration:config]
+        forState:UIControlStateNormal];
+
+    NSInteger selected = self.tabs.selectedIndex;
+    BOOL playerOpen = [self isPlayerOpen];
+    BOOL leftSelected = !playerOpen && selected == 0;
+    BOOL rightSelected = !playerOpen && selected == 2;
+    self.leftButton.alpha = leftSelected ? 1 : 0.75;
+    self.rightButton.alpha = rightSelected ? 1 : 0.75;
+    [self.leftButton viewWithTag:7002].alpha = leftSelected ? 0.35 : 0;
+    [self.rightButton viewWithTag:7002].alpha = rightSelected ? 0.35 : 0;
+}
+
+- (void)handleLeftTap  { [self selectTab:0]; }
+- (void)handleRightTap { [self selectTab:2]; }
+
+- (void)selectTab:(NSInteger)index {
+    if ([self isPlayerOpen]) {
+        [self dismissPlayerAnimated:YES completion:^{
+            self.tabs.selectedIndex = index;
+        }];
+    } else if (self.tabs.selectedIndex == index) {
+        UIViewController *vc = self.tabs.selectedViewController;
+        NSMutableArray<UIView *> *stack =
+            [NSMutableArray arrayWithObject:vc.view];
+        while (stack.count) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            if ([v isKindOfClass:[UIScrollView class]]) {
+                UIScrollView *scroll = (UIScrollView *)v;
+                [scroll setContentOffset:
+                    CGPointMake(0, -scroll.adjustedContentInset.top)
+                    animated:YES];
+                break;
+            }
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+    } else {
+        self.tabs.selectedIndex = index;
+    }
+}
+
+/// Capsule: away from the player it opens the player; on the
+/// player it toggles play/pause (host PlayerTabBar logic).
+- (void)handleCapsuleTap {
+    if ([self isPlayerOpen]) YZTogglePlayPause();
+    else [self openPlayer];
+}
+
+- (void)handleCapsulePan:(UIPanGestureRecognizer *)pan {
+    if (pan.state != UIGestureRecognizerStateEnded) return;
+    CGPoint t = [pan translationInView:self.capsule];
+    if (fabs(t.x) > 48 && fabs(t.x) > fabs(t.y) * 1.5) {
+        if (t.x < 0) YZNextTrack(); else YZPreviousTrack();
+    } else if (t.y < -40 && ![self isPlayerOpen]) {
+        [self openPlayer];
+    }
+}
+
+#pragma mark Player page
+
+- (BOOL)isPlayerOpen {
+    return self.playerVC.presentingViewController != nil &&
+           !self.playerVC.isBeingDismissed;
+}
+
+- (void)openPlayer {
+    if ([self isPlayerOpen] || self.tabs.presentedViewController) return;
+    if (!self.playerVC) {
+        UIViewController *vc = [[UIViewController alloc] init];
+        vc.modalPresentationStyle = UIModalPresentationFullScreen;
+        self.playerVC = vc;
+        [self buildPlayerView:vc.view];
+    }
+    self.fullLyrics = NO;
+    __weak typeof(self) weakSelf = self;
+    [self.tabs presentViewController:self.playerVC animated:YES
+        completion:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            [strongSelf refreshPlayer];
+            UIWindow *window = [strongSelf hostWindow];
+            if (window && strongSelf.bar.superview == window) {
+                [window bringSubviewToFront:strongSelf.bar];
+            }
+        }];
+}
+
+- (void)dismissPlayerAnimated:(BOOL)animated
+                   completion:(void (^)(void))completion {
+    if (![self isPlayerOpen]) {
+        if (completion) completion();
+        return;
+    }
+    [self.playerVC.presentingViewController
+        dismissViewControllerAnimated:animated completion:completion];
+}
+
+- (void)buildPlayerView:(UIView *)root {
+    root.backgroundColor = [UIColor blackColor];
+    UIImageView *bg = [[UIImageView alloc] init];
+    bg.tag = 8000;
+    bg.contentMode = UIViewContentModeScaleAspectFill;
+    bg.clipsToBounds = YES;
+    [root addSubview:bg];
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect effectWithStyle:
+            UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    blur.tag = 8001;
+    blur.userInteractionEnabled = NO;
+    [root addSubview:blur];
+    UIView *shade = [[UIView alloc] init];
+    shade.tag = 8002;
+    shade.backgroundColor =
+        [[UIColor blackColor] colorWithAlphaComponent:0.25];
+    shade.userInteractionEnabled = NO;
+    [root addSubview:shade];
+
+    UIImageView *cover = [[UIImageView alloc] init];
+    cover.tag = 8010;
+    cover.contentMode = UIViewContentModeScaleAspectFill;
+    cover.clipsToBounds = YES;
+    cover.layer.cornerRadius = 12;
+    cover.layer.cornerCurve = kCACornerCurveContinuous;
+    cover.backgroundColor = [UIColor tertiarySystemFillColor];
+    [root addSubview:cover];
+
+    UIView *lyricArea = [[UIView alloc] init];
+    lyricArea.tag = 8020;
+    [root addSubview:lyricArea];
+    NSArray<NSNumber *> *alphas = @[@0.35, @0.55, @1.0, @0.55];
+    for (NSUInteger i = 0; i < 4; i++) {
+        UILabel *label = [[UILabel alloc] init];
+        label.tag = 8021 + (NSInteger)i;
+        label.textColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:alphas[i].doubleValue];
+        label.font = i == 2
+            ? [UIFont systemFontOfSize:21 weight:UIFontWeightSemibold]
+            : [UIFont systemFontOfSize:17];
+        label.numberOfLines = 1;
+        label.lineBreakMode = NSLineBreakByTruncatingTail;
+        [lyricArea addSubview:label];
+    }
+    UITapGestureRecognizer *lyricTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleLyricTap:)];
+    [lyricArea addGestureRecognizer:lyricTap];
+
+    UIScrollView *full = [[UIScrollView alloc] init];
+    full.tag = 8030;
+    full.hidden = YES;
+    full.showsVerticalScrollIndicator = NO;
+    [root addSubview:full];
+    UITapGestureRecognizer *blankTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleLyricTap:)];
+    [full addGestureRecognizer:blankTap];
+
+    UILabel *title = [[UILabel alloc] init];
+    title.tag = 8040;
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
+    title.numberOfLines = 1;
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
+    [root addSubview:title];
+    UILabel *artist = [[UILabel alloc] init];
+    artist.tag = 8041;
+    artist.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.65];
+    artist.font = [UIFont systemFontOfSize:14];
+    artist.numberOfLines = 1;
+    artist.lineBreakMode = NSLineBreakByTruncatingTail;
+    [root addSubview:artist];
+
+    // Thin progress: 24pt hit area, 3pt line.
+    UIView *track = [[UIView alloc] init];
+    track.tag = 8050;
+    [root addSubview:track];
+    UIView *line = [[UIView alloc] init];
+    line.tag = 8051;
+    line.backgroundColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.25];
+    line.layer.cornerRadius = 1.5;
+    line.userInteractionEnabled = NO;
+    [track addSubview:line];
+    UIView *fill = [[UIView alloc] init];
+    fill.tag = 8052;
+    fill.backgroundColor = [UIColor whiteColor];
+    fill.layer.cornerRadius = 1.5;
+    [line addSubview:fill];
+    UITapGestureRecognizer *seekTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleProgressGesture:)];
+    [track addGestureRecognizer:seekTap];
+    UIPanGestureRecognizer *seekPan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleProgressGesture:)];
+    [track addGestureRecognizer:seekPan];
+
+    UIPanGestureRecognizer *swipe = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handlePlayerSwipe:)];
+    swipe.cancelsTouchesInView = NO;
+    [root addGestureRecognizer:swipe];
+}
+
+- (void)handleLyricTap:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    self.fullLyrics = !self.fullLyrics;
+    [self refreshPlayer];
+}
+
+/// Whole-page vertical swipe changes track. Never closes the page.
+- (void)handlePlayerSwipe:(UIPanGestureRecognizer *)pan {
+    if (self.fullLyrics) return;   // lyrics scroll wins
+    UIView *view = pan.view;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        CGPoint start = [pan locationInView:view];
+        self.swipeStart = start;
+        self.swipeCommitted = NO;
+        // Bottom band (title/progress/bar) keeps its touches.
+        self.swipeEligible =
+            start.y < view.bounds.size.height - 170;
+        return;
+    }
+    if (!self.swipeEligible || self.swipeCommitted) return;
+    if (pan.state == UIGestureRecognizerStateChanged ||
+        pan.state == UIGestureRecognizerStateEnded) {
+        CGPoint now = [pan locationInView:view];
+        CGFloat dy = now.y - self.swipeStart.y;
+        CGFloat dx = now.x - self.swipeStart.x;
+        if (fabs(dy) > 64 && fabs(dy) > fabs(dx) * 1.5) {
+            self.swipeCommitted = YES;
+            UIImpactFeedbackGenerator *gen =
+                [[UIImpactFeedbackGenerator alloc]
+                    initWithStyle:UIImpactFeedbackStyleLight];
+            [gen impactOccurred];
+            if (dy < 0) YZNextTrack(); else YZPreviousTrack();
+        }
+    }
+}
+
+- (void)handleProgressGesture:(UIGestureRecognizer *)gesture {
+    UIView *track = gesture.view;
+    if (!track || track.bounds.size.width <= 0) return;
+    if (gesture.state != UIGestureRecognizerStateEnded) return;
+    CGFloat x = [gesture locationInView:track].x;
+    double fraction = MAX(0, MIN(1, x / track.bounds.size.width));
+    double duration = self.songDuration;
+    if (duration <= 0) {
+        duration = [self.nowPlayingInfo[
+            MPMediaItemPropertyPlaybackDuration] doubleValue];
+    }
+    if (duration > 0) YZSeekTo(fraction * duration);
+}
+
+- (void)refreshPlayer {
+    UIView *root = self.playerVC.view;
+    CGFloat width = root.bounds.size.width;
+    CGFloat height = root.bounds.size.height;
+    if (width <= 0 || height <= 0) return;
+    CGFloat safeTop = root.safeAreaInsets.top;
+    CGFloat safeBottom = root.window
+        ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
+    CGFloat barTop = height - safeBottom - 6 - kBarHeight;
+
+    NSDictionary *info = self.nowPlayingInfo;
+    MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
+    UIImage *coverImage = artwork
+        ? [artwork imageWithSize:CGSizeMake(width, width)] : nil;
+    UIImageView *bg = [root viewWithTag:8000];
+    bg.frame = root.bounds;
+    if (coverImage && bg.image != coverImage) bg.image = coverImage;
+    [root viewWithTag:8001].frame = root.bounds;
+    [root viewWithTag:8002].frame = root.bounds;
+
+    CGFloat progressY = barTop - 18;
+    CGFloat titleRowY = progressY - 62;
+    BOOL fullLyrics = self.fullLyrics;
+
+    UIImageView *cover = [root viewWithTag:8010];
+    CGFloat coverSide = MIN(width - 48,
+                            MAX(160, titleRowY - safeTop - 190));
+    cover.frame = CGRectMake((width - coverSide) / 2, safeTop + 24,
+                             coverSide, coverSide);
+    cover.hidden = fullLyrics;
+    if (coverImage && cover.image != coverImage) cover.image = coverImage;
+
+    UIView *lyricArea = [root viewWithTag:8020];
+    CGFloat lyricTop = CGRectGetMaxY(cover.frame) + 16;
+    lyricArea.frame = CGRectMake(0, lyricTop, width,
+                                 MAX(0, titleRowY - lyricTop - 8));
+    lyricArea.hidden = fullLyrics;
+    NSArray<NSString *> *lines = [self previewLines];
+    CGFloat labelHeight = lyricArea.bounds.size.height / 4.0;
+    for (NSUInteger i = 0; i < 4; i++) {
+        UILabel *label = [lyricArea viewWithTag:8021 + (NSInteger)i];
+        label.frame = CGRectMake(24, labelHeight * i,
+                                 width - 48, labelHeight);
+        NSString *text = i < lines.count ? lines[i] : @"";
+        if (i == 2 && text.length == 0) {
+            text = @"暂无歌词（需开启锁屏歌词）";
+        }
+        if (![label.text isEqualToString:text]) label.text = text;
+    }
+
+    UIScrollView *full = [root viewWithTag:8030];
+    full.hidden = !fullLyrics;
+    if (fullLyrics) {
+        full.frame = CGRectMake(0, safeTop + 24, width,
+                                MAX(0, titleRowY - safeTop - 32));
+        [self layoutFullLyrics:full];
+    }
+
+    UILabel *title = [root viewWithTag:8040];
+    UILabel *artist = [root viewWithTag:8041];
+    title.frame = CGRectMake(24, titleRowY, width - 48, 26);
+    artist.frame = CGRectMake(24, titleRowY + 27, width - 48, 20);
+    NSString *songTitle = self.songTitle ?: @"";
+    if (![title.text isEqualToString:songTitle]) title.text = songTitle;
+    NSString *songArtist = self.songArtist ?: @"";
+    if (![artist.text isEqualToString:songArtist]) {
+        artist.text = songArtist;
+    }
+
+    UIView *track = [root viewWithTag:8050];
+    track.frame = CGRectMake(24, progressY - 10, width - 48, 24);
+    UIView *line = [root viewWithTag:8051];
+    line.frame = CGRectMake(0, 10.5, width - 48, 3);
+    double duration = [info[MPMediaItemPropertyPlaybackDuration]
+        doubleValue];
+    if (duration <= 0) duration = self.songDuration;
+    double elapsed = [info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
+        doubleValue];
+    double fraction = duration > 0
+        ? MAX(0, MIN(1, elapsed / duration)) : 0;
+    [root viewWithTag:8052].frame =
+        CGRectMake(0, 0, track.bounds.size.width * fraction, 3);
+
+    UIWindow *window = [self hostWindow];
+    if (window && self.bar.superview == window) {
+        [window bringSubviewToFront:self.bar];
+    }
+}
+
+- (void)layoutFullLyrics:(UIScrollView *)full {
+    NSArray<NSString *> *texts = [self allLyricLines];
+    NSString *signature = [NSString stringWithFormat:@"%@|%lu|%@",
+        self.lyricKey ?: @"", (unsigned long)texts.count,
+        self.currentLyric ?: @""];
+    if ([signature isEqualToString:
+            [full.layer valueForKey:@"yzSig"] ?: @""]) {
+        return;
+    }
+    [full.layer setValue:signature forKey:@"yzSig"];
+    for (UIView *sub in [full.subviews copy]) [sub removeFromSuperview];
+    CGFloat width = full.bounds.size.width;
+    CGFloat y = 40;
+    CGFloat currentY = -1;
+    if (texts.count == 0) {
+        UILabel *empty = [[UILabel alloc] initWithFrame:
+            CGRectMake(24, y, width - 48, 60)];
+        empty.text = @"暂无歌词\n需在主程序开启锁屏歌词，播放后逐行积累";
+        empty.numberOfLines = 0;
+        empty.textColor =
+            [[UIColor whiteColor] colorWithAlphaComponent:0.6];
+        empty.font = [UIFont systemFontOfSize:16];
+        [full addSubview:empty];
+        y += 80;
+    }
+    for (NSString *text in texts) {
+        BOOL current = [text isEqualToString:self.currentLyric ?: @""];
+        UILabel *label = [[UILabel alloc] initWithFrame:
+            CGRectMake(24, y, width - 48, 34)];
+        label.text = text;
+        label.numberOfLines = 1;
+        label.lineBreakMode = NSLineBreakByTruncatingTail;
+        label.font = current
+            ? [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold]
+            : [UIFont systemFontOfSize:17];
+        label.textColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:current ? 1.0 : 0.55];
+        [full addSubview:label];
+        if (current) currentY = y;
+        y += 38;
+    }
+    full.contentSize = CGSizeMake(width, y + 40);
+    if (currentY >= 0) {
+        CGFloat target = MAX(0, currentY - full.bounds.size.height / 2);
+        [full setContentOffset:CGPointMake(0, target) animated:YES];
+    }
+}
+
+@end
+
+#pragma mark - Now Playing write capture
+
+static void (*gOrigSetNowPlayingInfo)(id, SEL, NSDictionary *);
+static void YZSetNowPlayingInfo(id self_, SEL _cmd, NSDictionary *info) {
+    if (info) [[YZPlugin shared] noteNowPlayingWrite:info];
+    gOrigSetNowPlayingInfo(self_, _cmd, info);
+}
+
+#pragma mark - Entry
+
+__attribute__((constructor))
+static void YZInit(void) {
+    NSString *exe = NSProcessInfo.processInfo.processName;
+    NSString *path = NSBundle.mainBundle.executablePath ?: @"";
+    BOOL isCoda = [exe isEqualToString:@"CodaIOS"] ||
+                  [path containsString:@"CodaIOS.app"] ||
+                  [path containsString:@"LiveContainer"];
+    if (!isCoda) return;
+    NSLog(@"%@ loaded", kVersion);
+    Method method = class_getInstanceMethod(
+        [MPNowPlayingInfoCenter class],
+        @selector(setNowPlayingInfo:));
+    if (method) {
+        gOrigSetNowPlayingInfo =
+            (void (*)(id, SEL, NSDictionary *))method_getImplementation(method);
+        method_setImplementation(method, (IMP)YZSetNowPlayingInfo);
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[YZPlugin shared] install];
+    });
+}

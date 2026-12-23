@@ -1,8 +1,8 @@
-name: Build CodaTweak dylib
+name: Build YingziPlayer dylib
 
 on:
   push:
-    branches: [main, custom]
+    branches: [custom]
   workflow_dispatch:
 
 concurrency:
@@ -16,34 +16,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Show toolchain and require iOS 26+ SDK
+      - name: Select Xcode 26 if present
         run: |
-          ls /Applications | grep -i xcode || true
           XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
           if [ -n "$XCODE26" ]; then sudo xcode-select -s "$XCODE26/Contents/Developer"; fi
           xcodebuild -version
-          xcrun -sdk iphoneos clang --version
-          SDK_VERSION=$(xcrun -sdk iphoneos --show-sdk-version)
-          echo "iphoneos SDK $SDK_VERSION"
-          python3 -c "import sys; v=tuple(map(int,'$SDK_VERSION'.split('.'))); sys.exit(0 if v >= (26,0) else 1)"
 
       - name: Build dylib (arm64, min iOS 16.0)
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -c src/CodaTweak.m -o CodaTweak.o
-          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -c src/WidgetBridge.m -o WidgetBridge.o
-          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -O -emit-library \
-            -o CodaTweak.dylib src/WidgetReload.swift CodaTweak.o WidgetBridge.o \
-            -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaTweak.dylib \
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -fobjc-arc -O2 -Wall -dynamiclib \
+            -o YingziPlayer.dylib src/YingziPlayer.m \
+            -Xlinker -install_name -Xlinker @executable_path/Frameworks/YingziPlayer.dylib \
             -framework UIKit -framework Foundation \
-            -framework CoreGraphics -framework QuartzCore \
-            -framework MediaPlayer -framework AVFoundation -framework WidgetKit
-          file CodaTweak.dylib
-          otool -L CodaTweak.dylib
-          strings CodaTweak.dylib | grep -F 'CodaTweak v2.4'
+            -framework MediaPlayer -framework QuartzCore
+          file YingziPlayer.dylib
+          otool -L YingziPlayer.dylib
+          strings YingziPlayer.dylib | grep -F 'YingziPlayer v1.0'
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CodaTweak-dylib
-          path: CodaTweak.dylib
+          name: YingziPlayer-dylib
+          path: YingziPlayer.dylib
           retention-days: 14
