@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.7";
+static NSString *const kVersion = @"YingziPlayer v1.5.8";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -664,6 +664,7 @@ static BOOL YZSeekTo(double seconds) {
 + (double)playbackTime:(id)service;
 + (NSInteger)currentTrackID:(id)service;
 + (BOOL)isPlaying:(id)service;
++ (NSDictionary *)lyricsLoadState:(id)service;
 + (NSArray<NSDictionary *> *)upcomingRows:(id)service;
 + (NSArray<NSDictionary *> *)neighborRows:(id)service;
 + (BOOL)isLiked:(id)account trackID:(NSInteger)trackID;
@@ -767,6 +768,11 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, strong) NSMutableDictionary *lyricCache;
 @property (nonatomic, strong) NSArray<NSDictionary *> *hostLyrics;
 @property (nonatomic, assign) NSInteger hostLyricsTrackID;
+// First time the current track was seen with empty lyrics;
+// 「暂无歌词」only after the host confirms a failed load, or
+// this grace period passes with no load in flight.
+@property (nonatomic, assign) NSInteger lyricsEmptyTrackID;
+@property (nonatomic, assign) NSTimeInterval lyricsEmptySince;
 @property (nonatomic, assign) BOOL likedOptimistic;
 @property (nonatomic, assign) NSInteger likedTrackID;
 @property (nonatomic, strong) CADisplayLink *displayLink;
@@ -953,6 +959,33 @@ static NSUInteger YZMusicLibraryContext(void) {
               (long)trackID, (unsigned long)raw.count,
               (unsigned long)lines.count);
     }
+    if (self.hostLyrics.count > 0) {
+        self.lyricsEmptyTrackID = 0;
+        self.lyricsEmptySince = 0;
+    } else if (trackID != 0 && trackID != self.lyricsEmptyTrackID) {
+        self.lyricsEmptyTrackID = trackID;
+        self.lyricsEmptySince =
+            [NSDate timeIntervalSinceReferenceDate];
+    }
+}
+
+/// YES only when the host has confirmed this track has no
+/// lyrics: a finished load failed, or lyrics stayed empty past
+/// the grace period with no fetch in flight. While loading (or
+/// just after a track change) the lyric area stays blank —
+/// showing 「暂无歌词」by default on every switch was wrong.
+- (BOOL)lyricsConfirmedEmpty {
+    if (self.hostLyrics.count > 0) return NO;
+    id svc = YZPlayerService();
+    if (!svc) return NO;
+    NSDictionary *state = [YZBridge lyricsLoadState:svc];
+    if ([state[@"failed"] boolValue]) return YES;
+    if ([state[@"loading"] boolValue]) return NO;
+    NSInteger trackID = [YZBridge currentTrackID:svc];
+    if (trackID == 0 || trackID != self.lyricsEmptyTrackID ||
+        self.lyricsEmptySince <= 0) return NO;
+    return [NSDate timeIntervalSinceReferenceDate] -
+        self.lyricsEmptySince > 6.0;
 }
 
 /// Live position from the host clock; Now Playing elapsed is a
@@ -2573,7 +2606,7 @@ static NSUInteger YZMusicLibraryContext(void) {
                                  width - 48, labelHeight);
         NSString *text = i < lines.count ? lines[i] : @"";
         if (i == 2 && text.length == 0) {
-            text = self.hostLyrics.count > 0 ? @"" : @"暂无歌词";
+            text = [self lyricsConfirmedEmpty] ? @"暂无歌词" : @"";
         }
         if (i == 1) {
             // Karaoke wipe owns the current row (refreshLyricsOnly);
@@ -2998,10 +3031,11 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// future max(0.30, 0.58 - 0.055*d), karaoke wipe on the active row.
 - (void)layoutFullLyrics:(UIScrollView *)full {
     [self refreshHostLyrics];
-    NSString *signature = [NSString stringWithFormat:@"%ld|%lu|%@",
+    NSString *signature = [NSString stringWithFormat:@"%ld|%lu|%@|%d",
         (long)self.hostLyricsTrackID,
         (unsigned long)self.hostLyrics.count,
-        self.hostLyrics.firstObject[@"s"] ?: @""];
+        self.hostLyrics.firstObject[@"s"] ?: @"",
+        [self lyricsConfirmedEmpty]];
     CGFloat width = full.bounds.size.width;
     if (width <= 0) return;
     if (![signature isEqualToString:self.fullLyricsSig ?: @""]) {
@@ -3012,7 +3046,8 @@ static NSUInteger YZMusicLibraryContext(void) {
         UIFont *font = [UIFont systemFontOfSize:fontSize
             weight:UIFontWeightBold];
         CGFloat y = full.bounds.size.height * 0.60;
-        if (self.hostLyrics.count == 0) {
+        if (self.hostLyrics.count == 0 &&
+            [self lyricsConfirmedEmpty]) {
             UILabel *empty = [[UILabel alloc] initWithFrame:
                 CGRectMake(28, y, width - 56, 48)];
             empty.text = @"暂无歌词";
