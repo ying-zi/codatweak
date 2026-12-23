@@ -618,9 +618,11 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 #pragma mark Karaoke
 
-/// Per-character alpha wipe like the host (floor 0.28, sung chars
-/// bright). Uses LyricLine.words timings when present; otherwise
-/// spreads evenly across the line's span.
+/// Continuous horizontal karaoke sweep: map playback time to a
+/// fractional character position (word timings when present,
+/// otherwise even spread across the line span), then fade each
+/// character by smoothstep distance from the sweep front so the
+/// highlight glides within characters instead of jumping per char.
 - (NSAttributedString *)karaokeTextForLine:(NSDictionary *)line
                                    nextTime:(double)nextTime
                                          at:(double)now
@@ -629,36 +631,35 @@ static NSUInteger YZMusicLibraryContext(void) {
     NSString *text = line[@"s"] ?: @"";
     double start = [line[@"t"] doubleValue];
     double end = nextTime > start ? nextTime : start + 4;
-    NSMutableArray<NSNumber *> *alphas = [NSMutableArray array];
+    double sweep = -1;   // fractional character position
     NSArray *words = line[@"w"];
     if ([words isKindOfClass:[NSArray class]] && words.count > 0) {
+        NSUInteger charsBefore = 0;
+        NSUInteger totalChars = 0;
         for (NSArray *word in words) {
-            if (word.count < 3) continue;
-            double ws = [word[0] doubleValue];
-            double wd = MAX([word[1] doubleValue], 0.01);
-            NSString *wt = word[2];
-            for (NSUInteger i = 0; i < wt.length; i++) {
-                double charStart = ws + wd * i / MAX(wt.length, 1);
-                double charEnd = ws + wd * (i + 1) / MAX(wt.length, 1);
-                double progress = (now - charStart) /
-                    MAX(charEnd - charStart, 0.01);
-                progress = MAX(0, MIN(1, progress));
-                [alphas addObject:@(0.28 + 0.72 * progress)];
+            if (word.count >= 3) totalChars += [word[2] length];
+        }
+        if (totalChars == text.length && totalChars > 0) {
+            sweep = 0;
+            for (NSArray *word in words) {
+                if (word.count < 3) continue;
+                double ws = [word[0] doubleValue];
+                double wd = MAX([word[1] doubleValue], 0.01);
+                NSUInteger wl = [word[2] length];
+                if (now >= ws + wd) {
+                    sweep = charsBefore + wl;
+                } else if (now > ws) {
+                    sweep = charsBefore + wl * (now - ws) / wd;
+                    break;
+                } else break;
+                charsBefore += wl;
             }
         }
     }
-    if (alphas.count != text.length) {
-        [alphas removeAllObjects];
+    if (sweep < 0) {
         double fraction = MAX(0, MIN(1, (now - start) /
             MAX(end - start, 0.01)));
-        for (NSUInteger i = 0; i < text.length; i++) {
-            double charFraction = text.length
-                ? (double)(i + 1) / text.length : 1;
-            double progress = fraction >= charFraction ? 1
-                : MAX(0, fraction / MAX(charFraction, 0.01) -
-                      (double)i / MAX(text.length, 1));
-            [alphas addObject:@(0.28 + 0.72 * MIN(progress, 1))];
-        }
+        sweep = fraction * text.length;
     }
     NSMutableAttributedString *out =
         [[NSMutableAttributedString alloc] initWithString:text];
@@ -670,10 +671,15 @@ static NSUInteger YZMusicLibraryContext(void) {
     style.lineBreakMode = NSLineBreakByWordWrapping;
     [out addAttribute:NSParagraphStyleAttributeName value:style
         range:NSMakeRange(0, text.length)];
-    for (NSUInteger i = 0; i < text.length && i < alphas.count; i++) {
+    // Sweep front spans ~1.5 characters: alpha interpolates
+    // smoothly inside the character being sung.
+    for (NSUInteger i = 0; i < text.length; i++) {
+        double t = (sweep - ((double)i + 0.5)) / 1.5 + 0.5;
+        t = MAX(0, MIN(1, t));
+        double smooth = t * t * (3 - 2 * t);
         [out addAttribute:NSForegroundColorAttributeName
             value:[[UIColor whiteColor]
-                colorWithAlphaComponent:alphas[i].doubleValue]
+                colorWithAlphaComponent:0.28 + 0.72 * smooth]
             range:NSMakeRange(i, 1)];
     }
     return out;
@@ -683,7 +689,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (self.displayLink) return;
     self.displayLink = [CADisplayLink displayLinkWithTarget:self
         selector:@selector(displayTick)];
-    self.displayLink.preferredFramesPerSecond = 20;
+    self.displayLink.preferredFramesPerSecond = 60;
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop]
         forMode:NSRunLoopCommonModes];
 }
