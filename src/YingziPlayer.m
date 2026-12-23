@@ -1949,10 +1949,9 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.cachedNeighbors = rows;
     NSString *sig = [self neighborSignature:rows trackID:trackID];
     if ([sig isEqualToString:self.precachedNeighborSig]) return;
-    if (self.precachedNeighborSig) {
-        YZLog(@"neighbors changed, re-precache next=%@",
-              rows.count == 2 ? rows[1][@"name"] : nil);
-    }
+    YZLog(@"neighbor preload next=%@ source=%@",
+          rows.count == 2 ? rows[1][@"name"] : nil,
+          rows.count == 2 ? rows[1][@"nextSource"] : nil);
     self.precachedNeighborSig = sig;
     if (!self.coverCache) self.coverCache = [NSMutableDictionary dictionary];
     if (!self.bgCache) self.bgCache = [NSMutableDictionary dictionary];
