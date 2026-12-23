@@ -214,7 +214,7 @@ static void YZResolveBridge(void) {
 static id YZPlayerService(void) {
     YZResolveBridge();
     if (!gSharedStorage || !gMetadata) return nil;
-    id svc = *(__unsafe_unretained id *)gSharedStorage;
+    id svc = (__bridge id)(*(void **)gSharedStorage);
     if (!svc) return nil;
     uintptr_t p = (uintptr_t)svc;
     if ((p & 0xF) != 0 || p < 0x100000000ULL) return nil;
