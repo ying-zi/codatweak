@@ -271,6 +271,11 @@ static UIImage *YZBlurredBackgroundImage(UIImage *cover) {
         (self.verticalCenter
             ? (self.bounds.size.height - used.size.height) / 2 : 0)
         - used.origin.y);
+    // Snap to the pixel grid: a fractional origin antialiases
+    // both layers differently and reads as a shadow edge.
+    CGFloat scale = [UIScreen mainScreen].scale;
+    origin.x = round(origin.x * scale) / scale;
+    origin.y = round(origin.y * scale) / scale;
     NSRange allGlyphs = NSMakeRange(0, lm.numberOfGlyphs);
     [lm drawGlyphsForGlyphRange:allGlyphs atPoint:origin];
     if (self.sweep < 0) return;
@@ -300,17 +305,24 @@ static UIImage *YZBlurredBackgroundImage(UIImage *cover) {
             clipRight = charRect.origin.x +
                 charRect.size.width * (CGFloat)frac;
         }
-        CGRect clip = CGRectMake(usedRect.origin.x,
-            usedRect.origin.y + origin.y,
-            MAX(0, clipRight - usedRect.origin.x), usedRect.size.height);
+        // Clip vertically to the full line fragment (plus slack),
+        // not the used rect: glyphs extend above the used rect,
+        // and clipping there left the dim layer's top edge showing
+        // as a shadow above the bright layer.
+        CGRect clip = CGRectMake(usedRect.origin.x + origin.x,
+            fragRect.origin.y + origin.y - 4,
+            MAX(0, clipRight - usedRect.origin.x),
+            fragRect.size.height + 8);
         if (clip.size.width > 0) {
             [clips addObject:[NSValue valueWithCGRect:clip]];
         }
     }];
     if (clips.count == 0) return;
-    [attr addAttribute:NSForegroundColorAttributeName
+    // Recolor in place: setAttributedString: invalidates layout
+    // and can shift glyphs a few points from the dim layer.
+    [storage addAttribute:NSForegroundColorAttributeName
         value:[UIColor whiteColor] range:NSMakeRange(0, text.length)];
-    [storage setAttributedString:attr];
+    [lm ensureLayoutForTextContainer:tc];
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGContextSaveGState(ctx);
     CGRect rects[64];
