@@ -166,9 +166,10 @@ static void YZApplyLyricBlur(UILabel *label, UIImageView *overlay,
         label.alpha = 1;
         return;
     }
-    // Middle strength (QQ screenshot): blurred but glyphs still
-    // recognizable; v1.4.5 radius 5+ smeared into a blob.
-    CGFloat radius = MIN(2.6, 1.5 + (distance - 1) * 0.8);
+    // Slight frost only: font-size contrast already separates
+    // the highlight row, so non-highlight rows stay clearly
+    // readable with a light blur (user feedback v1.5.3).
+    CGFloat radius = MIN(1.6, 0.8 + (distance - 1) * 0.5);
     NSString *key = [NSString stringWithFormat:@"%@|%ld|%.0fx%.0f",
         label.text ?: @"", (long)distance,
         label.bounds.size.width, label.bounds.size.height];
@@ -1209,30 +1210,55 @@ static NSUInteger YZMusicLibraryContext(void) {
 // capsule shows only play/pause 22pt semibold, selected circle
 // gets a primary 0.35 stroke and full opacity (0.75 otherwise).
 
-- (UIVisualEffectView *)glassViewWithRadius:(CGFloat)radius {
+/// Bar disc: outer plain view carries border + shadow (shadowPath
+/// set at layout to the exact circle/capsule), inner visual-effect
+/// view is clipped to the same radius. Putting shadow on the
+/// effect view itself (masksToBounds=NO) left its square backdrop
+/// unclipped — a square gray base showed around circle/capsule in
+/// both light and dark mode (v1.5.3 feedback).
+- (UIView *)glassViewWithRadius:(CGFloat)radius {
+    UIView *outer = [[UIView alloc] init];
+    outer.backgroundColor = [UIColor clearColor];
+    outer.layer.cornerRadius = radius;
+    outer.layer.cornerCurve = kCACornerCurveContinuous;
+    outer.layer.masksToBounds = NO;
+    outer.layer.borderWidth = 1;
+    outer.layer.borderColor =
+        [UIColor colorWithWhite:0.55 alpha:0.85].CGColor;
+    outer.layer.shadowColor = [UIColor blackColor].CGColor;
+    outer.layer.shadowOpacity = 0.18;
+    outer.layer.shadowRadius = 8;
+    outer.layer.shadowOffset = CGSizeMake(0, 2);
     UIVisualEffectView *glass = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect effectWithStyle:
             UIBlurEffectStyleSystemMaterial]];
+    glass.tag = 7003;
+    glass.userInteractionEnabled = NO;
+    glass.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     glass.layer.cornerRadius = radius;
     glass.layer.cornerCurve = kCACornerCurveContinuous;
-    // Light-gray solid disc + stroke + soft shadow: milky glass
-    // vanished into white pages in light mode. The gray reads
-    // clearly on white and on the dark player alike; contentView
-    // clips the blur, the outer layer carries border and shadow.
-    glass.layer.masksToBounds = NO;
-    glass.layer.borderWidth = 1;
-    glass.layer.borderColor =
-        [UIColor colorWithWhite:0.55 alpha:0.85].CGColor;
-    glass.layer.shadowColor = [UIColor blackColor].CGColor;
-    glass.layer.shadowOpacity = 0.18;
-    glass.layer.shadowRadius = 8;
-    glass.layer.shadowOffset = CGSizeMake(0, 2);
+    glass.layer.masksToBounds = YES;
     glass.contentView.layer.cornerRadius = radius;
     glass.contentView.layer.cornerCurve = kCACornerCurveContinuous;
     glass.contentView.layer.masksToBounds = YES;
+    // Light-gray solid disc: milky glass vanished into white
+    // pages in light mode; gray reads on white and dark alike.
     glass.contentView.backgroundColor =
         [UIColor colorWithWhite:0.80 alpha:0.94];
-    return glass;
+    [outer addSubview:glass];
+    return outer;
+}
+
+- (void)layoutGlassDisc:(UIView *)disc radius:(CGFloat)radius {
+    disc.layer.cornerRadius = radius;
+    disc.layer.shadowPath =
+        [UIBezierPath bezierPathWithRoundedRect:disc.bounds
+            cornerRadius:radius].CGPath;
+    UIVisualEffectView *glass = [disc viewWithTag:7003];
+    glass.frame = disc.bounds;
+    glass.layer.cornerRadius = radius;
+    glass.contentView.layer.cornerRadius = radius;
 }
 
 /// Face outline icon, same geometry as the host FaceIcon.
@@ -1277,8 +1303,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     // Explicit dark tint: the glass disc is light in both traits,
     // while labelColor resolves white over the dark player page.
     button.tintColor = [UIColor colorWithWhite:0.12 alpha:0.9];
-    UIVisualEffectView *disc =
-        [self glassViewWithRadius:kSideDiameter / 2];
+    UIView *disc = [self glassViewWithRadius:kSideDiameter / 2];
     disc.tag = 7001;
     disc.userInteractionEnabled = NO;
     [button insertSubview:disc atIndex:0];
@@ -1320,7 +1345,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     play.tintColor = [UIColor colorWithWhite:0.12 alpha:0.9];
     [play addTarget:self action:@selector(handleCapsuleTap)
         forControlEvents:UIControlEventTouchUpInside];
-    [((UIVisualEffectView *)capsule).contentView addSubview:play];
+    [capsule addSubview:play];
     self.capsulePlay = play;
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleCapsulePan:)];
@@ -1350,27 +1375,19 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.rightButton.frame =
         CGRectMake(width - margin - diameter, 0, diameter, diameter);
     for (UIButton *button in @[self.leftButton, self.rightButton]) {
-        [button viewWithTag:7001].frame = button.bounds;
+        UIView *disc = [button viewWithTag:7001];
+        disc.frame = button.bounds;
         [button viewWithTag:7002].frame = button.bounds;
-        [button viewWithTag:7001].layer.cornerRadius = diameter / 2;
-        ((UIVisualEffectView *)[button viewWithTag:7001])
-            .contentView.layer.cornerRadius = diameter / 2;
-        [button viewWithTag:7001].layer.shadowPath =
-            [UIBezierPath bezierPathWithRoundedRect:button.bounds
-                cornerRadius:diameter / 2].CGPath;
+        [self layoutGlassDisc:disc radius:diameter / 2];
         [button viewWithTag:7002].layer.cornerRadius = diameter / 2;
-        [button sendSubviewToBack:[button viewWithTag:7001]];
+        [button sendSubviewToBack:disc];
         if (button.imageView) [button bringSubviewToFront:button.imageView];
     }
     CGFloat capsuleX = (width - capsuleWidth) / 2;
     self.capsule.frame = CGRectMake(capsuleX, 0, capsuleWidth, diameter);
-    self.capsule.layer.cornerRadius = diameter / 2;
-    ((UIVisualEffectView *)self.capsule)
-        .contentView.layer.cornerRadius = diameter / 2;
-    self.capsule.layer.shadowPath =
-        [UIBezierPath bezierPathWithRoundedRect:self.capsule.bounds
-            cornerRadius:diameter / 2].CGPath;
+    [self layoutGlassDisc:self.capsule radius:diameter / 2];
     self.capsulePlay.frame = self.capsule.bounds;
+    [self.capsule bringSubviewToFront:self.capsulePlay];
 }
 
 - (NSDictionary *)nowPlayingInfo {
@@ -2343,7 +2360,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             NSInteger distance = i == 3 ? 2 : 1;
             YZApplyLyricBlur(label,
                 [lyricArea viewWithTag:8025 + (NSInteger)i],
-                distance, i == 3 ? 0.45 : 0.62,
+                distance, i == 3 ? 0.55 : 0.72,
                 NSTextAlignmentLeft, YES);
         }
     }
