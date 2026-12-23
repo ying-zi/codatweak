@@ -28,9 +28,45 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.2";
+static NSString *const kVersion = @"YingziPlayer v1.3";
+// QQ simple: bar sits low, ~7pt above the safe area (was 18).
+static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
 static const CGFloat kSideDiameter = 56;
+
+#pragma mark - Diagnostics
+// Every native chain logs each step (symbol resolved? ids? rows?
+// error?) to NSLog and Documents/YingziPlayer.log so a failure
+// points at the exact broken step instead of "drawer does nothing".
+static void YZLog(NSString *format, ...) {
+    va_list args; va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"YingziPlayer %@", line);
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("yz.log", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(queue, ^{
+        NSString *dir = NSSearchPathForDirectoriesInDomains(
+            NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (!dir) return;
+        NSString *path = [dir stringByAppendingPathComponent:
+            @"YingziPlayer.log"];
+        NSString *stamp = [NSString stringWithFormat:@"%@ %@\n",
+            [NSDate date], line];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) {
+            [stamp writeToFile:path atomically:YES
+                encoding:NSUTF8StringEncoding error:nil];
+            return;
+        }
+        [fh seekToEndOfFile];
+        [fh writeData:[stamp dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    });
+}
 
 #pragma mark - Swift calling-convention trampolines
 // Swift methods take self in x20. These shuffle registers, call,
@@ -171,11 +207,19 @@ static uintptr_t YZLookupSymbol(const char *wanted) {
     return 0;
 }
 
+static uintptr_t YZLookupSymbolShapeLogged(const char *, const char *,
+                                           const char *, const char *);
 /// Symbol lookup by prefix + contains + suffix (for methods whose
 /// mangled name embeds argument labels we only partially know).
 static uintptr_t YZLookupSymbolShape(const char *prefix,
                                      const char *contains,
                                      const char *suffix) {
+    return YZLookupSymbolShapeLogged(prefix, contains, suffix, NULL);
+}
+static uintptr_t YZLookupSymbolShapeLogged(const char *prefix,
+                                     const char *contains,
+                                     const char *suffix,
+                                     const char *label) {
     const struct nlist_64 *syms; const char *strs;
     uint32_t count, strsize; uintptr_t slide;
     if (!YZSymtab(&syms, &strs, &count, &strsize, &slide)) return 0;
@@ -192,7 +236,10 @@ static uintptr_t YZLookupSymbolShape(const char *prefix,
         if (len < suffixLen ||
             strcmp(name + len - suffixLen, suffix) != 0) continue;
         uintptr_t addr = (uintptr_t)nl->n_value + slide;
-        if (YZInTextSegment(addr)) return addr;
+        if (YZInTextSegment(addr)) {
+            if (label) YZLog(@"symbol %s -> %s", label, name);
+            return addr;
+        }
     }
     return 0;
 }
@@ -257,6 +304,7 @@ static BOOL YZSeekTo(double seconds) {
 
 @interface YZBridge : NSObject
 + (NSArray<NSDictionary *> *)lyricLines:(id)service;
++ (double)playbackTime:(id)service;
 + (NSInteger)currentTrackID:(id)service;
 + (NSArray<NSDictionary *> *)upcomingRows:(id)service;
 + (BOOL)isLiked:(id)account trackID:(NSInteger)trackID;
@@ -266,14 +314,18 @@ static BOOL YZSeekTo(double seconds) {
 + (void)addToPlaylistWithTrackID:(NSInteger)trackID
                       playlistID:(NSInteger)playlistID
                        fnPointer:(NSUInteger)fnPointer
-                      completion:(void (^)(BOOL))completion;
+                         context:(NSUInteger)context
+                      completion:(void (^)(BOOL, NSString *))completion;
 + (void)loadCommentsWithTrackID:(NSInteger)trackID
                       fnPointer:(NSUInteger)fnPointer
-                     completion:(void (^)(NSArray<NSDictionary *> *))completion;
+                        context:(NSUInteger)context
+                     completion:(void (^)(NSArray<NSDictionary *> *,
+                                           NSString *))completion;
 @end
 
 static uintptr_t gAccountShared, gAccountMetadata, gToggleLikeSym,
-    gSongCommentsSym, gJumpUpcoming, gPlaylistTracksSym;
+    gSongCommentsSym, gJumpUpcoming, gPlaylistTracksSym,
+    gMusicLibraryMetadata;
 static BOOL gNativeResolved;
 static void YZResolveNative(void) {
     if (gNativeResolved) return;
@@ -283,12 +335,34 @@ static void YZResolveNative(void) {
     gAccountMetadata = YZLookupSymbol("_$s8CodaCore12AccountStoreCMa");
     gToggleLikeSym = YZLookupSymbol(
         "_$s8CodaCore12AccountStoreC10toggleLike7trackIDySi_tYaF");
-    gSongCommentsSym = YZLookupSymbolShape(
-        "_$s8CodaCore12MusicLibraryO", "12songComments", "YaKF");
-    gPlaylistTracksSym = YZLookupSymbolShape(
-        "_$s8CodaCore12MusicLibraryO", "14playlistTracks", "YaKF");
-    gJumpUpcoming = YZLookupSymbolShape(
-        "_$s8CodaCore13PlayerServiceC", "jumpToUpcoming", "F");
+    gMusicLibraryMetadata = YZLookupSymbol(
+        "_$s8CodaCore12MusicLibraryOMa");
+    gSongCommentsSym = YZLookupSymbolShapeLogged(
+        "_$s8CodaCore12MusicLibraryO", "12songComments", "YaKF",
+        "songComments");
+    gPlaylistTracksSym = YZLookupSymbol(
+        "_$s8CodaCore12MusicLibraryO14playlistTracks2op10playlistID"
+        "8trackIDsySS_SiSaySiGtYaKF");
+    if (!gPlaylistTracksSym) {
+        gPlaylistTracksSym = YZLookupSymbolShapeLogged(
+            "_$s8CodaCore12MusicLibraryO", "14playlistTracks", "YaKF",
+            "playlistTracks");
+    }
+    gJumpUpcoming = YZLookupSymbol(
+        "_$s8CodaCore13PlayerServiceC14jumpToUpcoming2at8matching"
+        "ySi_SitF");
+    if (!gJumpUpcoming) {
+        gJumpUpcoming = YZLookupSymbolShapeLogged(
+            "_$s8CodaCore13PlayerServiceC", "jumpToUpcoming", "F",
+            "jumpToUpcoming");
+    }
+    YZLog(@"native resolve accountShared=%p accountMeta=%p "
+          @"toggleLike=%p songComments=%p playlistTracks=%p "
+          @"jumpUpcoming=%p musicLibraryMeta=%p",
+          (void *)gAccountShared, (void *)gAccountMetadata,
+          (void *)gToggleLikeSym, (void *)gSongCommentsSym,
+          (void *)gPlaylistTracksSym, (void *)gJumpUpcoming,
+          (void *)gMusicLibraryMetadata);
 }
 static id YZAccountStore(void) {
     YZResolveNative();
@@ -302,6 +376,16 @@ static id YZAccountStore(void) {
     if (!expected) return nil;
     if (*(void **)p != expected && *(void **)(p + 8) != expected) return nil;
     return store;
+}
+
+/// MusicLibrary enum metatype, passed as the static-method closure
+/// context (x20). Raw-pointer bitcasts left x20 undefined.
+static NSUInteger YZMusicLibraryContext(void) {
+    YZResolveNative();
+    if (!gMusicLibraryMetadata) return 0;
+    typedef void *(*MetadataFn)(long);
+    void *meta = ((MetadataFn)gMusicLibraryMetadata)(0);
+    return (NSUInteger)meta;
 }
 
 #pragma mark - Lyric capture
@@ -326,6 +410,10 @@ static id YZAccountStore(void) {
 @property (nonatomic, assign) NSInteger hostLyricsTrackID;
 @property (nonatomic, assign) BOOL likedOptimistic;
 @property (nonatomic, assign) NSInteger likedTrackID;
+@property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, copy) NSString *fullLyricsSig;
+@property (nonatomic, assign) NSInteger lastFullIndex;
+@property (nonatomic, assign) NSTimeInterval lastLyricScroll;
 @property (nonatomic, assign) BOOL swipeEligible;
 @property (nonatomic, assign) BOOL swipeCommitted;
 @property (nonatomic, assign) CGPoint swipeStart;
@@ -335,6 +423,7 @@ static id YZAccountStore(void) {
 @end
 
 @implementation YZPlugin
+// (UIScrollViewDelegate methods below; conformance is informal.)
 
 + (instancetype)shared {
     static YZPlugin *instance;
@@ -405,20 +494,75 @@ static id YZAccountStore(void) {
                                               forKey:@"YingziPlayerLyrics"];
 }
 
+/// Credit/notice lines are not sung. The host parser drops most
+/// (LyricsParser.isCredit), but notices like
+/// 「该歌曲未经发行方书面授权，禁止上传…」 slip its keyword list and
+/// landed as our "next line" while the current row said 暂无歌词.
+- (BOOL)isCreditLine:(NSString *)text {
+    static NSArray<NSString *> *notices;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        notices = @[@"未经", @"版权", @"著作权", @"禁止上传",
+                    @"禁止转载", @"发行方", @"该歌曲", @"纯音乐",
+                    @"请欣赏", @"Lyrics by", @"Composed by"];
+    });
+    for (NSString *notice in notices) {
+        if ([text containsString:notice]) return YES;
+    }
+    // 「作词：X」style credit roles (host creditRoles, trimmed).
+    NSRange colon = [text rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithCharactersInString:@":："]];
+    if (colon.location != NSNotFound && colon.location <= 12) {
+        NSString *label = [text substringToIndex:colon.location];
+        static NSArray<NSString *> *roles;
+        static dispatch_once_t roleOnce;
+        dispatch_once(&roleOnce, ^{
+            roles = @[@"作词", @"作曲", @"填词", @"词曲", @"编曲",
+                      @"制作", @"监制", @"出品", @"混音", @"母带",
+                      @"录音", @"发行", @"演唱", @"歌手", @"原唱",
+                      @"作者", @"词", @"曲"];
+        });
+        for (NSString *role in roles) {
+            if ([label containsString:role]) return YES;
+        }
+    }
+    return NO;
+}
+
 - (void)refreshHostLyrics {
     id svc = YZPlayerService();
     if (!svc) return;
     NSInteger trackID = [YZBridge currentTrackID:svc];
     if (trackID != 0 && trackID == self.hostLyricsTrackID &&
         self.hostLyrics.count > 0) return;
-    NSArray<NSDictionary *> *lines = [YZBridge lyricLines:svc];
+    NSArray<NSDictionary *> *raw = [YZBridge lyricLines:svc];
+    NSMutableArray<NSDictionary *> *lines = [NSMutableArray array];
+    for (NSDictionary *line in raw) {
+        if (![self isCreditLine:line[@"s"] ?: @""]) [lines addObject:line];
+    }
     if (lines.count > 0 || trackID != self.hostLyricsTrackID) {
         self.hostLyrics = lines;
         self.hostLyricsTrackID = trackID;
+        YZLog(@"lyrics track=%ld raw=%lu filtered=%lu",
+              (long)trackID, (unsigned long)raw.count,
+              (unsigned long)lines.count);
     }
 }
 
+/// Live position from the host clock; Now Playing elapsed is a
+/// stale snapshot and froze lookup at the song start.
+- (double)playbackTime {
+    id svc = YZPlayerService();
+    if (svc) {
+        double t = [YZBridge playbackTime:svc];
+        if (t >= 0) return t;
+    }
+    return [self.nowPlayingInfo[
+        MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
+}
+
 - (NSInteger)currentLyricIndex:(double)elapsed {
+    // Host line lyrics lead by 0.2s (updateLyricsCursor).
     NSInteger idx = -1;
     for (NSUInteger i = 0; i < self.hostLyrics.count; i++) {
         if ([self.hostLyrics[i][@"t"] doubleValue] <= elapsed + 0.2) {
@@ -459,16 +603,98 @@ static id YZAccountStore(void) {
 /// from host PlayerService.lyrics at the current playback time.
 - (NSArray<NSString *> *)previewLines {
     [self refreshHostLyrics];
-    double elapsed = [self.nowPlayingInfo[
-        MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
-    NSInteger idx = [self currentLyricIndex:elapsed];
+    NSInteger idx = [self currentLyricIndex:[self playbackTime]];
+    // Before the first line starts, show the first line in the
+    // current row instead of 暂无歌词.
+    NSInteger anchor = MAX(idx, 0);
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     for (NSInteger offset = -2; offset <= 1; offset++) {
-        NSInteger i = idx + offset;
+        NSInteger i = anchor + offset;
+        if (idx < 0) i = offset + 2;   // first line at current row
         [out addObject:(i >= 0 && i < (NSInteger)self.hostLyrics.count)
             ? self.hostLyrics[i][@"s"] : @""];
     }
     return out;
+}
+
+#pragma mark Karaoke
+
+/// Per-character alpha wipe like the host (floor 0.28, sung chars
+/// bright). Uses LyricLine.words timings when present; otherwise
+/// spreads evenly across the line's span.
+- (NSAttributedString *)karaokeTextForLine:(NSDictionary *)line
+                                   nextTime:(double)nextTime
+                                         at:(double)now
+                                       font:(UIFont *)font {
+    NSString *text = line[@"s"] ?: @"";
+    double start = [line[@"t"] doubleValue];
+    double end = nextTime > start ? nextTime : start + 4;
+    NSMutableArray<NSNumber *> *alphas = [NSMutableArray array];
+    NSArray *words = line[@"w"];
+    if ([words isKindOfClass:[NSArray class]] && words.count > 0) {
+        for (NSArray *word in words) {
+            if (word.count < 3) continue;
+            double ws = [word[0] doubleValue];
+            double wd = MAX([word[1] doubleValue], 0.01);
+            NSString *wt = word[2];
+            for (NSUInteger i = 0; i < wt.length; i++) {
+                double charStart = ws + wd * i / MAX(wt.length, 1);
+                double charEnd = ws + wd * (i + 1) / MAX(wt.length, 1);
+                double progress = (now - charStart) /
+                    MAX(charEnd - charStart, 0.01);
+                progress = MAX(0, MIN(1, progress));
+                [alphas addObject:@(0.28 + 0.72 * progress)];
+            }
+        }
+    }
+    if (alphas.count != text.length) {
+        [alphas removeAllObjects];
+        double fraction = MAX(0, MIN(1, (now - start) /
+            MAX(end - start, 0.01)));
+        for (NSUInteger i = 0; i < text.length; i++) {
+            double charFraction = text.length
+                ? (double)(i + 1) / text.length : 1;
+            double progress = fraction >= charFraction ? 1
+                : MAX(0, fraction / MAX(charFraction, 0.01) -
+                      (double)i / MAX(text.length, 1));
+            [alphas addObject:@(0.28 + 0.72 * MIN(progress, 1))];
+        }
+    }
+    NSMutableAttributedString *out =
+        [[NSMutableAttributedString alloc] initWithString:text];
+    [out addAttribute:NSFontAttributeName value:font
+        range:NSMakeRange(0, text.length)];
+    NSMutableParagraphStyle *style =
+        [[NSMutableParagraphStyle alloc] init];
+    style.alignment = NSTextAlignmentCenter;
+    style.lineBreakMode = NSLineBreakByWordWrapping;
+    [out addAttribute:NSParagraphStyleAttributeName value:style
+        range:NSMakeRange(0, text.length)];
+    for (NSUInteger i = 0; i < text.length && i < alphas.count; i++) {
+        [out addAttribute:NSForegroundColorAttributeName
+            value:[[UIColor whiteColor]
+                colorWithAlphaComponent:alphas[i].doubleValue]
+            range:NSMakeRange(i, 1)];
+    }
+    return out;
+}
+
+- (void)startDisplayLink {
+    if (self.displayLink) return;
+    self.displayLink = [CADisplayLink displayLinkWithTarget:self
+        selector:@selector(displayTick)];
+    self.displayLink.preferredFramesPerSecond = 20;
+    [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop]
+        forMode:NSRunLoopCommonModes];
+}
+
+- (void)displayTick {
+    if (![self isPlayerOpen]) {
+        [self.displayLink invalidate];
+        self.displayLink = nil;
+        return;
+    }
+    [self refreshLyricsOnly];
 }
 
 #pragma mark Install / tick
@@ -673,7 +899,7 @@ static id YZAccountStore(void) {
     CGFloat diameter = width * 0.15;
     CGFloat capsuleWidth = width * 0.36;
     CGFloat margin = width * 0.07;
-    CGFloat barY = height - safeBottom - 18 - diameter;
+    CGFloat barY = height - safeBottom - kBarBottomGap - diameter;
     self.bar.frame = CGRectMake(0, barY, width, diameter);
     self.barDiameter = diameter;
 
@@ -786,6 +1012,8 @@ static id YZAccountStore(void) {
         [self buildPlayerView:vc.view];
     }
     self.fullLyrics = NO;
+    self.lastFullIndex = -2;
+    [self startDisplayLink];
     __weak typeof(self) weakSelf = self;
     [self.tabs presentViewController:self.playerVC animated:YES
         completion:^{
@@ -847,10 +1075,10 @@ static id YZAccountStore(void) {
         label.textColor = [[UIColor whiteColor]
             colorWithAlphaComponent:alphas[i].doubleValue];
         label.font = i == 2
-            ? [UIFont systemFontOfSize:21 weight:UIFontWeightSemibold]
-            : [UIFont systemFontOfSize:17];
-        label.numberOfLines = 1;
-        label.lineBreakMode = NSLineBreakByTruncatingTail;
+            ? [UIFont systemFontOfSize:25 weight:UIFontWeightBold]
+            : [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
+        label.numberOfLines = 2;
+        label.lineBreakMode = NSLineBreakByWordWrapping;
         [lyricArea addSubview:label];
     }
     UITapGestureRecognizer *lyricTap = [[UITapGestureRecognizer alloc]
@@ -861,6 +1089,7 @@ static id YZAccountStore(void) {
     full.tag = 8030;
     full.hidden = YES;
     full.showsVerticalScrollIndicator = NO;
+    full.delegate = (id<UIScrollViewDelegate>)self;
     [root addSubview:full];
     UITapGestureRecognizer *blankTap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleLyricTap:)];
@@ -991,7 +1220,7 @@ static id YZAccountStore(void) {
     CGFloat safeTop = root.safeAreaInsets.top;
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
-    CGFloat barTop = height - safeBottom - 18 - width * 0.15;
+    CGFloat barTop = height - safeBottom - kBarBottomGap - width * 0.15;
 
     NSDictionary *info = self.nowPlayingInfo;
     MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
@@ -1028,9 +1257,19 @@ static id YZAccountStore(void) {
                                  width - 48, labelHeight);
         NSString *text = i < lines.count ? lines[i] : @"";
         if (i == 2 && text.length == 0) {
-            text = @"暂无歌词";
+            text = self.hostLyrics.count > 0 ? @"" : @"暂无歌词";
         }
-        if (![label.text isEqualToString:text]) label.text = text;
+        if (i == 2) {
+            // Karaoke wipe owns the current row (refreshLyricsOnly);
+            // plain text only before the first line / no lyrics.
+            NSInteger idx = [self currentLyricIndex:[self playbackTime]];
+            if (idx < 0 && ![label.text isEqualToString:text]) {
+                label.attributedText = nil;
+                label.text = text;
+            }
+        } else if (![label.text isEqualToString:text]) {
+            label.text = text;
+        }
     }
 
     UIScrollView *full = [root viewWithTag:8030];
@@ -1064,8 +1303,7 @@ static id YZAccountStore(void) {
     double duration = [info[MPMediaItemPropertyPlaybackDuration]
         doubleValue];
     if (duration <= 0) duration = self.songDuration;
-    double elapsed = [info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
-        doubleValue];
+    double elapsed = [self playbackTime];
     double fraction = duration > 0
         ? MAX(0, MIN(1, elapsed / duration)) : 0;
     [root viewWithTag:8052].frame =
@@ -1133,6 +1371,11 @@ static id YZAccountStore(void) {
     y += 52;
     NSArray<NSDictionary *> *playlists =
         account ? [YZBridge playlistRows:account] : @[];
+    YZLog(@"favorite tap track=%ld account=%@ liked=%d playlists=%lu "
+          @"toggleLikeSym=%p playlistTracksSym=%p",
+          (long)trackID, account ? @"ok" : @"NIL", liked,
+          (unsigned long)playlists.count,
+          (void *)gToggleLikeSym, (void *)gPlaylistTracksSym);
     for (NSDictionary *playlist in playlists) {
         UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
         row.frame = CGRectMake(0, y, width, 52);
@@ -1160,6 +1403,9 @@ static id YZAccountStore(void) {
     YZResolveNative();
     id account = YZAccountStore();
     NSInteger trackID = [self currentTrackID];
+    YZLog(@"liked row tap track=%ld account=%@ sym=%p",
+          (long)trackID, account ? @"ok" : @"NIL",
+          (void *)gToggleLikeSym);
     [self.playerVC dismissViewControllerAnimated:YES completion:^{
         if (account && trackID != 0 && gToggleLikeSym) {
             self.likedTrackID = trackID;
@@ -1167,6 +1413,19 @@ static id YZAccountStore(void) {
             [YZBridge toggleLike:account trackID:trackID
                        fnPointer:(NSUInteger)gToggleLikeSym];
             [self refreshFavoriteButton];
+            // Re-read host state after the async toggle lands; if
+            // the host did not change, the log shows the chain broke
+            // inside toggleLike, not in our presentation.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(1.5 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                BOOL nowLiked = [YZBridge isLiked:account
+                    trackID:trackID];
+                YZLog(@"toggleLike recheck track=%ld liked=%d",
+                      (long)trackID, nowLiked);
+                self.likedOptimistic = nowLiked;
+                [self refreshFavoriteButton];
+            });
         }
     }];
 }
@@ -1176,13 +1435,18 @@ static id YZAccountStore(void) {
     NSInteger trackID = [self currentTrackID];
     NSInteger playlistID =
         [objc_getAssociatedObject(row, "yzPlaylistID") integerValue];
+    YZLog(@"playlist row tap track=%ld playlist=%ld sym=%p ctx=%lx",
+          (long)trackID, (long)playlistID,
+          (void *)gPlaylistTracksSym,
+          (unsigned long)YZMusicLibraryContext());
     [self.playerVC dismissViewControllerAnimated:YES completion:^{
         if (gPlaylistTracksSym) {
             [YZBridge addToPlaylistWithTrackID:trackID
                 playlistID:playlistID
                 fnPointer:(NSUInteger)gPlaylistTracksSym
-                completion:^(BOOL ok) {
-                    NSLog(@"YingziPlayer addToPlaylist %@", ok ? @"ok" : @"failed");
+                context:YZMusicLibraryContext()
+                completion:^(BOOL ok, NSString *error) {
+                    YZLog(@"addToPlaylist ok=%d error=%@", ok, error);
                 }];
         }
     }];
@@ -1195,6 +1459,12 @@ static id YZAccountStore(void) {
     UINavigationController *nav =
         [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    if (@available(iOS 15.0, *)) {
+        nav.sheetPresentationController.detents = @[
+            [UISheetPresentationControllerDetent mediumDetent],
+            [UISheetPresentationControllerDetent largeDetent]];
+        nav.sheetPresentationController.prefersGrabberVisible = YES;
+    }
     vc.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone
         target:self action:@selector(dismissSheet:)];
@@ -1227,14 +1497,22 @@ static id YZAccountStore(void) {
     loading.textColor = [UIColor secondaryLabelColor];
     [scroll addSubview:loading];
     [self.playerVC presentViewController:sheet animated:YES completion:nil];
+    YZLog(@"comments tap track=%ld sym=%p ctx=%lx",
+          (long)trackID, (void *)gSongCommentsSym,
+          (unsigned long)YZMusicLibraryContext());
     if (trackID == 0 || !gSongCommentsSym) {
-        loading.text = @"暂无评论";
+        loading.text = [NSString stringWithFormat:
+            @"评论不可用（track=%ld 符号%@）", (long)trackID,
+            gSongCommentsSym ? @"已解析" : @"未解析"];
         return;
     }
     __weak UIScrollView *weakScroll = scroll;
     [YZBridge loadCommentsWithTrackID:trackID
         fnPointer:(NSUInteger)gSongCommentsSym
-        completion:^(NSArray<NSDictionary *> *rows) {
+        context:YZMusicLibraryContext()
+        completion:^(NSArray<NSDictionary *> *rows, NSString *error) {
+        YZLog(@"comments loaded rows=%lu error=%@",
+              (unsigned long)rows.count, error);
         UIScrollView *scroll = weakScroll;
         if (!scroll) return;
         for (UIView *sub in [scroll.subviews copy]) {
@@ -1244,8 +1522,11 @@ static id YZAccountStore(void) {
         CGFloat y = 16;
         if (rows.count == 0) {
             UILabel *empty = [[UILabel alloc] initWithFrame:
-                CGRectMake(20, y, width - 40, 24)];
-            empty.text = @"暂无评论";
+                CGRectMake(20, y, width - 40, 48)];
+            empty.numberOfLines = 0;
+            empty.text = error
+                ? [NSString stringWithFormat:@"评论加载失败：%@", error]
+                : @"暂无评论";
             empty.textColor = [UIColor secondaryLabelColor];
             [scroll addSubview:empty];
             y += 40;
@@ -1275,9 +1556,13 @@ static id YZAccountStore(void) {
 }
 
 - (void)handleQueueTap {
+    YZResolveNative();
     id svc = YZPlayerService();
     NSArray<NSDictionary *> *rows =
         svc ? [YZBridge upcomingRows:svc] : @[];
+    YZLog(@"queue tap svc=%@ rows=%lu jumpSym=%p currentTrack=%ld",
+          svc ? @"ok" : @"NIL", (unsigned long)rows.count,
+          (void *)gJumpUpcoming, (long)[self currentTrackID]);
     UIViewController *sheet = [self sheetWithTitle:@"播放列表"];
     UIScrollView *scroll = [self scrollInSheet:sheet];
     CGFloat width = scroll.bounds.size.width;
@@ -1320,59 +1605,155 @@ static id YZAccountStore(void) {
     NSInteger index = row.tag - 9000;
     NSInteger trackID =
         [objc_getAssociatedObject(row, "yzTrackID") integerValue];
+    YZLog(@"queue row tap index=%ld track=%ld sym=%p inText=%d",
+          (long)index, (long)trackID, (void *)gJumpUpcoming,
+          gJumpUpcoming ? YZInTextSegment(gJumpUpcoming) : NO);
     [self.playerVC dismissViewControllerAnimated:YES completion:^{
         if (svc && gJumpUpcoming && YZInTextSegment(gJumpUpcoming)) {
             YZSwiftTwoInts(gJumpUpcoming, svc, index, trackID);
+            YZLog(@"jumpToUpcoming called index=%ld track=%ld",
+                  (long)index, (long)trackID);
         }
     }];
 }
 
 
+/// Full-screen lyrics with native parameters (AppleMusicLyricsColumn):
+/// 36pt bold, 25pt row spacing, 28pt horizontal padding, current
+/// row anchored at 36% of the viewport, distance opacity past 0.30 /
+/// future max(0.30, 0.58 - 0.055*d), karaoke wipe on the active row.
 - (void)layoutFullLyrics:(UIScrollView *)full {
-    NSArray<NSString *> *texts = [self allLyricLines];
-    NSString *signature = [NSString stringWithFormat:@"%@|%lu|%@",
-        self.lyricKey ?: @"", (unsigned long)texts.count,
-        self.currentLyric ?: @""];
-    if ([signature isEqualToString:
-            [full.layer valueForKey:@"yzSig"] ?: @""]) {
-        return;
-    }
-    [full.layer setValue:signature forKey:@"yzSig"];
-    for (UIView *sub in [full.subviews copy]) [sub removeFromSuperview];
+    [self refreshHostLyrics];
+    NSString *signature = [NSString stringWithFormat:@"%ld|%lu|%@",
+        (long)self.hostLyricsTrackID,
+        (unsigned long)self.hostLyrics.count,
+        self.hostLyrics.firstObject[@"s"] ?: @""];
     CGFloat width = full.bounds.size.width;
-    CGFloat y = 40;
-    CGFloat currentY = -1;
-    if (texts.count == 0) {
-        UILabel *empty = [[UILabel alloc] initWithFrame:
-            CGRectMake(24, y, width - 48, 60)];
-        empty.text = @"暂无歌词";
-        empty.numberOfLines = 0;
-        empty.textColor =
-            [[UIColor whiteColor] colorWithAlphaComponent:0.6];
-        empty.font = [UIFont systemFontOfSize:16];
-        [full addSubview:empty];
-        y += 80;
+    if (width <= 0) return;
+    if (![signature isEqualToString:self.fullLyricsSig ?: @""]) {
+        self.fullLyricsSig = signature;
+        self.lastFullIndex = -2;
+        for (UIView *sub in [full.subviews copy]) [sub removeFromSuperview];
+        CGFloat fontSize = 36;
+        UIFont *font = [UIFont systemFontOfSize:fontSize
+            weight:UIFontWeightBold];
+        CGFloat y = full.bounds.size.height * 0.36;
+        if (self.hostLyrics.count == 0) {
+            UILabel *empty = [[UILabel alloc] initWithFrame:
+                CGRectMake(28, y, width - 56, 48)];
+            empty.text = @"暂无歌词";
+            empty.textAlignment = NSTextAlignmentCenter;
+            empty.textColor =
+                [[UIColor whiteColor] colorWithAlphaComponent:0.6];
+            empty.font = [UIFont systemFontOfSize:20
+                weight:UIFontWeightSemibold];
+            [full addSubview:empty];
+            y += 73;
+        }
+        for (NSUInteger i = 0; i < self.hostLyrics.count; i++) {
+            UILabel *label = [[UILabel alloc] init];
+            label.tag = 8100 + (NSInteger)i;
+            label.numberOfLines = 0;
+            label.lineBreakMode = NSLineBreakByWordWrapping;
+            label.textAlignment = NSTextAlignmentCenter;
+            label.font = font;
+            label.text = self.hostLyrics[i][@"s"];
+            CGSize size = [label sizeThatFits:
+                CGSizeMake(width - 56, CGFLOAT_MAX)];
+            label.frame = CGRectMake(28, y, width - 56,
+                                     MAX(size.height, fontSize * 1.2));
+            [full addSubview:label];
+            y += label.frame.size.height + 25;
+        }
+        full.contentSize = CGSizeMake(width,
+            y + full.bounds.size.height * 0.64);
     }
-    for (NSString *text in texts) {
-        BOOL current = (NSInteger)[texts indexOfObject:text] == [self currentLyricIndex:[self.nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue]];
-        UILabel *label = [[UILabel alloc] initWithFrame:
-            CGRectMake(24, y, width - 48, 34)];
-        label.text = text;
-        label.numberOfLines = 1;
-        label.lineBreakMode = NSLineBreakByTruncatingTail;
-        label.font = current
-            ? [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold]
-            : [UIFont systemFontOfSize:17];
-        label.textColor = [[UIColor whiteColor]
-            colorWithAlphaComponent:current ? 1.0 : 0.55];
-        [full addSubview:label];
-        if (current) currentY = y;
-        y += 38;
+    [self updateFullLyrics:full];
+}
+
+- (void)updateFullLyrics:(UIScrollView *)full {
+    if (full.hidden) return;
+    double now = [self playbackTime];
+    NSInteger idx = [self currentLyricIndex:now];
+    NSInteger anchor = MAX(idx, 0);
+    UIFont *font = [UIFont systemFontOfSize:36 weight:UIFontWeightBold];
+    for (NSUInteger i = 0; i < self.hostLyrics.count; i++) {
+        UILabel *label = [full viewWithTag:8100 + (NSInteger)i];
+        if (!label) continue;
+        NSInteger distance = (NSInteger)i - anchor;
+        if ((NSInteger)i == idx) {
+            double next = i + 1 < self.hostLyrics.count
+                ? [self.hostLyrics[i + 1][@"t"] doubleValue] : 0;
+            label.attributedText = [self
+                karaokeTextForLine:self.hostLyrics[i]
+                nextTime:next at:now font:font];
+            label.alpha = 1;
+        } else {
+            if (label.attributedText &&
+                label.tag != 8100 + self.lastFullIndex) {
+                // keep plain text; alpha carries the distance fade
+            }
+            label.textColor = [UIColor whiteColor];
+            label.alpha = distance < 0 ? 0.30
+                : MAX(0.30, 0.58 - fabs((double)distance) * 0.055);
+            if ((NSInteger)i == self.lastFullIndex &&
+                self.lastFullIndex != idx) {
+                label.attributedText = nil;
+                label.text = self.hostLyrics[i][@"s"];
+            }
+        }
     }
-    full.contentSize = CGSizeMake(width, y + 40);
-    if (currentY >= 0) {
-        CGFloat target = MAX(0, currentY - full.bounds.size.height / 2);
-        [full setContentOffset:CGPointMake(0, target) animated:YES];
+    if (idx != self.lastFullIndex) {
+        self.lastFullIndex = idx;
+        UILabel *current = [full viewWithTag:8100 + anchor];
+        BOOL browsing = full.isDragging || full.isDecelerating ||
+            [NSDate timeIntervalSinceReferenceDate] -
+                self.lastLyricScroll < 4;
+        if (current && !browsing) {
+            CGFloat target = MAX(0, CGRectGetMidY(current.frame) -
+                full.bounds.size.height * 0.36);
+            [full setContentOffset:CGPointMake(0, target) animated:YES];
+        }
+    }
+}
+
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
+    self.lastLyricScroll = [NSDate timeIntervalSinceReferenceDate];
+}
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView
+                  willDecelerate:(BOOL)decelerate {
+    self.lastLyricScroll = [NSDate timeIntervalSinceReferenceDate];
+}
+
+/// Light per-frame refresh: preview karaoke, full-lyric wipe and
+/// progress fill only (no layout, no bridge mirror walks).
+- (void)refreshLyricsOnly {
+    UIView *root = self.playerVC.view;
+    if (!root) return;
+    double now = [self playbackTime];
+    if (self.fullLyrics) {
+        [self updateFullLyrics:[root viewWithTag:8030]];
+    } else {
+        UIView *lyricArea = [root viewWithTag:8020];
+        UILabel *current = [lyricArea viewWithTag:8023];
+        NSInteger idx = [self currentLyricIndex:now];
+        if (current && idx >= 0 &&
+            idx < (NSInteger)self.hostLyrics.count) {
+            double next = idx + 1 < (NSInteger)self.hostLyrics.count
+                ? [self.hostLyrics[idx + 1][@"t"] doubleValue] : 0;
+            current.attributedText = [self
+                karaokeTextForLine:self.hostLyrics[idx]
+                nextTime:next at:now
+                font:[UIFont systemFontOfSize:25
+                    weight:UIFontWeightBold]];
+        }
+    }
+    UIView *track = [root viewWithTag:8050];
+    double duration = self.songDuration;
+    if (duration > 0 && track.bounds.size.width > 0) {
+        [root viewWithTag:8052].frame = CGRectMake(0, 0,
+            track.bounds.size.width *
+                MAX(0, MIN(1, now / duration)), 3);
     }
 }
 
