@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.21";
+static NSString *const kVersion = @"YingziPlayer v1.5.22";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -985,6 +985,15 @@ static NSUInteger YZMusicLibraryContext(void) {
 // close it and open the custom player instead of leaving the
 // native portrait page under our bar.
 @property (nonatomic, assign) BOOL wasLandscape;
+// Same-page shake rotation: which page landscape is currently
+// showing (player vs underlying tab). Seeded from the portrait
+// page at landscape entry, then follows the native player
+// opening/closing inside landscape; portrait return lands on
+// exactly that page, never jumps home<->player on its own.
+@property (nonatomic, assign) BOOL landscapePageIsPlayer;
+@property (nonatomic, assign) BOOL landscapeNativeWasShown;
+@property (nonatomic, assign) NSInteger landscapeTabIndex;
+@property (nonatomic, assign) BOOL portraitRestoreToPlayer;
 @property (nonatomic, assign) NSTimeInterval portraitRestoreUntil;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
@@ -1506,6 +1515,20 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (!self.tabs) return;
     }
     if ([self isLandscapeWindow:window]) {
+        if (!self.wasLandscape) {
+            // Landscape entry: seed the landscape page from the
+            // portrait page being left (player stays player,
+            // home/library/explore stays that tab).
+            self.landscapePageIsPlayer = [self isPlayerOpen];
+            self.landscapeTabIndex = self.tabs.selectedIndex;
+            id svc0 = YZPlayerService();
+            self.landscapeNativeWasShown = svc0 &&
+                [YZBridge nativePlayerShown:svc0];
+            YZLog(@"landscape: entry pageIsPlayer=%d tab=%ld "
+                  @"nativeShown=%d", self.landscapePageIsPlayer,
+                  (long)self.landscapeTabIndex,
+                  self.landscapeNativeWasShown);
+        }
         self.wasLandscape = YES;
         // Host landscape (Cover Flow + its own chrome bar) lives
         // in the main window; our full-screen modal player and
@@ -1517,6 +1540,19 @@ static NSUInteger YZMusicLibraryContext(void) {
             YZLog(@"landscape: suspending custom player + bar");
             [self dismissPlayerAnimated:NO completion:nil];
         }
+        // Follow navigation inside landscape: native player
+        // opened from the chrome bar = player page; closing it
+        // again = back to the underlying tab page.
+        id svc = YZPlayerService();
+        BOOL nativeShown = svc &&
+            [YZBridge nativePlayerShown:svc];
+        if (nativeShown && !self.landscapeNativeWasShown) {
+            self.landscapePageIsPlayer = YES;
+        } else if (!nativeShown && self.landscapeNativeWasShown) {
+            self.landscapePageIsPlayer = NO;
+            self.landscapeSuspendedPlayer = NO;
+        }
+        self.landscapeNativeWasShown = nativeShown;
         return;
     }
     // Host modal/sheet (settings etc.) presented: hide our bar
@@ -1551,16 +1587,25 @@ static NSUInteger YZMusicLibraryContext(void) {
         id svc = YZPlayerService();
         BOOL nativeShown = svc &&
             [YZBridge nativePlayerShown:svc];
-        if (nativeShown || self.landscapeSuspendedPlayer) {
-            // Returning to portrait with the native player page
-            // up (opened from the landscape chrome bar) or our
-            // player suspended: hand over to the custom player.
-            self.portraitRestoreUntil =
-                [NSDate timeIntervalSinceReferenceDate] + 3.0;
-            YZLog(@"portrait: nativeShown=%d suspended=%d, "
-                  @"restoring custom player",
-                  nativeShown, self.landscapeSuspendedPlayer);
+        // Land on the same page landscape was showing: player
+        // page -> custom player; tab page -> that same tab
+        // (restore the tab captured at landscape entry, the
+        // host may have moved it), native player closed.
+        self.portraitRestoreToPlayer =
+            self.landscapePageIsPlayer || nativeShown;
+        if (!self.portraitRestoreToPlayer &&
+            self.tabs.selectedIndex != self.landscapeTabIndex) {
+            self.tabs.selectedIndex = self.landscapeTabIndex;
         }
+        self.portraitRestoreUntil =
+            [NSDate timeIntervalSinceReferenceDate] + 3.0;
+        YZLog(@"portrait: nativeShown=%d suspended=%d "
+              @"pageIsPlayer=%d tab=%ld, restoring %@",
+              nativeShown, self.landscapeSuspendedPlayer,
+              self.landscapePageIsPlayer,
+              (long)self.landscapeTabIndex,
+              self.portraitRestoreToPlayer
+                  ? @"custom player" : @"same tab");
         self.landscapeSuspendedPlayer = NO;
     }
     if (self.portraitRestoreUntil > 0) {
@@ -1583,11 +1628,19 @@ static NSUInteger YZMusicLibraryContext(void) {
             self.portraitRestoreUntil;
         if (cleared || timedOut) {
             self.portraitRestoreUntil = 0;
-            if (![self isPlayerOpen] &&
+            if (self.portraitRestoreToPlayer &&
+                ![self isPlayerOpen] &&
                 !self.tabs.presentedViewController) {
                 YZLog(@"portrait: opening custom player "
                       @"(cleared=%d timedOut=%d)", cleared, timedOut);
                 [self openPlayer];
+            } else if (!self.portraitRestoreToPlayer) {
+                // Same tab page as landscape: stay put, just
+                // make sure no player (ours or native) covers it.
+                if ([self isPlayerOpen]) {
+                    [self dismissPlayerAnimated:NO completion:nil];
+                }
+                [self refreshBar];
             }
         }
     }
