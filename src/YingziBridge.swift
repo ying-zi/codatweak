@@ -216,6 +216,15 @@ private struct YZThickClosure {
          "failed": boolValue(childValue(service, "lyricsLoadFailed"))]
     }
 
+    /// Host native player page visibility
+    /// (PlayerService.showNowPlaying, PlayerService.swift:281):
+    /// the SwiftUI fullScreenCover behind the landscape chrome
+    /// bar. Read so portrait restore can close it and hand over
+    /// to the custom player instead of stacking under our bar.
+    @objc static func nativePlayerShown(_ service: AnyObject) -> Bool {
+        boolValue(childValue(service, "showNowPlaying"))
+    }
+
     @objc static func isPlaying(_ service: AnyObject) -> Bool {
         boolValue(childValue(service, "isPlaying"))
     }
