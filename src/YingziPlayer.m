@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.4.2-diag";
+static NSString *const kVersion = @"YingziPlayer v1.4.3";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 static const CGFloat kBarHeight = 56;
@@ -779,14 +779,6 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// paused. Native foreground playback is not subject to
 /// web-style autoplay limits; AVAudioSession is host-managed.
 - (void)launchSequenceIfNeeded {
-    // DIAG v1.4.2: autoplay + launch-open disabled to bisect
-    // the v1.4 SIGBUS. Everything else (swizzle-early, swipe,
-    // lyrics seek, karaoke) stays on.
-    if (!self.launchSequenceDone) {
-        self.launchSequenceDone = YES;
-        YZLog(@"diag: launch sequence disabled (no autoplay/open)");
-    }
-    return;
     if (self.launchSequenceDone) return;
     if (UIApplication.sharedApplication.applicationState !=
         UIApplicationStateActive) return;
@@ -2104,26 +2096,63 @@ static void YZSetNowPlayingInfo(id self_, SEL _cmd, NSDictionary *info) {
 
 #pragma mark - Early native chrome hiding
 
+/// v1.4.2-diag crash root cause: viewWillAppear:/viewDidLayoutSubviews
+/// are UIViewController methods UITabBarController does not override,
+/// so class_getInstanceMethod returned the SUPERCLASS Method and
+/// method_setImplementation replaced it for EVERY view controller.
+/// YZTabLayout then sent -tabBar to plain VCs during layout ->
+/// unrecognized-selector NSException -> SIGABRT (frame YZTabLayout+60).
+/// Fix: class_addMethod installs the override on UITabBarController
+/// only; the inherited IMP stays the original to call through.
+/// Plus isKindOfClass guard and @try/@catch: the plugin must never
+/// crash the host from a layout/appear callback. Hiding only sets
+/// hidden/alpha (no setTabBarHidden:, no tick) so no layout recursion
+/// is triggered from inside layout.
 static void (*gOrigTabWillAppear)(id, SEL, BOOL);
 static void YZTabWillAppear(id self_, SEL _cmd, BOOL animated) {
     gOrigTabWillAppear(self_, _cmd, animated);
-    UITabBarController *tabs = (UITabBarController *)self_;
-    tabs.tabBar.hidden = YES;
-    tabs.tabBar.alpha = 0;
-    SEL sel = NSSelectorFromString(@"setTabBarHidden:animated:");
-    if ([tabs respondsToSelector:sel]) {
-        ((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(
-            tabs, sel, YES, NO);
+    @try {
+        if (![self_ isKindOfClass:[UITabBarController class]]) return;
+        UITabBarController *tabs = (UITabBarController *)self_;
+        if (!tabs.tabBar.hidden) tabs.tabBar.hidden = YES;
+        if (tabs.tabBar.alpha != 0) tabs.tabBar.alpha = 0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @try { [[YZPlugin shared] tick]; } @catch (NSException *e) {
+                YZLog(@"tick exception: %@", e);
+            }
+        });
+    } @catch (NSException *e) {
+        YZLog(@"YZTabWillAppear exception: %@", e);
     }
-    [[YZPlugin shared] tick];
 }
 
 static void (*gOrigTabLayout)(id, SEL);
 static void YZTabLayout(id self_, SEL _cmd) {
     gOrigTabLayout(self_, _cmd);
-    UITabBarController *tabs = (UITabBarController *)self_;
-    if (!tabs.tabBar.hidden) tabs.tabBar.hidden = YES;
-    if (tabs.tabBar.alpha != 0) tabs.tabBar.alpha = 0;
+    @try {
+        if (![self_ isKindOfClass:[UITabBarController class]]) return;
+        UITabBarController *tabs = (UITabBarController *)self_;
+        if (!tabs.tabBar.hidden) tabs.tabBar.hidden = YES;
+        if (tabs.tabBar.alpha != 0) tabs.tabBar.alpha = 0;
+    } @catch (NSException *e) {
+        YZLog(@"YZTabLayout exception: %@", e);
+    }
+}
+
+/// Install `imp` as cls's own override of `sel`, returning the
+/// previous (possibly inherited) IMP. Never mutates a superclass
+/// Method object.
+static IMP YZInstallOverride(Class cls, SEL sel, IMP imp) {
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!method) return NULL;
+    IMP orig = method_getImplementation(method);
+    if (class_addMethod(cls, sel, imp,
+                        method_getTypeEncoding(method))) {
+        return orig; // override added to cls only
+    }
+    // cls already defines sel itself: safe to replace in place.
+    method_setImplementation(method, imp);
+    return orig;
 }
 
 #pragma mark - Entry
@@ -2137,7 +2166,7 @@ static void YZInit(void) {
                   [path containsString:@"LiveContainer"];
     if (!isCoda) return;
     NSLog(@"%@ loaded", kVersion);
-    YZLog(@"diag: constructor, swizzling tab controller");
+    YZLog(@"constructor: installing tab controller overrides");
     Method method = class_getInstanceMethod(
         [MPNowPlayingInfoCenter class],
         @selector(setNowPlayingInfo:));
@@ -2146,21 +2175,15 @@ static void YZInit(void) {
             (void (*)(id, SEL, NSDictionary *))method_getImplementation(method);
         method_setImplementation(method, (IMP)YZSetNowPlayingInfo);
     }
-    // Swizzle before any host UI appears: native tab bar is
+    // Override before any host UI appears: native tab bar is
     // hidden inside viewWillAppear, before first display.
-    Method appear = class_getInstanceMethod(
-        [UITabBarController class], @selector(viewWillAppear:));
-    if (appear) {
-        gOrigTabWillAppear =
-            (void (*)(id, SEL, BOOL))method_getImplementation(appear);
-        method_setImplementation(appear, (IMP)YZTabWillAppear);
-    }
-    Method layout = class_getInstanceMethod(
-        [UITabBarController class], @selector(viewDidLayoutSubviews));
-    if (layout) {
-        gOrigTabLayout =
-            (void (*)(id, SEL))method_getImplementation(layout);
-        method_setImplementation(layout, (IMP)YZTabLayout);
-    }
+    // YZInstallOverride adds the override to UITabBarController
+    // only (see crash note above); never touch UIViewController.
+    gOrigTabWillAppear = (void (*)(id, SEL, BOOL))YZInstallOverride(
+        [UITabBarController class], @selector(viewWillAppear:),
+        (IMP)YZTabWillAppear);
+    gOrigTabLayout = (void (*)(id, SEL))YZInstallOverride(
+        [UITabBarController class], @selector(viewDidLayoutSubviews),
+        (IMP)YZTabLayout);
     [[YZPlugin shared] install];
 }
