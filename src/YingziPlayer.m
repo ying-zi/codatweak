@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.22";
+static NSString *const kVersion = @"YingziPlayer v1.5.23";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -797,13 +797,23 @@ static BOOL YZTogglePlayPause(void) { YZResolveBridge(); return YZCallVoid(gTogg
 /// Close the host native player page (showNowPlaying = false).
 /// Swift property setter: value in x0, self in x20 — the same
 /// trampoline advanceToNext(userInitiated:) already uses.
-static BOOL YZCloseNativePlayer(void) {
+static BOOL YZSetNativePlayerShown(BOOL shown) {
     YZResolveBridge();
     id svc = YZPlayerService();
     if (!svc || !gShowNowPlayingSetter ||
         !YZInTextSegment(gShowNowPlayingSetter)) return NO;
-    YZSwiftBool(gShowNowPlayingSetter, svc, NO);
+    YZSwiftBool(gShowNowPlayingSetter, svc, shown);
     return YES;
+}
+static BOOL YZCloseNativePlayer(void) {
+    return YZSetNativePlayerShown(NO);
+}
+/// Open the host native player page (showNowPlaying = true) —
+/// landscape counterpart of our custom portrait player, so a
+/// shake from the custom player lands on the native player
+/// instead of the landscape tab page (v1.5.23).
+static BOOL YZOpenNativePlayer(void) {
+    return YZSetNativePlayerShown(YES);
 }
 static BOOL YZPreviousTrack(void)   { YZResolveBridge(); return YZCallVoid(gPrevious); }
 static BOOL YZNextTrack(void) {
@@ -994,6 +1004,11 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL landscapeNativeWasShown;
 @property (nonatomic, assign) NSInteger landscapeTabIndex;
 @property (nonatomic, assign) BOOL portraitRestoreToPlayer;
+// Deadline for re-asserting showNowPlaying after entering
+// landscape from the custom player (rotation can swallow the
+// first set); cleared the moment the native page is seen, so
+// a deliberate close afterwards is never fought.
+@property (nonatomic, assign) NSTimeInterval landscapeNativeOpenUntil;
 @property (nonatomic, assign) NSTimeInterval portraitRestoreUntil;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
@@ -1539,20 +1554,57 @@ static NSUInteger YZMusicLibraryContext(void) {
             self.landscapeSuspendedPlayer = YES;
             YZLog(@"landscape: suspending custom player + bar");
             [self dismissPlayerAnimated:NO completion:nil];
+            // Same page in landscape = native player page.
+            // v1.5.22 only remembered the page and left the
+            // user on the landscape tab; actually open it.
+            self.landscapePageIsPlayer = YES;
+            self.landscapeNativeOpenUntil =
+                [NSDate timeIntervalSinceReferenceDate] + 3.0;
+            YZLog(@"landscape: opening native player setter=%d",
+                  YZOpenNativePlayer());
         }
         // Follow navigation inside landscape: native player
         // opened from the chrome bar = player page; closing it
         // again = back to the underlying tab page.
         id svc = YZPlayerService();
-        BOOL nativeShown = svc &&
-            [YZBridge nativePlayerShown:svc];
-        if (nativeShown && !self.landscapeNativeWasShown) {
+        // Dual signal: the showNowPlaying flag OR a foreign
+        // presented page (the native player cover). Either one
+        // means landscape is on the player page right now.
+        UIViewController *presented =
+            self.tabs.presentedViewController ?:
+            window.rootViewController.presentedViewController;
+        BOOL foreignPresented = presented &&
+            presented != self.playerVC;
+        BOOL nativeShown = (svc &&
+            [YZBridge nativePlayerShown:svc]) || foreignPresented;
+        if (nativeShown) {
+            self.landscapeNativeOpenUntil = 0;
+            if (!self.landscapeNativeWasShown) {
+                YZLog(@"landscape: native player opened");
+            }
             self.landscapePageIsPlayer = YES;
-        } else if (!nativeShown && self.landscapeNativeWasShown) {
+        } else if (self.landscapeNativeOpenUntil > 0 &&
+                   [NSDate timeIntervalSinceReferenceDate] <
+                       self.landscapeNativeOpenUntil) {
+            // Entered landscape from the custom player but the
+            // native page has not appeared yet: rotation may
+            // have swallowed the first set, re-assert.
+            YZOpenNativePlayer();
+        } else if (self.landscapeNativeWasShown) {
+            // Native player closed inside landscape: page is
+            // the underlying tab again, in real time.
+            YZLog(@"landscape: native player closed");
             self.landscapePageIsPlayer = NO;
             self.landscapeSuspendedPlayer = NO;
+            self.landscapeNativeOpenUntil = 0;
         }
         self.landscapeNativeWasShown = nativeShown;
+        // Keep the tab live too: switching tabs in landscape
+        // must land portrait on that same tab, not the tab
+        // captured at landscape entry.
+        if (!self.landscapePageIsPlayer) {
+            self.landscapeTabIndex = self.tabs.selectedIndex;
+        }
         return;
     }
     // Host modal/sheet (settings etc.) presented: hide our bar
@@ -1591,8 +1643,14 @@ static NSUInteger YZMusicLibraryContext(void) {
         // page -> custom player; tab page -> that same tab
         // (restore the tab captured at landscape entry, the
         // host may have moved it), native player closed.
+        UIViewController *presentedNow =
+            self.tabs.presentedViewController ?:
+            window.rootViewController.presentedViewController;
+        BOOL foreignNow = presentedNow &&
+            presentedNow != self.playerVC;
+        self.landscapeNativeOpenUntil = 0;
         self.portraitRestoreToPlayer =
-            self.landscapePageIsPlayer || nativeShown;
+            self.landscapePageIsPlayer || nativeShown || foreignNow;
         if (!self.portraitRestoreToPlayer &&
             self.tabs.selectedIndex != self.landscapeTabIndex) {
             self.tabs.selectedIndex = self.landscapeTabIndex;
