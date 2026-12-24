@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.72";
+static NSString *const kVersion = @"YingziPlayer v1.5.73";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -1473,8 +1473,14 @@ static NSUInteger YZMusicLibraryContext(void) {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     BOOL edge = window &&
         [self isLandscapeWindow:window] != self.wasLandscape;
-    BOOL busy = self.portraitRestoreUntil > 0;
-    if (edge || (busy && now - self.transitionTickAt > 0.1)) {
+    // v1.5.73: handoff crossfade starts the frame the
+    // incoming page is presented, not on the 0.5s tick --
+    // waiting for the tick held the cover ~0.5s (the blank
+    // flash in the recording).
+    BOOL busy = self.portraitRestoreUntil > 0 ||
+        self.nativeFadeDeadline > 0 ||
+        self.portraitFadeDeadline > 0;
+    if (edge || (busy && now - self.transitionTickAt > 0.05)) {
         self.transitionTickAt = now;
         [self tick];
     }
@@ -1806,19 +1812,43 @@ static NSUInteger YZMusicLibraryContext(void) {
         }];
 }
 
+/// Render a view to a bitmap (v1.5.51 helper, restored):
+/// snapshotViewAfterScreenUpdates: is a layer replica whose
+/// contentsGravity is ignored; a real UIImage in a
+/// scale-to-fill view is exact 1:1 at the staged size.
+- (UIImage *)renderedImageOfView:(UIView *)view {
+    if (!view || view.bounds.size.width < 1 ||
+        view.bounds.size.height < 1) return nil;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc]
+            initWithSize:view.bounds.size];
+    return [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) {
+            [view drawViewHierarchyInRect:view.bounds
+                       afterScreenUpdates:NO];
+        }];
+}
+
 - (void)stageRotationSnapshot {
     UIWindow *window = [self hostWindow];
     if (!window || self.rotationSnapshot) return;
-    // v1.5.72: blurred cover, not a sharp window snapshot.
-    // Crossfading a sharp snapshot of the outgoing page over
-    // the incoming one double-exposed every lyric line
-    // (recording: two lyric layers each handoff). Blur has
-    // no text to ghost and still hides the page swap.
+    // v1.5.73: back to the v1.5.51 crossfade the user
+    // confirmed perfect -- a CRISP snapshot of the outgoing
+    // page, staged after landing in target coordinates,
+    // fades out while the incoming page is already live
+    // underneath. The v1.5.72 blurred cover read as a blank
+    // screen flash between rotation and the native page
+    // (recording: ~0.5s of empty purple each switch).
+    // Brief lyric ghosting during the fade is the v1.5.51
+    // language; a blank intermediate page is not.
+    UIImage *img = [self renderedImageOfView:window];
     UIImage *coverImg = self.capsuleCover.image ?: self.pendingCover;
     UIImageView *snap = [[UIImageView alloc] init];
-    snap.contentMode = UIViewContentModeScaleAspectFill;
+    snap.contentMode = img ? UIViewContentModeScaleToFill
+                           : UIViewContentModeScaleAspectFill;
     snap.clipsToBounds = YES;
-    snap.image = YZBlurredBackgroundImage(coverImg) ?: coverImg;
+    snap.image = img ?: (YZBlurredBackgroundImage(coverImg)
+                             ?: coverImg);
     snap.backgroundColor =
         YZCoverBottomColor(coverImg) ?: [UIColor blackColor];
     // v1.5.69: stage as a WINDOW subview, added last so it
@@ -2267,20 +2297,24 @@ static NSUInteger YZMusicLibraryContext(void) {
             UIViewController *presF =
                 self.tabs.presentedViewController ?:
                 window.rootViewController.presentedViewController;
+            // No minimum hold (v1.5.73): the v1.5.51
+            // crossfade starts as soon as the incoming page
+            // exists; holding the cover 0.45s first was the
+            // blank flash. displayTick polls at frame rate
+            // while the deadline is armed.
             BOOL nativeUp = presF && presF != self.playerVC &&
                 presF.view.window == window && !presF.view.hidden &&
-                presF.view.alpha > 0.95 &&
-                [NSDate timeIntervalSinceReferenceDate] -
-                    self.snapshotStagedAt > 0.45;
+                presF.view.alpha > 0.95;
             if (nativeUp || [NSDate timeIntervalSinceReferenceDate] >
                     self.nativeFadeDeadline) {
                 self.nativeFadeDeadline = 0;
                 UIView *snapF = self.rotationSnapshot;
                 UIView *backF = self.rotationBackdrop;
                 YZLog(@"orientation: native visible=%d, "
-                      @"fading snapshot", nativeUp);
+                      @"crossfading snapshot (v1.5.51 style)",
+                      nativeUp);
                 [UIView animateWithDuration:0.30 delay:0
-                    options:UIViewAnimationOptionCurveEaseOut
+                    options:UIViewAnimationOptionCurveEaseInOut
                     animations:^{
                         snapF.alpha = 0;
                         backF.alpha = 0;
@@ -2540,18 +2574,18 @@ static NSUInteger YZMusicLibraryContext(void) {
         [window bringSubviewToFront:self.rotationSnapshot];
         if (self.bar.superview == window)
             [window bringSubviewToFront:self.bar];
-        if (([self isPlayerOpen] &&
-             [NSDate timeIntervalSinceReferenceDate] -
-                 self.snapshotStagedAt > 0.40) ||
+        // No minimum hold either direction (v1.5.73).
+        if ([self isPlayerOpen] ||
             [NSDate timeIntervalSinceReferenceDate] >
                 self.portraitFadeDeadline) {
             self.portraitFadeDeadline = 0;
             UIView *snapP = self.rotationSnapshot;
             UIView *backP = self.rotationBackdrop;
-            YZLog(@"native return: custom visible=%d, fading cover",
+            YZLog(@"native return: custom visible=%d, "
+                  @"crossfading cover (v1.5.51 style)",
                   [self isPlayerOpen]);
             [UIView animateWithDuration:0.30 delay:0
-                options:UIViewAnimationOptionCurveEaseOut
+                options:UIViewAnimationOptionCurveEaseInOut
                 animations:^{
                     snapP.alpha = 0;
                     backP.alpha = 0;
