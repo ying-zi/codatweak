@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.54";
+static NSString *const kVersion = @"YingziPlayer v1.5.55";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -3385,6 +3385,19 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)layoutBarInWindow:(UIWindow *)window {
+    [self layoutBarInWindow:window coordinator:nil];
+}
+
+/// Capsule morph sync (v1.5.55): the width morph used to be
+/// triggered only from the 0.5s tick's layoutBar, so on tap it
+/// started 0-0.5s after the player page began sliding up/down
+/// -- sometimes in sync, sometimes visibly late and stuttery.
+/// Callers that present/dismiss the player now invoke this in
+/// the same runloop turn and pass the transition coordinator,
+/// so the morph runs alongside the page transition with the
+/// exact same timing.
+- (void)layoutBarInWindow:(UIWindow *)window
+              coordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
     if (!self.bar) [self buildBar];
     if (self.bar.superview != window) [window addSubview:self.bar];
     [window bringSubviewToFront:self.bar];
@@ -3437,13 +3450,25 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.capsuleAnimating = YES;
         self.capsuleInfo.alpha = 0;
         self.capsuleRing.opacity = 0;
-        [UIView animateWithDuration:0.28 delay:0
-            options:UIViewAnimationOptionCurveEaseInOut |
-                UIViewAnimationOptionBeginFromCurrentState
-            animations:applyCapsule completion:^(BOOL done) {
-                self.capsuleAnimating = NO;
-                [self refreshBar];
-            }];
+        void (^morphDone)(BOOL) = ^(BOOL done) {
+            self.capsuleAnimating = NO;
+            [self refreshBar];
+        };
+        if (coordinator) {
+            // Same clock as the page slide: no separate 0.28s
+            // animation starting whenever the tick noticed.
+            [coordinator animateAlongsideTransition:
+                ^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                    applyCapsule();
+                } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                    morphDone(!ctx.isCancelled);
+                }];
+        } else {
+            [UIView animateWithDuration:0.28 delay:0
+                options:UIViewAnimationOptionCurveEaseInOut |
+                    UIViewAnimationOptionBeginFromCurrentState
+                animations:applyCapsule completion:morphDone];
+        }
     } else if (!CGRectEqualToRect(self.capsule.frame, capsuleFrame)) {
         applyCapsule();
     }
@@ -3665,6 +3690,13 @@ static NSUInteger YZMusicLibraryContext(void) {
         [self.tabs.selectedViewController.view layoutIfNeeded];
         [self.tabs.view layoutIfNeeded];
         [self dismissPlayerAnimated:YES completion:nil];
+        // Morph the capsule wide in the same turn, alongside
+        // the player sliding down -- not on the next 0.5s tick.
+        UIWindow *window = [self hostWindow];
+        if (window) {
+            [self layoutBarInWindow:window
+                        coordinator:self.playerVC.transitionCoordinator];
+        }
         [self refreshBar];
     } else if (self.tabs.selectedIndex == index) {
         UIViewController *vc = self.tabs.selectedViewController;
@@ -3795,6 +3827,16 @@ static NSUInteger YZMusicLibraryContext(void) {
                 [strongSelf scheduleTransitionCoverRemovalAfter:0.65];
             }
         }];
+    if (animated) {
+        // Morph the capsule narrow in the same turn, alongside
+        // the player sliding up -- not on the next 0.5s tick.
+        UIWindow *window = [self hostWindow];
+        if (window) {
+            [self layoutBarInWindow:window
+                        coordinator:self.playerVC.transitionCoordinator];
+        }
+        [self refreshBar];
+    }
 }
 
 - (void)dismissPlayerAnimated:(BOOL)animated
