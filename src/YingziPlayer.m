@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.94";
+static NSString *const kVersion = @"YingziPlayer v1.5.95";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -221,7 +221,22 @@ static NSString *const kVersion = @"YingziPlayer v1.5.94";
 // guard: never front over a foreign presented page or
 // the transition cover; manual entry hides the bar at
 // once instead of waiting for the foreign-modal tick.
+// v1.5.95 (user recording 25, v1.5.94): buttons fixed,
+// but native-landscape return still whole-screen four-
+// corner rotates ~1.2s after landing (landed 3.1s,
+// rotation 4.3-4.5s -- exactly the host shake cooldown).
+// The faceUp getter only blocks the host pin RELEASE;
+// if the host pin never landed (geometry observation
+// cleared by a replay error) forcedMask is already nil
+// and the app-delegate mask is allButUpsideDown, so
+// autorotation is free regardless. Definitive fix at
+// the mask UIKit actually consults: override the app
+// delegate's application:supportedInterfaceOrientations-
+// ForWindow: to portrait while the portrait hold is
+// active, original answer otherwise. Hold transitions
+// refresh the supported-orientations query.
 static void (*gOrigRequestGeometry)(id, SEL, id, id);
+static void YZInstallDelegateMaskIfNeeded(void);
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1297,6 +1312,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 // Portrait hold after a native-landscape return landing
 // (v1.5.93): blocks the host pin-release autorotation.
 @property (nonatomic, assign) NSTimeInterval portraitHoldUntil;
+@property (nonatomic, assign) BOOL lastPortraitHold;
+@property (nonatomic, assign) BOOL delegateMaskInstalled;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1332,6 +1349,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)tick;
 - (void)willTransitionToSize:(CGSize)size coordinator:(id)coordinator;
 - (BOOL)portraitHoldActive;
+- (void)refreshSupportedOrientations;
 - (void)frontBarInWindow:(UIWindow *)window;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
 - (void)updateCapsuleRing;
@@ -2941,6 +2959,15 @@ static NSUInteger YZMusicLibraryContext(void) {
     [self removeTransitionCoverNow];
 }
 - (void)tick {
+    YZInstallDelegateMaskIfNeeded();
+    {
+        BOOL hold = [self portraitHoldActive];
+        if (hold != self.lastPortraitHold) {
+            self.lastPortraitHold = hold;
+            [self refreshSupportedOrientations];
+            YZLog(@"portrait hold: %@", hold ? @"on" : @"off");
+        }
+    }
     UIWindow *window = [self hostWindow];
     if (!window) return;
     if (!self.tabs) {
@@ -6319,6 +6346,46 @@ static NSUInteger YZSupportedOrientations(id self_, SEL _cmd) {
             return UIInterfaceOrientationMaskPortrait;
     } @catch (NSException *e) {}
     return gOrigSupportedOrientations(self_, _cmd);
+}
+
+// App-delegate mask (v1.5.95): the mask UIKit actually
+// consults for the window. Portrait while the hold is
+// active regardless of the host pin state; the host's
+// own answer (forcedMask ?? allButUpsideDown) otherwise,
+// so tab-page shake rotation is untouched.
+static NSUInteger (*gOrigDelegateMask)(id, SEL, id, id);
+static NSUInteger YZDelegateMask(id self_, SEL _cmd,
+                                 id app, id window) {
+    @try {
+        if ([[YZPlugin shared] portraitHoldActive])
+            return UIInterfaceOrientationMaskPortrait;
+    } @catch (NSException *e) {}
+    if (gOrigDelegateMask)
+        return gOrigDelegateMask(self_, _cmd, app, window);
+    return UIInterfaceOrientationMaskAllButUpsideDown;
+}
+
+static void YZInstallDelegateMaskIfNeeded(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    id delegate = UIApplication.sharedApplication.delegate;
+    if (!delegate) return; // retry on next tick
+    SEL sel = @selector(application:
+        supportedInterfaceOrientationsForWindow:);
+    Class cls = [delegate class];
+    Method method = class_getInstanceMethod(cls, sel);
+    if (method) {
+        gOrigDelegateMask =
+            (NSUInteger (*)(id, SEL, id, id))
+            YZInstallOverride(cls, sel, (IMP)YZDelegateMask);
+    } else if (!class_addMethod(cls, sel,
+                   (IMP)YZDelegateMask, "Q@:@@")) {
+        return;
+    }
+    installed = YES;
+    YZLog(@"delegate orientation mask override installed on %@",
+          NSStringFromClass(cls));
+    [[YZPlugin shared] refreshSupportedOrientations];
 }
 
 #pragma mark - Entry
