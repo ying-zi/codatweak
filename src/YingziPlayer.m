@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.37";
+static NSString *const kVersion = @"YingziPlayer v1.5.38";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1068,7 +1068,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 + (instancetype)shared;
 - (void)install;
 - (void)tick;
-- (void)willTransitionToSize:(CGSize)size;
+- (void)willTransitionToSize:(CGSize)size coordinator:(id)coordinator;
 - (void)layoutTransitionCoverInWindow:(UIWindow *)window;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
 - (void)updateCapsuleRing;
@@ -1589,217 +1589,222 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// pinned to the top, black lower half, duplicated title
 /// (v1.5.30 device video, frame-by-frame). Bounds+center (not
 /// frame) so an in-flight zoom transform is preserved.
+/// Drawer-only rotation hand-off (v1.5.38, full rewrite).
+/// Every previous scheme put a snapshot in the rotating
+/// window and resized it to the swapped bounds: aspect-fill
+/// zoomed the portrait image into the landscape frame --
+/// the center-diffusion / double-layer斜切 the user kept
+/// seeing frame-by-frame. All of that is deleted: no
+/// resizing, no aspect-fill, no scale, no fade, no mirror.
+///
+/// One scheme only, the same drawer language as tapping the
+/// capsule: the snapshot layer keeps its exact visual size
+/// and counter-rotates with the interface rotation (inverse
+/// of the coordinator targetTransform, animated alongside),
+/// so the page the user was looking at stays visually still
+/// while the host rotates and relayouts underneath it.
+/// Then it leaves like a drawer: to landscape the portrait
+/// page slides down off the rendered native page; back to
+/// portrait the portrait page drawer-pushes up over the
+/// landscape page, which is released when the push ends.
 - (void)layoutTransitionCoverInWindow:(UIWindow *)window {
-    UIView *cover = self.transitionCover;
-    if (!cover || !window) return;
-    CGRect b = window.bounds;
-    cover.bounds = CGRectMake(0, 0, b.size.width, b.size.height);
-    cover.center = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
-    for (UIView *layer in cover.subviews) {
-        layer.bounds = cover.bounds;
-        layer.center = CGPointMake(CGRectGetMidX(cover.bounds),
-                                   CGRectGetMidY(cover.bounds));
-    }
+    // Intentionally empty: the cover must never be resized
+    // to the window bounds. That resize was the old scheme.
+    (void)window;
 }
 
-/// Transition cover. Return direction: landscape layer
-/// underneath, portrait layer parked a full screen below on
-/// top of it, drawer-pushes up at the portrait edge.
-- (void)showTransitionCoverInWindow:(UIWindow *)window
-                              image:(UIImage *)image
-                      outgoingImage:(UIImage *)outgoing
-                       returnDrawer:(BOOL)returnDrawer {
-    if (self.transitionCover) {
-        // Quick shake-back reuses the cover; cancel any removal
-        // scheduled for the previous direction so it cannot
-        // fade mid-rotation and expose the page underneath.
-        self.transitionCoverRemovalScheduled = NO;
-        self.transitionCoverRemoveAt =
-            [NSDate timeIntervalSinceReferenceDate] + 4.0;
-        self.transitionCover.transform = CGAffineTransformIdentity;
-        self.transitionCover.alpha = 1;
-        [window bringSubviewToFront:self.transitionCover];
-        [self layoutTransitionCoverInWindow:window];
-        return;
-    }
-    if (!image) return;
+- (UIImageView *)transitionLayerWithImage:(UIImage *)image
+                                     size:(CGSize)size
+                                   center:(CGPoint)center
+                                      tag:(NSInteger)tag {
+    UIImageView *layer = [[UIImageView alloc]
+        initWithFrame:CGRectMake(0, 0, size.width, size.height)];
+    layer.image = image;
+    // Exact visual size: scaleToFill is 1:1, never a zoom.
+    layer.contentMode = UIViewContentModeScaleToFill;
+    layer.clipsToBounds = YES;
+    layer.tag = tag;
+    layer.center = center;
+    return layer;
+}
+
+- (void)removeTransitionCoverNow {
+    [self.transitionCover removeFromSuperview];
+    self.transitionCover = nil;
+    self.transitionCoverRemoveAt = 0;
+    self.transitionCoverRemovalScheduled = NO;
+    self.returnDrawerPending = NO;
+    self.landscapeRevealPending = NO;
+}
+
+/// Build the cover in the CURRENT (pre-rotation) window
+/// coordinates and counter-rotate it alongside the rotation
+/// so it stays visually still. `drawerImage` (return only)
+/// is the portrait page, parked hidden until the push.
+- (void)showDrawerCoverInWindow:(UIWindow *)window
+                     stillImage:(UIImage *)stillImage
+                    drawerImage:(UIImage *)drawerImage
+                    targetSize:(CGSize)targetSize
+                   coordinator:(id)coordinator {
+    [self removeTransitionCoverNow];
+    if (!stillImage) return;
     UIView *cover = [[UIView alloc] initWithFrame:window.bounds];
-    cover.backgroundColor = [UIColor blackColor];
+    cover.backgroundColor = [UIColor clearColor];
     cover.userInteractionEnabled = NO;
-    cover.clipsToBounds = YES;
+    cover.clipsToBounds = NO;
     cover.autoresizingMask = UIViewAutoresizingFlexibleWidth |
         UIViewAutoresizingFlexibleHeight;
-    UIImageView *img = [[UIImageView alloc]
-        initWithFrame:cover.bounds];
-    img.image = image;
-    img.contentMode = UIViewContentModeScaleAspectFill;
-    img.clipsToBounds = YES;
-    img.tag = 1;
-    img.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-        UIViewAutoresizingFlexibleHeight;
-    UIImageView *out = nil;
-    if (outgoing) {
-        out = [[UIImageView alloc] initWithFrame:cover.bounds];
-        out.image = outgoing;
-        out.contentMode = UIViewContentModeScaleAspectFill;
-        out.clipsToBounds = YES;
-        out.tag = 2;
-        out.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-            UIViewAutoresizingFlexibleHeight;
-    }
-    if (out) [cover addSubview:out];
-    [cover addSubview:img];
-    if (returnDrawer) {
-        CGFloat drop = MAX(window.bounds.size.width,
-                           window.bounds.size.height);
-        img.transform = CGAffineTransformMakeTranslation(0, drop);
+    CGPoint center = CGPointMake(CGRectGetMidX(window.bounds),
+                                 CGRectGetMidY(window.bounds));
+    UIImageView *still = [self transitionLayerWithImage:stillImage
+        size:window.bounds.size center:center tag:2];
+    [cover addSubview:still];
+    if (drawerImage) {
+        // Portrait page at its exact portrait size (the
+        // target size), hidden until rotation settles.
+        UIImageView *drawer = [self transitionLayerWithImage:drawerImage
+            size:targetSize center:center tag:1];
+        drawer.hidden = YES;
+        [cover addSubview:drawer];
         self.returnDrawerPending = YES;
     }
     [window addSubview:cover];
     self.transitionCover = cover;
-    self.transitionCoverRemovalScheduled = NO;
-    [self layoutTransitionCoverInWindow:window];
     self.transitionCoverRemoveAt =
         [NSDate timeIntervalSinceReferenceDate] + 4.0;
-    YZLog(@"transition: cover shown");
+    CGPoint newCenter = CGPointMake(targetSize.width / 2.0,
+                                    targetSize.height / 2.0);
+    void (^applyCounterRotation)(CGAffineTransform) =
+        ^(CGAffineTransform target) {
+            still.center = newCenter;
+            still.transform = CGAffineTransformInvert(target);
+        };
+    if (coordinator) {
+        [coordinator animateAlongsideTransition:
+            ^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                applyCounterRotation(ctx.targetTransform);
+            } completion:nil];
+    } else {
+        // No coordinator: derive the quarter turn from the
+        // size swap; sign from the scene orientation.
+        UIInterfaceOrientation o =
+            window.windowScene.interfaceOrientation;
+        CGFloat angle = (o == UIInterfaceOrientationLandscapeLeft ||
+                         o == UIInterfaceOrientationPortraitUpsideDown)
+            ? -M_PI_2 : M_PI_2;
+        if (targetSize.width < targetSize.height) angle = -angle;
+        applyCounterRotation(CGAffineTransformMakeRotation(angle));
+    }
+    YZLog(@"transition: drawer cover shown drawer=%d",
+          drawerImage != nil);
 }
 
-- (void)showTransitionCoverInWindow:(UIWindow *)window
-                              image:(UIImage *)image {
-    [self showTransitionCoverInWindow:window image:image
-                        outgoingImage:nil returnDrawer:NO];
-}
-
-- (void)showTransitionCoverInWindow:(UIWindow *)window
-                       snapshotView:(UIView *)view {
-    // Whole window when going landscape (includes our bar);
-    // the caller passes the player view for portrait return.
-    UIView *src = view == self.playerVC.view && self.wasLandscape
-        ? view : window;
-    [self showTransitionCoverInWindow:window
-                                image:[self renderedImageOfView:src]];
-}
-
-/// Called from viewWillTransitionToSize: BEFORE the rotation
-/// animation runs. v1.5.27 only covered once tick saw landscape
-/// bounds, i.e. after the intermediate tab page had already
-/// been exposed through the whole rotation. Covering here
-/// means the frozen player page is what rotates, and the
-/// native page presents underneath it unseen.
-- (void)willTransitionToSize:(CGSize)size {
+- (void)willTransitionToSize:(CGSize)size
+                 coordinator:(id)coordinator {
     UIWindow *window = [self hostWindow];
     if (!window || size.width < 1 || size.height < 1) return;
     BOOL toLandscape = size.width > size.height;
     if (toLandscape == [self isLandscapeWindow:window]) return;
     if (toLandscape) {
-        // Shake-back before the return drawer ran: unpark the
-        // cover layers so the (perfect) landscape cover is the
-        // plain portrait snapshot again.
-        self.returnDrawerPending = NO;
-        self.transitionCover.transform = CGAffineTransformIdentity;
-        self.transitionCover.alpha = 1;
-        for (UIView *layer in self.transitionCover.subviews) {
-            layer.transform = CGAffineTransformIdentity;
-            layer.alpha = 1;
-        }
-        if ([self isPlayerOpen]) {
-            UIImage *img = [self renderedImageOfView:window];
-            if (img) self.portraitPlayerImage = img;
-            [self showTransitionCoverInWindow:window image:img];
-            self.landscapeRevealPending = YES;
-            YZLog(@"transition: pre-cover portrait->landscape");
-        }
+        if (![self isPlayerOpen]) return;
+        UIImage *img = [self renderedImageOfView:window];
+        if (!img) return;
+        self.portraitPlayerImage = img;
+        [self showDrawerCoverInWindow:window stillImage:img
+                          drawerImage:nil targetSize:size
+                          coordinator:coordinator];
+        self.landscapeRevealPending = YES;
+        YZLog(@"transition: pre-cover portrait->landscape");
     } else if (self.landscapePageIsPlayer ||
                self.landscapeSuspendedPlayer) {
-        self.landscapeRevealPending = NO;
-        // Cached in-window portrait render, NOT an off-window
-        // render of the dismissed player view: drawViewHierarchy
-        // on a view outside any window renders its material
-        // blur layer opaque black, so the whole cover was a
-        // black screen until it faded (v1.5.29 device video).
-        // No cache (native player opened inside landscape):
-        // freeze the landscape window as both layers; the
-        // portrait tick refreshes the drawer layer from the
-        // live restored page before the push (see tick).
         UIImage *outgoing = [self renderedImageOfView:window];
+        if (!outgoing) return;
+        // Cached in-window portrait render, NOT an off-window
+        // render (material blur comes out black, v1.5.29).
+        // Tick refreshes it from the live restored page.
         UIImage *img = self.portraitPlayerImage ?: outgoing;
-        [self showTransitionCoverInWindow:window image:img
-                            outgoingImage:outgoing
-                             returnDrawer:YES];
+        [self showDrawerCoverInWindow:window stillImage:outgoing
+                          drawerImage:img targetSize:size
+                          coordinator:coordinator];
         YZLog(@"transition: pre-cover landscape->portrait");
     }
 }
 
+/// To landscape: native page rendered underneath, portrait
+/// page slides down off it like dismissing the drawer.
+/// Slide direction is the portrait page's visual down,
+/// i.e. its local +y mapped through the counter-rotation.
 - (void)startLandscapeRevealInWindow:(UIWindow *)window {
     if (!self.landscapeRevealPending || !self.transitionCover)
         return;
     self.landscapeRevealPending = NO;
     UIView *cover = self.transitionCover;
-    // Native page is presenting underneath; give its own
-    // slide-up time to settle/render, then slide the portrait
-    // cover down off it like a dismiss. Whole-cover transform
-    // (not the image layer) so the native page, not the cover
-    // background, is what gets revealed.
-    self.transitionCoverRemovalScheduled = NO;
+    UIView *still = [cover viewWithTag:2];
+    if (!still) { [self removeTransitionCoverNow]; return; }
+    CGFloat drop = MAX(window.bounds.size.width,
+                       window.bounds.size.height) + 40;
+    CGPoint delta = CGPointApplyAffineTransform(
+        CGPointMake(0, drop), still.transform);
+    CGPoint end = CGPointMake(still.center.x + delta.x,
+                              still.center.y + delta.y);
     self.transitionCoverRemoveAt =
         [NSDate timeIntervalSinceReferenceDate] + 4.0;
-    CGFloat drop = window.bounds.size.height;
     YZLog(@"transition: landscape reveal slide-down");
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.55 delay:0.45
         options:UIViewAnimationOptionCurveEaseInOut
-        animations:^{
-            cover.transform =
-                CGAffineTransformMakeTranslation(0, drop);
-        } completion:^(BOOL finished) {
+        animations:^{ still.center = end; }
+        completion:^(BOOL finished) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf.transitionCover == cover) {
-                strongSelf.transitionCover = nil;
-                strongSelf.transitionCoverRemoveAt = 0;
+                [strongSelf removeTransitionCoverNow];
+            } else {
+                [cover removeFromSuperview];
             }
-            [cover removeFromSuperview];
         }];
 }
 
+/// Back to portrait: portrait page drawer-pushes up over
+/// the still landscape page, exactly like tapping the
+/// capsule; landscape layer released when the push ends.
 - (void)startReturnDrawerInWindow:(UIWindow *)window {
     if (!self.returnDrawerPending || !self.transitionCover)
         return;
     self.returnDrawerPending = NO;
-    UIView *img = [self.transitionCover viewWithTag:1];
-    UIView *out = [self.transitionCover viewWithTag:2];
-    [self layoutTransitionCoverInWindow:window];
+    UIView *cover = self.transitionCover;
+    UIView *drawer = [cover viewWithTag:1];
+    if (!drawer) { [self removeTransitionCoverNow]; return; }
+    CGPoint center = CGPointMake(CGRectGetMidX(window.bounds),
+                                 CGRectGetMidY(window.bounds));
+    drawer.bounds = CGRectMake(0, 0, window.bounds.size.width,
+                               window.bounds.size.height);
+    drawer.transform = CGAffineTransformIdentity;
+    drawer.center = CGPointMake(center.x,
+        center.y + window.bounds.size.height);
+    drawer.hidden = NO;
+    self.transitionCoverRemoveAt =
+        [NSDate timeIntervalSinceReferenceDate] + 4.0;
     YZLog(@"transition: return drawer push");
-    if (out) {
-        // Landscape page stays rendered underneath while the
-        // portrait drawer pushes up over it (slight center
-        // expansion only); released when the push completes.
-        [UIView animateWithDuration:0.55 delay:0
-            options:UIViewAnimationOptionCurveEaseOut
-            animations:^{
-                out.transform =
-                    CGAffineTransformMakeScale(1.08, 1.08);
-            } completion:nil];
-    }
-    if (img) {
-        [UIView animateWithDuration:0.55 delay:0
-            options:UIViewAnimationOptionCurveEaseOut
-            animations:^{
-                img.transform = CGAffineTransformIdentity;
-            } completion:^(BOOL finished) {
-                [out removeFromSuperview];
-                YZLog(@"transition: landscape layer released");
-            }];
-    } else {
-        [out removeFromSuperview];
-    }
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.55 delay:0
+        options:UIViewAnimationOptionCurveEaseOut
+        animations:^{ drawer.center = center; }
+        completion:^(BOOL finished) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            YZLog(@"transition: landscape layer released");
+            if (strongSelf.transitionCover == cover) {
+                [strongSelf removeTransitionCoverNow];
+            } else {
+                [cover removeFromSuperview];
+            }
+        }];
 }
 
 - (void)scheduleTransitionCoverRemovalAfter:(NSTimeInterval)delay {
-    // Once per cover: tick re-asserts this every pass while the
-    // destination is visible, and taking the earliest time
-    // (v1.5.25) faded the cover before the page underneath had
-    // settled -- the quick flash after portrait return.
-    if (!self.transitionCover ||
+    // Safety net only; the drawer animations remove the
+    // cover themselves. Never cut a pending drawer short.
+    if (!self.transitionCover || self.returnDrawerPending ||
+        self.landscapeRevealPending ||
         self.transitionCoverRemovalScheduled) return;
     self.transitionCoverRemovalScheduled = YES;
     self.transitionCoverRemoveAt =
@@ -1811,17 +1816,9 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.transitionCoverRemoveAt == 0 ||
         [NSDate timeIntervalSinceReferenceDate] <
             self.transitionCoverRemoveAt) return;
-    UIView *cover = self.transitionCover;
-    self.transitionCover = nil;
-    self.transitionCoverRemoveAt = 0;
-    YZLog(@"transition: cover fading out");
-    [UIView animateWithDuration:0.35 animations:^{
-        cover.alpha = 0;
-    } completion:^(BOOL finished) {
-        [cover removeFromSuperview];
-    }];
+    YZLog(@"transition: cover safety removal");
+    [self removeTransitionCoverNow];
 }
-
 - (void)tick {
     UIWindow *window = [self hostWindow];
     if (!window) return;
@@ -1853,11 +1850,12 @@ static NSUInteger YZMusicLibraryContext(void) {
         if ([self isPlayerOpen]) {
             self.landscapeSuspendedPlayer = YES;
             YZLog(@"landscape: suspending custom player + bar");
-            // Cover first: dismissing exposes the tab page while
-            // the native player slides up over it (v1.5.25).
-            [self showTransitionCoverInWindow:window
-                                 snapshotView:self.playerVC.view];
-            self.landscapeRevealPending = YES;
+            // Cover was built pre-rotation in
+            // willTransitionToSize; no fallback cover here --
+            // a snapshot taken after the bounds swap is the
+            // old zoomed scheme.
+            if (self.transitionCover)
+                self.landscapeRevealPending = YES;
             [self dismissPlayerAnimated:NO completion:nil];
             // Same page in landscape = native player page.
             // v1.5.22 only remembered the page and left the
@@ -1974,10 +1972,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             // flashed a frame; the frozen copy hides that, then
             // fades onto the identical live page (v1.5.25). A
             // cover left from a quick shake-back is kept as-is.
-            if (!self.transitionCover) {
-                [self showTransitionCoverInWindow:window
-                                     snapshotView:self.playerVC.view];
-            } else {
+            if (self.transitionCover) {
                 // Refresh the frozen cover from the live page
                 // just attached above: the cached image may be
                 // a track behind (song changed in landscape).
@@ -1995,7 +1990,6 @@ static NSUInteger YZMusicLibraryContext(void) {
                     [self.transitionCover viewWithTag:1];
                 if (fresh && imgView) imgView.image = fresh;
                 [window bringSubviewToFront:self.transitionCover];
-                [self layoutTransitionCoverInWindow:window];
             }
         } else if (self.transitionCover) {
             // Quick shake-back onto a tab page: cover already
@@ -2003,16 +1997,6 @@ static NSUInteger YZMusicLibraryContext(void) {
             [self scheduleTransitionCoverRemovalAfter:0.3];
         }
         if (self.portraitRestoreToPlayer) {
-            // No pre-cover (willTransition missed): build the
-            // drawer cover now from the live overlay render.
-            if (!self.returnDrawerPending &&
-                self.transitionCover &&
-                ![self.transitionCover viewWithTag:2]) {
-                UIView *img = [self.transitionCover viewWithTag:1];
-                img.transform = CGAffineTransformMakeTranslation(
-                    0, window.bounds.size.height);
-                self.returnDrawerPending = YES;
-            }
             [self startReturnDrawerInWindow:window];
         }
         self.portraitRestoreUntil =
@@ -4544,7 +4528,7 @@ static void YZWillTransition(id self_, SEL _cmd, CGSize size,
         UIViewController *vc = (UIViewController *)self_;
         if (vc == plugin.tabs || vc == plugin.playerVC ||
             vc == vc.view.window.rootViewController) {
-            [plugin willTransitionToSize:size];
+            [plugin willTransitionToSize:size coordinator:coordinator];
         }
     } @catch (NSException *e) {
         YZLog(@"YZWillTransition exception: %@", e);
