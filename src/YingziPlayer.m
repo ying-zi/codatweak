@@ -28,7 +28,24 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.6.4";
+static NSString *const kVersion = @"YingziPlayer v1.6.5";
+// v1.6.5 fixed player frame (user): the player page is one
+// overall frame; tapping star/comments/queue only swaps the
+// cover+lyrics region for panel content. Title row, the three
+// action buttons (same place, same style), progress and the
+// bottom bar never move or change. The v1.6.3/1.6.4 panel
+// copied the native landscape layout instead (72pt header with
+// the star moved top-right, comments/queue/lyrics utility row
+// above the bar), so the buttons jumped -- wrong shell. Panel
+// is now transparent over the page's own blurred backdrop and
+// confined above the title row; cover/lyrics hide while it is
+// open. Comments root cause: static Swift methods mangle with
+// a trailing Z (...YaKFZ); the exact names and shape suffixes
+// for songComments / AggregateSearch.request / playlistTracks
+// all lacked it, so none of them ever resolved. Fixed, plus
+// the same-song fallback now also runs on an empty direct
+// result and tries QQ after NetEase. Settings page shows the
+// version so the installed build is identifiable on device.
 // v1.6.4 panel functions actually wired (v1.6.3 form was right,
 // comments showed 评论不可用, queue/favorite half-dead). Native
 // landscape utility buttons toggle iPadPanel in NowPlayingView;
@@ -1026,6 +1043,7 @@ static BOOL YZSeekTo(double seconds) {
                          context:(NSUInteger)context
                       completion:(void (^)(BOOL, NSString *))completion;
 + (void)searchFirstTrackWithKeyword:(NSString *)keyword
+                                   provider:(NSString *)provider
                                    fnPointer:(NSUInteger)fnPointer
                                      context:(NSUInteger)context
                                   completion:(void (^)(NSDictionary *))completion;
@@ -1056,30 +1074,40 @@ static void YZResolveNative(void) {
     gSongCommentsSym = YZLookupSymbol(
         "_$s8CodaCore12MusicLibraryO12songComments2id4sort6offset"
         "6before5limitAA16SongCommentsPageVSi_AA15SongCommentSortO"
-        "SiSdSitYaKF");
+        "SiSdSitYaKFZ");
     if (!gSongCommentsSym) {
         gSongCommentsSym = YZLookupSymbolShapeLogged(
-            "_$s8CodaCore12MusicLibraryO", "12songComments", "YaKF",
+            "_$s8CodaCore12MusicLibraryO", "12songComments", "YaKFZ",
             "songComments");
     }
     if (!gSongCommentsSym) {
         NSString *foundName = nil;
         gSongCommentsSym = YZLookupSymbolAny(
-            "songComments", "YaKF", "MusicLibraryO",
+            "songComments", "YaKFZ", "MusicLibraryO",
             "songComments", &foundName);
         // PlatformCatalogStore.comments is an instance method:
         // context must be the shared instance, not a metatype.
         gSongCommentsViaCatalog =
             [foundName containsString:@"PlatformCatalogStore"];
     }
+    if (!gSongCommentsSym) {
+        // PlatformCatalogStore.comments is an instance method
+        // (no trailing Z); context = shared instance below.
+        NSString *foundName = nil;
+        gSongCommentsSym = YZLookupSymbolAny(
+            "comments", "YaKF", "PlatformCatalogStore",
+            "songComments", &foundName);
+        gSongCommentsViaCatalog =
+            [foundName containsString:@"PlatformCatalogStore"];
+    }
     gCatalogShared = YZLookupSymbol(
         "_$s8CodaCore20PlatformCatalogStoreC6sharedACvpZ");
     gAggregateRequestSym = YZLookupSymbolShapeLogged(
-        "_$s8CodaCore15AggregateSearchC", "7request", "YaKF",
+        "_$s8CodaCore15AggregateSearchC", "7request", "YaKFZ",
         "aggregateRequest");
     if (!gAggregateRequestSym) {
         gAggregateRequestSym = YZLookupSymbolAny(
-            "AggregateSearch", "YaKF", "7request",
+            "AggregateSearch", "YaKFZ", "7request",
             "aggregateRequest", NULL);
     }
     gAggregateSearchMetadata = YZLookupSymbol(
@@ -1089,10 +1117,10 @@ static void YZResolveNative(void) {
         "removeUpcoming");
     gPlaylistTracksSym = YZLookupSymbol(
         "_$s8CodaCore12MusicLibraryO14playlistTracks2op10playlistID"
-        "8trackIDsySS_SiSaySiGtYaKF");
+        "8trackIDsySS_SiSaySiGtYaKFZ");
     if (!gPlaylistTracksSym) {
         gPlaylistTracksSym = YZLookupSymbolShapeLogged(
-            "_$s8CodaCore12MusicLibraryO", "14playlistTracks", "YaKF",
+            "_$s8CodaCore12MusicLibraryO", "14playlistTracks", "YaKFZ",
             "playlistTracks");
     }
     gJumpUpcoming = YZLookupSymbol(
@@ -1187,6 +1215,13 @@ static NSUInteger YZAggregateSearchContext(void) {
         forControlEvents:UIControlEventValueChanged];
     toggle.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:toggle];
+    UILabel *version = [[UILabel alloc] init];
+    version.text = kVersion;
+    version.font = [UIFont systemFontOfSize:13];
+    version.textColor = [UIColor secondaryLabelColor];
+    version.textAlignment = NSTextAlignmentCenter;
+    version.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:version];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [card.topAnchor constraintEqualToAnchor:safe.topAnchor
@@ -1202,6 +1237,12 @@ static NSUInteger YZAggregateSearchContext(void) {
         [toggle.trailingAnchor constraintEqualToAnchor:card.trailingAnchor
             constant:-16],
         [toggle.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+        [version.topAnchor constraintEqualToAnchor:card.bottomAnchor
+            constant:16],
+        [version.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor
+            constant:16],
+        [version.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor
+            constant:-16],
     ]];
 }
 - (void)autoplayToggled:(UISwitch *)toggle {
@@ -5759,10 +5800,12 @@ static NSUInteger YZAggregateSearchContext(void) {
     // faded bottom runs behind the top lyric rows.
     CGFloat coverHeight = MAX(300, titleRowY - 150);
     YZLayoutImmersiveCover(cover, width, coverHeight, safeTop);
-    cover.hidden = fullLyrics;
+    // Panel open: only the cover+lyrics region is swapped for
+    // panel content; title/buttons/progress/bar stay put.
+    cover.hidden = fullLyrics || self.panelMode != 0;
     UIImageView *topExt = [root viewWithTag:8003];
     YZLayoutTopExtension(topExt, width, safeTop, coverImage);
-    if (fullLyrics) topExt.hidden = YES;
+    if (fullLyrics || self.panelMode != 0) topExt.hidden = YES;
     if (coverImage && cover.image != coverImage) {
         if (cover.image == nil) {
             // Filling a skeleton: crossfade in place, same
@@ -5781,15 +5824,17 @@ static NSUInteger YZAggregateSearchContext(void) {
         [[UIColor whiteColor] colorWithAlphaComponent:0.12];
     UIImageView *coverNote = [root viewWithTag:8011];
     coverNote.frame = cover.frame;
-    coverNote.hidden = fullLyrics || cover.image != nil;
-    YZSetSkeletonPulse(cover, !fullLyrics && cover.image == nil);
+    coverNote.hidden = fullLyrics || self.panelMode != 0 ||
+        cover.image != nil;
+    YZSetSkeletonPulse(cover, !fullLyrics && !self.panelMode &&
+        cover.image == nil);
     YZSetSkeletonPulse(coverNote, !coverNote.hidden);
 
     UIView *lyricArea = [root viewWithTag:8020];
     CGFloat lyricTop = coverHeight - 70;
     lyricArea.frame = CGRectMake(0, lyricTop, width,
                                  MAX(0, titleRowY - lyricTop - 8));
-    lyricArea.hidden = fullLyrics;
+    lyricArea.hidden = fullLyrics || self.panelMode != 0;
     NSArray<NSString *> *lines = [self previewLines];
     CGFloat labelHeight = lyricArea.bounds.size.height / 4.0;
     UIView *lyricRows = [lyricArea viewWithTag:8029];
@@ -5995,16 +6040,15 @@ static NSUInteger YZAggregateSearchContext(void) {
     button.tintColor = [UIColor whiteColor];
 }
 
-// Native panel switching (NowPlayingView): one content page at a
-// time under the small-cover header, utility bar only at bottom,
-// 0.24s crossfade. Panel lives in the player root OUTSIDE the
-// swipe page container (7999) so track-swipe transforms and the
-// page-copy bar never move it; bottom window bar stays on top.
+// Panel switching inside the fixed player frame: only the
+// cover+lyrics region swaps, 0.24s fade. Panel lives in the
+// player root OUTSIDE the swipe page container (7999) so
+// track-swipe transforms never move it; title row, action
+// buttons, progress and bottom bar stay exactly as they are.
 
 - (void)handleFavoriteTap { [self togglePanel:1]; }
 - (void)handleCommentsTap { [self togglePanel:2]; }
 - (void)handleQueueTap { [self togglePanel:3]; }
-- (void)handlePanelLyricsTap { [self togglePanel:0]; }
 - (void)handlePanelCloseTap { [self togglePanel:0]; }
 
 - (void)togglePanel:(NSInteger)mode {
@@ -6035,62 +6079,20 @@ static NSUInteger YZAggregateSearchContext(void) {
     [self refreshPlayer];
 }
 
+// Fixed-frame panel (v1.6.5, user scheme): the player page is
+// one overall frame. The panel is transparent, lives only in
+// the cover+lyrics region above the title row, and borrows the
+// page's own blurred backdrop. Title row, star/comments/queue
+// buttons (same place, same style), progress and bottom bar
+// are never touched; tapping the same button again returns to
+// cover+lyrics. No mini header, no utility row.
 - (UIView *)ensurePanel {
     if (self.panelView) return self.panelView;
     UIView *root = self.playerVC.view;
     UIView *panel = [[UIView alloc] initWithFrame:root.bounds];
     panel.tag = 8200;
     panel.hidden = YES;
-    panel.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-        UIViewAutoresizingFlexibleHeight;
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc]
-        initWithEffect:[UIBlurEffect effectWithStyle:
-            UIBlurEffectStyleSystemUltraThinMaterialDark]];
-    blur.tag = 8201;
-    blur.userInteractionEnabled = NO;
-    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-        UIViewAutoresizingFlexibleHeight;
-    [panel addSubview:blur];
-    UIView *shade = [[UIView alloc] init];
-    shade.tag = 8202;
-    shade.backgroundColor = [[UIColor blackColor]
-        colorWithAlphaComponent:0.30];
-    shade.userInteractionEnabled = NO;
-    shade.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-        UIViewAutoresizingFlexibleHeight;
-    [panel addSubview:shade];
-    // Header: 72pt small cover + title/artist + star (native
-    // singleColumnTrackHeader), star toggles the favorite panel.
-    UIImageView *cover = [[UIImageView alloc] init];
-    cover.tag = 8210;
-    cover.contentMode = UIViewContentModeScaleAspectFill;
-    cover.clipsToBounds = YES;
-    cover.layer.cornerRadius = 12;
-    cover.layer.cornerCurve = kCACornerCurveContinuous;
-    cover.backgroundColor = [[UIColor whiteColor]
-        colorWithAlphaComponent:0.12];
-    [panel addSubview:cover];
-    UILabel *title = [[UILabel alloc] init];
-    title.tag = 8211;
-    title.textColor = [UIColor whiteColor];
-    title.font = [UIFont systemFontOfSize:20
-        weight:UIFontWeightSemibold];
-    title.numberOfLines = 1;
-    title.lineBreakMode = NSLineBreakByTruncatingTail;
-    [panel addSubview:title];
-    UILabel *artist = [[UILabel alloc] init];
-    artist.tag = 8212;
-    artist.textColor = [[UIColor whiteColor]
-        colorWithAlphaComponent:0.62];
-    artist.font = [UIFont systemFontOfSize:17];
-    artist.numberOfLines = 1;
-    artist.lineBreakMode = NSLineBreakByTruncatingTail;
-    [panel addSubview:artist];
-    UIButton *star = [UIButton buttonWithType:UIButtonTypeSystem];
-    star.tag = 8213;
-    [star addTarget:self action:@selector(handleFavoriteTap)
-        forControlEvents:UIControlEventTouchUpInside];
-    [panel addSubview:star];
+    panel.backgroundColor = [UIColor clearColor];
     UILabel *panelTitle = [[UILabel alloc] init];
     panelTitle.tag = 8220;
     panelTitle.textColor = [UIColor whiteColor];
@@ -6115,7 +6117,7 @@ static NSUInteger YZAggregateSearchContext(void) {
     close.tag = 8223;
     UIImageSymbolConfiguration *closeCfg =
         [UIImageSymbolConfiguration configurationWithPointSize:16
-            weight:UIImageSymbolWeightSemibold];
+            weight:UIFontWeightSemibold];
     [close setImage:[[UIImage systemImageNamed:@"xmark"]
         imageByApplyingSymbolConfiguration:closeCfg]
         forState:UIControlStateNormal];
@@ -6147,27 +6149,6 @@ static NSUInteger YZAggregateSearchContext(void) {
     scroll.showsVerticalScrollIndicator = NO;
     scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
     [panel addSubview:scroll];
-    // Utility row (native portraitUtilityBar right side):
-    // comments / queue / lyrics, selected = white glyph on
-    // white 0.16 rounded rect, unselected white 0.65.
-    NSArray<NSString *> *icons =
-        @[@"text.bubble", @"list.bullet", @"quote.bubble"];
-    SEL sels[3] = {@selector(handleCommentsTap),
-        @selector(handleQueueTap), @selector(handlePanelLyricsTap)};
-    for (NSUInteger i = 0; i < 3; i++) {
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.tag = 8240 + (NSInteger)i;
-        UIImageSymbolConfiguration *cfg =
-            [UIImageSymbolConfiguration configurationWithPointSize:20
-                weight:UIImageSymbolWeightMedium];
-        [b setImage:[[UIImage systemImageNamed:icons[i]]
-            imageByApplyingSymbolConfiguration:cfg]
-            forState:UIControlStateNormal];
-        b.layer.cornerRadius = 10;
-        [b addTarget:self action:sels[i]
-            forControlEvents:UIControlEventTouchUpInside];
-        [panel addSubview:b];
-    }
     [root addSubview:panel];
     self.panelView = panel;
     return panel;
@@ -6187,44 +6168,17 @@ static NSUInteger YZAggregateSearchContext(void) {
         self.panelTrackID = trackID;
         [self buildPanelContent];
     }
-    panel.frame = root.bounds;
-    [panel viewWithTag:8201].frame = panel.bounds;
-    [panel viewWithTag:8202].frame = panel.bounds;
     CGFloat safeTop = root.safeAreaInsets.top;
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
     CGFloat inset = 24;
+    // Same geometry refreshPlayer uses for the fixed frame:
+    // panel ends where the title row begins, never over it.
     CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) -
         width * 0.15;
-    CGFloat headerY = safeTop + 34;
-    UIImageView *cover = [panel viewWithTag:8210];
-    cover.frame = CGRectMake(inset, headerY, 72, 72);
-    UIImage *coverImage =
-        ((UIImageView *)[root viewWithTag:8010]).image;
-    if (coverImage && cover.image != coverImage)
-        cover.image = coverImage;
-    [panel viewWithTag:8211].frame = CGRectMake(
-        inset + 84, headerY + 12, width - inset * 2 - 84 - 50, 26);
-    ((UILabel *)[panel viewWithTag:8211]).text = self.songTitle;
-    [panel viewWithTag:8212].frame = CGRectMake(
-        inset + 84, headerY + 40, width - inset * 2 - 84 - 50, 22);
-    ((UILabel *)[panel viewWithTag:8212]).text = self.songArtist;
-    UIButton *star = [panel viewWithTag:8213];
-    star.frame = CGRectMake(width - inset - 44, headerY + 14, 44, 44);
-    BOOL liked = self.panelMode == 1 || self.likedOptimistic;
-    UIImageSymbolConfiguration *starCfg =
-        [UIImageSymbolConfiguration configurationWithPointSize:22
-            weight:UIImageSymbolWeightRegular];
-    [star setImage:[[UIImage systemImageNamed:
-        liked ? @"star.fill" : @"star"]
-        imageByApplyingSymbolConfiguration:starCfg]
-        forState:UIControlStateNormal];
-    star.tintColor = [UIColor whiteColor];
-    star.backgroundColor = self.panelMode == 1
-        ? [[UIColor whiteColor] colorWithAlphaComponent:0.16]
-        : [UIColor clearColor];
-    star.layer.cornerRadius = 10;
-    CGFloat titleY = headerY + 72 + 18;
+    CGFloat titleRowY = barTop - 18 - 62;
+    panel.frame = CGRectMake(0, 0, width, titleRowY);
+    CGFloat titleY = safeTop + 56;
     UILabel *panelTitle = [panel viewWithTag:8220];
     panelTitle.frame = CGRectMake(inset, titleY, 180, 28);
     panelTitle.text = self.panelMode == 1 ? @"收藏到歌单"
@@ -6248,25 +6202,13 @@ static NSUInteger YZAggregateSearchContext(void) {
         scrollTop += 56;
     }
     if (self.panelMode == 3) scrollTop = titleY + 52;
-    CGFloat utilityY = barTop - 56;
     UIScrollView *scroll = [panel viewWithTag:8230];
     scroll.frame = CGRectMake(0, scrollTop, width,
-                              MAX(0, utilityY - scrollTop - 8));
-    for (NSUInteger i = 0; i < 3; i++) {
-        UIButton *b = [panel viewWithTag:8240 + (NSInteger)i];
-        b.frame = CGRectMake(width - inset - 44 * 3 - 8 * 2 +
-                             (44 + 8) * i, utilityY, 44, 44);
-        BOOL selected = (i == 0 && self.panelMode == 2) ||
-                        (i == 1 && self.panelMode == 3);
-        b.tintColor = [[UIColor whiteColor]
-            colorWithAlphaComponent:selected ? 1 : 0.65];
-        b.backgroundColor = selected
-            ? [[UIColor whiteColor] colorWithAlphaComponent:0.16]
-            : [UIColor clearColor];
-    }
+                              MAX(0, titleRowY - scrollTop - 8));
     [root bringSubviewToFront:panel];
+    // Magnifier keeps its fixed corner above the panel region.
     UIView *searchButton = [root viewWithTag:8095];
-    searchButton.hidden = YES;
+    if (searchButton) [root bringSubviewToFront:searchButton];
 }
 
 - (void)panelLoadImage:(NSString *)url into:(UIImageView *)view {
@@ -6527,10 +6469,10 @@ static NSUInteger YZAggregateSearchContext(void) {
 
 /// Native chain: SongCommentsStore(track:) reads the track's own
 /// platform first; when that platform has no comments (plugin
-/// track, unsupported), SongCommentSources locates the same song
-/// on a comment-capable platform. Mirror it: direct call, then
-/// NetEase same-song search (AggregateSearch.request) and read
-/// comments by that ID.
+/// track, unsupported -- or an empty page), SongCommentSources
+/// locates the same song on a comment-capable platform. Mirror
+/// it: direct call, then same-song search (AggregateSearch.
+/// request) on NetEase, then QQ, reading comments by that ID.
 - (void)loadCommentsTrackID:(NSInteger)trackID
                      scroll:(UIScrollView *)scroll
                  panelTrack:(NSInteger)panelTrack
@@ -6548,34 +6490,59 @@ static NSUInteger YZAggregateSearchContext(void) {
             self.panelTrackID != panelTrack) return;
         UIScrollView *scroll = weakScroll;
         if (!scroll) return;
-        if (error && allowFallback && gAggregateRequestSym) {
-            NSString *keyword = [NSString stringWithFormat:@"%@ %@",
-                self.songTitle ?: @"", self.songArtist ?: @""];
-            YZLog(@"comments fallback search keyword=%@", keyword);
-            [YZBridge searchFirstTrackWithKeyword:keyword
-                fnPointer:(NSUInteger)gAggregateRequestSym
-                context:YZAggregateSearchContext()
-                completion:^(NSDictionary *hit) {
-                NSInteger foundID = [hit[@"id"] integerValue];
-                YZLog(@"comments fallback hit id=%ld name=%@ error=%@",
-                      (long)foundID, hit[@"name"], hit[@"error"]);
-                if (self.panelMode != 2 ||
-                    self.panelTrackID != panelTrack) return;
-                UIScrollView *scroll2 = weakScroll;
-                if (!scroll2) return;
-                if (foundID != 0 && foundID != trackID) {
-                    [self loadCommentsTrackID:foundID scroll:scroll2
-                                   panelTrack:panelTrack
-                                allowFallback:NO];
-                } else {
-                    [self renderCommentsRows:@[] error:error
-                                      scroll:scroll2 width:width];
-                }
-            }];
+        if ((error || rows.count == 0) && allowFallback &&
+            gAggregateRequestSym) {
+            [self searchCommentsFallbackProviders:@[@"netease", @"qq"]
+                index:0 trackID:trackID panelTrack:panelTrack
+                scroll:scroll width:width error:error];
             return;
         }
         [self renderCommentsRows:rows error:error
                           scroll:scroll width:width];
+    }];
+}
+
+- (void)searchCommentsFallbackProviders:(NSArray<NSString *> *)providers
+                                  index:(NSUInteger)index
+                                trackID:(NSInteger)trackID
+                             panelTrack:(NSInteger)panelTrack
+                                 scroll:(UIScrollView *)scroll
+                                  width:(CGFloat)width
+                                  error:(NSString *)error {
+    if (index >= providers.count) {
+        [self renderCommentsRows:@[] error:error
+                          scroll:scroll width:width];
+        return;
+    }
+    NSString *provider = providers[index];
+    NSString *keyword = [NSString stringWithFormat:@"%@ %@",
+        self.songTitle ?: @"", self.songArtist ?: @""];
+    YZLog(@"comments fallback search provider=%@ keyword=%@",
+          provider, keyword);
+    __weak UIScrollView *weakScroll = scroll;
+    [YZBridge searchFirstTrackWithKeyword:keyword
+        provider:provider
+        fnPointer:(NSUInteger)gAggregateRequestSym
+        context:YZAggregateSearchContext()
+        completion:^(NSDictionary *hit) {
+        NSInteger foundID = [hit[@"id"] integerValue];
+        YZLog(@"comments fallback hit provider=%@ id=%ld name=%@ "
+              @"error=%@", provider, (long)foundID, hit[@"name"],
+              hit[@"error"]);
+        if (self.panelMode != 2 ||
+            self.panelTrackID != panelTrack) return;
+        UIScrollView *scroll2 = weakScroll;
+        if (!scroll2) return;
+        if (foundID != 0 && foundID != trackID) {
+            [self loadCommentsTrackID:foundID scroll:scroll2
+                           panelTrack:panelTrack
+                        allowFallback:NO];
+        } else {
+            [self searchCommentsFallbackProviders:providers
+                index:index + 1 trackID:trackID
+                panelTrack:panelTrack scroll:scroll2
+                width:width error:error];
+        }
     }];
 }
 
