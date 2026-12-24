@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.59";
+static NSString *const kVersion = @"YingziPlayer v1.5.60";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -1949,7 +1949,7 @@ static NSUInteger YZMusicLibraryContext(void) {
                 s.manualDeadline = 0;
                 s.manualIgnoreGeometryUntil =
                     [NSDate timeIntervalSinceReferenceDate] + 0.5;
-                [s ensurePortraitPinForSeconds:0.7];
+                [s shortenPortraitPinToSeconds:0.7];
                 [s clearManualArtifacts];
                 [s resetPlayerViewForReuse];
                 YZLog(@"manual landscape: recovered to custom player");
@@ -2079,6 +2079,33 @@ static NSUInteger YZMusicLibraryContext(void) {
     });
 }
 
+/// Shorten an existing pin (recovery landed portrait): the
+/// exit path pins 4s to cover the crossfade, but leaving
+/// that full window up after recovery swallowed the user's
+/// next intentional shake (ensure* only extends, never
+/// shortens). Anti-autorotate cover only needs to outlast
+/// the host's late second detection (~0.5s).
+- (void)shortenPortraitPinToSeconds:(NSTimeInterval)seconds {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval until = now + seconds;
+    if (self.portraitPinUntil <= until) return;
+    self.portraitPinUntil = until;
+    gPortraitPinUntil = until;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)((seconds + 0.05) * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || s.portraitPinUntil != until) return;
+        if (s.manualLandscape || s.manualEntering ||
+            s.manualExiting || s.nativeReturnActive) return;
+        s.portraitPinUntil = 0;
+        gPortraitPinUntil = 0;
+        [s refreshSupportedOrientations];
+        YZLog(@"native return: portrait pin released (shortened)");
+    });
+}
+
 /// Keep the portrait pin up for at least `seconds` more,
 /// without log/timer spam when it already covers that long.
 /// Manual landscape needs the pin for its WHOLE duration
@@ -2191,16 +2218,31 @@ static NSUInteger YZMusicLibraryContext(void) {
         }
         return YES;
     }
-    if (wantsLandscape && now < self.portraitPinUntil) {
-        [self refreshSupportedOrientations];
-        YZLog(@"native return: landscape geometry swallowed "
-              @"under portrait pin");
-        return YES;
-    }
+    // Manual-landscape exit MUST come before the pin swallow
+    // below: the interface never rotated, so the host shake
+    // controller asks for landscape again on the shake back,
+    // and the pin is renewed for the whole manual round trip
+    // (v1.5.57) -- pin-first ordering swallowed every shake
+    // back and the first entry could never be exited
+    // (v1.5.59 feedback). Any geometry request while manual
+    // landscape is settled is the shake back, whatever mask.
     if (self.manualLandscape) {
         if (now - self.manualEnteredAt < 0.7) return YES;
         [self ensurePortraitPinForSeconds:3.0];
         [self exitManualLandscape];
+        return YES;
+    }
+    // Pin swallow only guards non-player pages (late host
+    // re-request after a native return). With the custom
+    // player open and the ignore window expired, a landscape
+    // request is the user's next intentional shake: let it
+    // enter manual landscape (which re-pins anyway) instead
+    // of eating it for the rest of the pin window.
+    if (wantsLandscape && now < self.portraitPinUntil &&
+        ![self isPlayerOpen] && ![self restoreOverlayPresent]) {
+        [self refreshSupportedOrientations];
+        YZLog(@"native return: landscape geometry swallowed "
+              @"under portrait pin");
         return YES;
     }
     if (self.portraitRestoreUntil > now &&
