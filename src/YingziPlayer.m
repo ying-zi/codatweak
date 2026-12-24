@@ -2668,13 +2668,13 @@ static NSUInteger YZMusicLibraryContext(void) {
     // any position, releasing seeks. One long-press recognizer
     // covers hold + drag + release; allowableMovement is
     // unbounded so the drag is not cancelled mid-scrub.
-    UILongPressGestureRecognizer *scrub =
+    UILongPressGestureRecognizer *scrubGesture =
         [[UILongPressGestureRecognizer alloc]
             initWithTarget:self
                     action:@selector(handleProgressGesture:)];
-    scrub.minimumPressDuration = 0.18;
-    scrub.allowableMovement = CGFLOAT_MAX;
-    [track addGestureRecognizer:scrub];
+    scrubGesture.minimumPressDuration = 0.18;
+    scrubGesture.allowableMovement = CGFLOAT_MAX;
+    [track addGestureRecognizer:scrubGesture];
 
     // Favorite / comments / queue, right of the title row.
     NSArray<NSString *> *actionIcons =
