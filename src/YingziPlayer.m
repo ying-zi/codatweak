@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.92";
+static NSString *const kVersion = @"YingziPlayer v1.5.93";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -170,6 +170,29 @@ static NSString *const kVersion = @"YingziPlayer v1.5.92";
 // Restore now checks/dismisses foreign VCs on both roots
 // and keeps retrying until the player is formally open
 // (hard deadline), never dropping to a tab page silently.
+// v1.5.93 (user recording 9c): native-landscape return
+// landed clean, then ~1.1s later the whole screen did one
+// black-corner rotation and came back. That is the host
+// releasing its portrait pin: ShakeOrientationController
+// .deviceOrientationDidChange releases forcedMask once the
+// 1.2s shake cooldown has passed and the reported device
+// orientation differs from the shake moment, widening the
+// supported mask to allButUpsideDown; system autorotation
+// then turns the interface toward however the hand is
+// still tilted, and back as it settles. No geometry
+// request is sent, so the intercept never sees it. Fix:
+// a portrait hold for 3s after the native-return landing
+// -- while the custom player/restore overlay is up and the
+// window is portrait, UIViewController
+// supportedInterfaceOrientations reports portrait only, so
+// the released pin cannot autorotate the player page. A
+// genuine shake in the window still goes through the
+// geometry intercept into manual landscape (interface
+// stays portrait there by design); leaving to a tab page
+// ends the hold condition immediately. This is the v1.5.52
+// portrait hold reintroduced on the VC mask, not the
+// app-delegate override deleted in v1.5.89 (never
+// consulted: the presented player VC is what UIKit asks).
 static void (*gOrigRequestGeometry)(id, SEL, id, id);
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
@@ -1243,6 +1266,9 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) CGFloat portraitSafeTop;
 @property (nonatomic, assign) CGFloat nativeReturnSafeTop;
 @property (nonatomic, assign) NSTimeInterval lastPortraitReassertAt;
+// Portrait hold after a native-landscape return landing
+// (v1.5.93): blocks the host pin-release autorotation.
+@property (nonatomic, assign) NSTimeInterval portraitHoldUntil;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1277,6 +1303,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)install;
 - (void)tick;
 - (void)willTransitionToSize:(CGSize)size coordinator:(id)coordinator;
+- (BOOL)portraitHoldActive;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
 - (void)updateCapsuleRing;
 - (void)layoutCapsuleInfo;
@@ -2695,6 +2722,29 @@ static NSUInteger YZMusicLibraryContext(void) {
     [self tick];
 }
 
+- (BOOL)portraitHoldActive {
+    if ([NSDate timeIntervalSinceReferenceDate] >=
+            self.portraitHoldUntil)
+        return NO;
+    UIWindow *window = [self hostWindow];
+    if (!window || [self isLandscapeWindow:window]) return NO;
+    return [self isPlayerOpen] ||
+        [self restoreOverlayPresent] ||
+        self.portraitRestoreUntil > 0;
+}
+
+- (void)refreshSupportedOrientations {
+    if (![UIViewController instancesRespondToSelector:
+            @selector(setNeedsUpdateOfSupportedInterfaceOrientations)])
+        return;
+    UIWindow *window = [self hostWindow];
+    [self.playerVC
+        setNeedsUpdateOfSupportedInterfaceOrientations];
+    [self.tabs setNeedsUpdateOfSupportedInterfaceOrientations];
+    [window.rootViewController
+        setNeedsUpdateOfSupportedInterfaceOrientations];
+}
+
 - (void)willTransitionToSize:(CGSize)size
                  coordinator:(id)coordinator {
     UIWindow *window = [self hostWindow];
@@ -2705,6 +2755,30 @@ static NSUInteger YZMusicLibraryContext(void) {
         // Player route never rotates the interface (manual
         // landscape intercepts the shake); tab route is the
         // host's own rotation. No cover either way.
+        if ([self portraitHoldActive]) {
+            // Autorotation leaked past the portrait mask
+            // during the hold: ask straight back to
+            // portrait through the original function so the
+            // black-corner turn reverses immediately instead
+            // of completing under the player page.
+            YZLog(@"native return: leaked autorotation "
+                  @"during portrait hold, re-asking portrait");
+            Class prefsClass = NSClassFromString(
+                @"UIWindowSceneGeometryPreferencesIOS");
+            UIWindowScene *scene = window.windowScene;
+            if (scene && prefsClass && gOrigRequestGeometry) {
+                id prefs = [[prefsClass alloc]
+                    initWithInterfaceOrientations:
+                        UIInterfaceOrientationMaskPortrait];
+                gOrigRequestGeometry(scene,
+                    @selector(requestGeometryUpdateWithPreferences:
+                              errorHandler:),
+                    prefs, ^(NSError *error) {
+                        YZLog(@"native return: hold portrait "
+                              @"re-ask error %@", error);
+                    });
+            }
+        }
         return;
     } else if (self.nativeReturnActive &&
                !self.nativeReturnRotationStarted) {
@@ -3127,7 +3201,29 @@ static NSUInteger YZMusicLibraryContext(void) {
             self.nativeBarUnderContainer = NO;
             self.manualIgnoreGeometryUntil =
                 [NSDate timeIntervalSinceReferenceDate] + 0.25;
-            YZLog(@"native return: landed portrait");
+            // Portrait hold (v1.5.93): the host releases its
+            // portrait pin once its 1.2s shake cooldown has
+            // passed and the device orientation report
+            // changes; without this the released mask lets
+            // autorotation black-corner the settled page
+            // ~1s after landing (recording 9c). Refresh the
+            // supported-orientations query on the VCs UIKit
+            // asks (presented player, tabs, root -- not the
+            // whole tree, whose refresh flashed the bar).
+            self.portraitHoldUntil =
+                [NSDate timeIntervalSinceReferenceDate] + 3.0;
+            [self refreshSupportedOrientations];
+            __weak typeof(self) weakHold = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(3.1 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                __strong typeof(weakHold) hs = weakHold;
+                if (hs && [NSDate timeIntervalSinceReferenceDate] >=
+                        hs.portraitHoldUntil)
+                    [hs refreshSupportedOrientations];
+            });
+            YZLog(@"native return: landed portrait, "
+                  @"portrait hold 3s");
         }
         id svc = YZPlayerService();
         BOOL nativeShown = svc &&
@@ -6121,6 +6217,15 @@ static void YZRequestGeometry(id self_, SEL _cmd, id prefs,
                                        errorHandler);
 }
 
+static NSUInteger (*gOrigSupportedOrientations)(id, SEL);
+static NSUInteger YZSupportedOrientations(id self_, SEL _cmd) {
+    @try {
+        if ([[YZPlugin shared] portraitHoldActive])
+            return UIInterfaceOrientationMaskPortrait;
+    } @catch (NSException *e) {}
+    return gOrigSupportedOrientations(self_, _cmd);
+}
+
 #pragma mark - Entry
 
 
@@ -6169,5 +6274,17 @@ static void YZInit(void) {
             @selector(requestGeometryUpdateWithPreferences:
                       errorHandler:),
             (IMP)YZRequestGeometry);
+    // Portrait hold (v1.5.93): UIViewController defines
+    // supportedInterfaceOrientations; replacing its IMP
+    // covers every subclass that does not override it --
+    // including our plain presented player VC, which is
+    // the VC UIKit asks while the player page is up.
+    // Outside the hold the original answer passes through
+    // untouched, so tab-page host rotation is unaffected.
+    gOrigSupportedOrientations =
+        (NSUInteger (*)(id, SEL))YZInstallOverride(
+            [UIViewController class],
+            @selector(supportedInterfaceOrientations),
+            (IMP)YZSupportedOrientations);
     [[YZPlugin shared] install];
 }
