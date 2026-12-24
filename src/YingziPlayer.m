@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.82";
+static NSString *const kVersion = @"YingziPlayer v1.5.83";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -47,6 +47,14 @@ static NSString *const kVersion = @"YingziPlayer v1.5.82";
 //    stuck on repeated shakes, native-landscape route only).
 //    The hold survives manual round trips and is released
 //    only when a tab-page shake passes to the host.
+// v1.5.83 (user scheme): the custom player page carries its
+// own solidified copy of the three buttons at its bottom,
+// pixel-identical and exactly under the window-level bar.
+// The window bar still flashes one frame on the landscape->
+// portrait landing (presentation container covers it), but
+// the in-page copy shows through that frame unchanged, so
+// the eye sees no flash. Only the player page needs this:
+// other pages revert to the host native landscape bar.
 static NSUInteger gSupportedOverrideMask;
 static void YZEnsureSupportedOverrideInstalled(void);
 static void YZSetSupportedOverride(NSUInteger mask);
@@ -974,6 +982,19 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) CGFloat capsuleTargetWidth;
 @property (nonatomic, assign) BOOL capsuleAnimating;
 @property (nonatomic, strong) UIViewController *playerVC;
+// In-page solidified copy of the three buttons (v1.5.83):
+// lives at the custom player page's bottom, exactly under
+// the window bar, same geometry/icon. Hidden while the
+// player slides in/out so it never doubles the window bar
+// mid-animation; shown once settled and throughout the
+// landscape-return overlay, which is when the window bar
+// flashes.
+@property (nonatomic, strong) UIView *playerBar;
+@property (nonatomic, strong) UIButton *playerLeftButton;
+@property (nonatomic, strong) UIButton *playerRightButton;
+@property (nonatomic, strong) UIView *playerCapsule;
+@property (nonatomic, strong) UIButton *playerCapsulePlay;
+@property (nonatomic, copy) NSString *playerCapsulePlaySymbol;
 @property (nonatomic, assign) BOOL fullLyrics;
 @property (nonatomic, copy) NSString *songTitle;
 @property (nonatomic, copy) NSString *songArtist;
@@ -3648,6 +3669,19 @@ static NSUInteger YZMusicLibraryContext(void) {
                     imageByApplyingSymbolConfiguration:config]
                 forState:UIControlStateNormal];
         }
+        // In-page copy carries the same play/pause icon, so
+        // the frame it shows through is identical.
+        if (![symbol isEqualToString:self.playerCapsulePlaySymbol]) {
+            self.playerCapsulePlaySymbol = symbol;
+            UIImageSymbolConfiguration *config =
+                [UIImageSymbolConfiguration
+                    configurationWithPointSize:22
+                    weight:UIImageSymbolWeightSemibold];
+            [self.playerCapsulePlay setImage:
+                [[UIImage systemImageNamed:symbol]
+                    imageByApplyingSymbolConfiguration:config]
+                forState:UIControlStateNormal];
+        }
     } else {
         // Wide capsule: cover + title/artist, tap still opens
         // the player; no play icon competing with the text.
@@ -3867,6 +3901,12 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.fullLyrics = NO;
     self.lastFullIndex = -2;
     [self startDisplayLink];
+    // Animated slide-in: copy stays hidden until settled
+    // (completion refresh shows it under the window bar).
+    // Unanimated (landscape-return landing): the overlay is
+    // already showing it; keep it up through presentation.
+    if (animated) self.playerBar.hidden = YES;
+    else [self updatePlayerBarVisibility];
     __weak typeof(self) weakSelf = self;
     [self.tabs presentViewController:self.playerVC animated:animated
         completion:^{
@@ -3907,6 +3947,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (completion) completion();
         return;
     }
+    if (animated) self.playerBar.hidden = YES;
     [self.playerVC.presentingViewController
         dismissViewControllerAnimated:animated completion:completion];
 }
@@ -4246,6 +4287,130 @@ static NSUInteger YZMusicLibraryContext(void) {
         initWithTarget:self action:@selector(handlePlayerSwipe:)];
     swipe.cancelsTouchesInView = NO;
     [root addGestureRecognizer:swipe];
+
+    // Solidified in-page three buttons (v1.5.83, user scheme):
+    // a second, identical bar fixed at the player page's
+    // bottom, exactly overlapping the window-level bar from
+    // underneath. On the landscape->portrait landing the
+    // window bar is covered/repainted for one frame (the
+    // instant refresh flash); this copy is inside the page,
+    // so that frame shows the same buttons unchanged and the
+    // flash is invisible. Outside the page container so a
+    // swipe slide never carries it; topmost in the page so
+    // the preview/search never cover it. Same actions as the
+    // window bar, so taps still work in any frame the window
+    // bar is covered.
+    UIView *playerBar = [[UIView alloc] init];
+    playerBar.backgroundColor = [UIColor clearColor];
+    playerBar.hidden = YES;
+    UIImageSymbolConfiguration *houseConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:22
+            weight:UIImageSymbolWeightRegular];
+    self.playerLeftButton = [self roundButtonWithImage:
+        [[UIImage systemImageNamed:@"house"]
+            imageByApplyingSymbolConfiguration:houseConfig]
+        action:@selector(handleLeftTap)];
+    [playerBar addSubview:self.playerLeftButton];
+    self.playerRightButton = [self roundButtonWithImage:[self faceIcon]
+        action:@selector(handleRightTap)];
+    [playerBar addSubview:self.playerRightButton];
+    UIView *playerCapsule = [self glassViewWithRadius:kBarHeight / 2];
+    [playerBar addSubview:playerCapsule];
+    self.playerCapsule = playerCapsule;
+    UIButton *playerPlay = [UIButton buttonWithType:UIButtonTypeSystem];
+    playerPlay.tintColor = [UIColor colorWithWhite:0.12 alpha:0.9];
+    [playerPlay addTarget:self action:@selector(handleCapsuleTap)
+        forControlEvents:UIControlEventTouchUpInside];
+    [playerCapsule addSubview:playerPlay];
+    self.playerCapsulePlay = playerPlay;
+    UIPanGestureRecognizer *playerPan =
+        [[UIPanGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleCapsulePan:)];
+    [playerCapsule addGestureRecognizer:playerPan];
+    [root addSubview:playerBar];
+    self.playerBar = playerBar;
+}
+
+/// Lay the in-page button copy out with the exact same
+/// formulas as layoutBarInWindow's portrait player form
+/// (circles 15% width, narrow 36% capsule, 7% margins, same
+/// bottom whitespace), so it sits pixel-for-pixel under the
+/// window bar. Idempotent: unchanged frames are not rewritten
+/// (rewrites repaint, which is the flash being masked).
+- (void)layoutPlayerBar {
+    if (!self.playerBar || !self.playerVC) return;
+    UIView *root = self.playerVC.view;
+    CGFloat width = root.bounds.size.width;
+    CGFloat height = root.bounds.size.height;
+    if (width <= 0 || height <= 0) return;
+    // In the native-landscape return the page is portrait-
+    // sized inside a landscape window and the window bar is
+    // staged with a 34pt safe bottom; match that staging, or
+    // the copy would sit a few points off during the return.
+    UIWindow *window = root.window;
+    CGFloat safeBottom = (window &&
+        window.bounds.size.width > window.bounds.size.height)
+        ? 34 : (window ? window.safeAreaInsets.bottom
+                        : root.safeAreaInsets.bottom);
+    CGFloat diameter = width * 0.15;
+    CGFloat margin = width * 0.07;
+    CGFloat barY = height - YZBarBottomWhitespace(safeBottom) - diameter;
+    CGRect barFrame = CGRectMake(0, barY, width, diameter);
+    if (!CGRectEqualToRect(self.playerBar.frame, barFrame))
+        self.playerBar.frame = barFrame;
+    CGRect leftFrame = CGRectMake(margin, 0, diameter, diameter);
+    if (!CGRectEqualToRect(self.playerLeftButton.frame, leftFrame))
+        self.playerLeftButton.frame = leftFrame;
+    CGRect rightFrame =
+        CGRectMake(width - margin - diameter, 0, diameter, diameter);
+    if (!CGRectEqualToRect(self.playerRightButton.frame, rightFrame))
+        self.playerRightButton.frame = rightFrame;
+    for (UIButton *button in
+         @[self.playerLeftButton, self.playerRightButton]) {
+        UIView *disc = [button viewWithTag:7001];
+        UIView *ring = [button viewWithTag:7002];
+        if (!CGRectEqualToRect(disc.frame, button.bounds) ||
+            !CGRectEqualToRect(ring.frame, button.bounds)) {
+            disc.frame = button.bounds;
+            ring.frame = button.bounds;
+            [self layoutGlassDisc:disc radius:diameter / 2];
+            ring.layer.cornerRadius = diameter / 2;
+        }
+        if (button.subviews.firstObject != disc)
+            [button sendSubviewToBack:disc];
+        if (button.imageView &&
+            button.subviews.lastObject != button.imageView)
+            [button bringSubviewToFront:button.imageView];
+    }
+    CGFloat capsuleWidth = width * 0.36;
+    CGRect capsuleFrame = CGRectMake(
+        (width - capsuleWidth) / 2, 0, capsuleWidth, diameter);
+    if (!CGRectEqualToRect(self.playerCapsule.frame, capsuleFrame)) {
+        self.playerCapsule.frame = capsuleFrame;
+        [self layoutGlassDisc:self.playerCapsule radius:diameter / 2];
+        self.playerCapsulePlay.frame = self.playerCapsule.bounds;
+    }
+    if (self.playerCapsule.subviews.lastObject != self.playerCapsulePlay)
+        [self.playerCapsule bringSubviewToFront:self.playerCapsulePlay];
+    // No bring-to-front here: the copy is built last in the
+    // page (only the top-right search button is re-fronted by
+    // refreshPlayer, nowhere near the bottom), and reordering
+    // every refresh would fight that and repaint.
+}
+
+/// Show the in-page copy only while the player page is
+/// settled on screen (formally presented, or up as the
+/// landscape-return overlay): during the slide-in/out it
+/// would ride the page and double the fixed window bar.
+- (void)updatePlayerBarVisibility {
+    if (!self.playerBar) return;
+    BOOL settled = [self restoreOverlayPresent] ||
+        self.manualExiting || self.nativeReturnActive ||
+        ([self isPlayerOpen] && !self.playerVC.isBeingPresented &&
+         !self.playerVC.isBeingDismissed);
+    if (settled) [self layoutPlayerBar];
+    if (self.playerBar.hidden == settled)
+        self.playerBar.hidden = !settled;
 }
 
 - (void)handleLyricTap:(UITapGestureRecognizer *)tap {
@@ -4856,6 +5021,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
     CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) - width * 0.15;
     [root viewWithTag:7999].frame = root.bounds;
+    [self updatePlayerBarVisibility];
 
     NSDictionary *info = self.nowPlayingInfo;
     MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
