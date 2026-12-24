@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.52";
+static NSString *const kVersion = @"YingziPlayer v1.5.53";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -2004,8 +2004,22 @@ static NSUInteger YZMusicLibraryContext(void) {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (self.bypassNextGeometry) {
         self.bypassNextGeometry = NO;
-        YZLog(@"native return: own portrait request passes");
-        return NO;
+        // Only OUR portrait request may use the bypass. The
+        // scene request does not always pass through the
+        // swizzle synchronously, so the flag can outlive it;
+        // the host's late second shake detection (or a device-
+        // orientation re-request) then spent the bypass on a
+        // LANDSCAPE request ~0.5s after landing and the whole
+        // interface rotated once with black corners (v1.5.52
+        // feedback). A landscape request here is never ours:
+        // swallow it.
+        if (!wantsLandscape) {
+            YZLog(@"native return: own portrait request passes");
+            return NO;
+        }
+        YZLog(@"native return: late landscape request "
+              @"swallowed (bypass not spent on it)");
+        return YES;
     }
     YZLog(@"manual landscape: geometry mask=%lu manual=%d "
           @"entering=%d exiting=%d",
@@ -2422,6 +2436,16 @@ static NSUInteger YZMusicLibraryContext(void) {
         initWithInterfaceOrientations:
             UIInterfaceOrientationMaskPortrait];
     self.bypassNextGeometry = YES;
+    // The bypass must not linger: if our request never comes
+    // back through the swizzle, clear it so a later host
+    // request cannot spend it (black-corner rotation above).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.4 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s2 = weakSelf;
+        if (s2 && s2.nativeReturnGeneration == generation)
+            s2.bypassNextGeometry = NO;
+    });
     YZLog(@"native return: requesting portrait attempt=%ld",
           (long)attempt);
     [scene requestGeometryUpdateWithPreferences:prefs
@@ -2843,8 +2867,13 @@ static NSUInteger YZMusicLibraryContext(void) {
             self.bar.transform = CGAffineTransformIdentity;
             self.bar.alpha = 1;
             self.bar.hidden = NO;
+            // Longer guard than the manual path: the host's
+            // late shake/orientation re-request arrives after
+            // landing on this route (it rotated the interface
+            // once with black corners, v1.5.52 feedback).
             self.manualIgnoreGeometryUntil =
-                [NSDate timeIntervalSinceReferenceDate] + 1.2;
+                [NSDate timeIntervalSinceReferenceDate] + 2.0;
+            self.bypassNextGeometry = NO;
             YZLog(@"native return: landed portrait");
         }
         id svc = YZPlayerService();
