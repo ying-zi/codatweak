@@ -1657,11 +1657,8 @@ static NSUInteger YZMusicLibraryContext(void) {
             if (svc && [YZBridge nativePlayerShown:svc]) {
                 YZCloseNativePlayer();
             }
-            self.bar.hidden = NO;
-            [self layoutBarInWindow:window];
-            [self refreshBar];
+            self.bar.hidden = YES;
             [self refreshPlayer];
-            [window bringSubviewToFront:self.bar];
             if (self.transitionCover) {
                 [self scheduleTransitionCoverRemovalAfter:0.3];
             }
@@ -2364,6 +2361,22 @@ static NSUInteger YZMusicLibraryContext(void) {
     [self selectTab:1];
 }
 - (void)handleRightTap { [self selectTab:2]; }
+- (void)handlePrevTap { YZPreviousTrack(); }
+- (void)handleNextTap { YZNextTrack(); }
+- (void)handlePlayPauseTap {
+    YZTogglePlayPause();
+    [self refreshPlayer];
+}
+- (void)handleLyricsPanelTap {
+    self.lastFullIndex = -2;
+    [self refreshPlayer];
+}
+/// Native landscape handle: close player back to landscape tab.
+- (void)handleLandscapeClose {
+    self.landscapePageIsPlayer = NO;
+    self.landscapeTabIndex = self.tabs.selectedIndex;
+    [self dismissPlayerAnimated:YES completion:nil];
+}
 
 - (void)selectTab:(NSInteger)index {
     if ([self isPlayerOpen]) {
@@ -2819,6 +2832,67 @@ static NSUInteger YZMusicLibraryContext(void) {
         forControlEvents:UIControlEventTouchUpInside];
     [root addSubview:search];
 
+    // Landscape replica controls (v1.5.28): native split player
+    // transport / volume / utility row + handle. Hidden in
+    // portrait; laid out in refreshPlayer landscape branch.
+    UIView *ls = [[UIView alloc] init];
+    ls.tag = 8120;
+    ls.hidden = YES;
+    [root addSubview:ls];
+    UIView *handle = [[UIView alloc] init];
+    handle.tag = 8100;
+    handle.backgroundColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.45];
+    handle.layer.cornerRadius = 2.5;
+    [ls addSubview:handle];
+    UIButton *handleHit = [UIButton buttonWithType:UIButtonTypeSystem];
+    handleHit.tag = 8112;
+    [handleHit addTarget:self action:@selector(handleLandscapeClose)
+        forControlEvents:UIControlEventTouchUpInside];
+    [ls addSubview:handleHit];
+    NSArray<NSString *> *lsIcons = @[@"backward.fill", @"play.fill",
+        @"forward.fill", @"text.bubble", @"list.bullet",
+        @"quote.bubble", @"ellipsis"];
+    SEL lsSelectors[7] = {@selector(handlePrevTap),
+        @selector(handlePlayPauseTap), @selector(handleNextTap),
+        @selector(handleCommentsTap), @selector(handleQueueTap),
+        @selector(handleLyricsPanelTap),
+        @selector(handleFavoriteTap)};
+    for (NSUInteger i = 0; i < 7; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tag = 8101 + (NSInteger)i;
+        UIImageSymbolConfiguration *cfg =
+            [UIImageSymbolConfiguration
+                configurationWithPointSize:(i == 1 ? 34 : 20)
+                weight:UIImageSymbolWeightSemibold];
+        [b setImage:[[UIImage systemImageNamed:lsIcons[i]]
+            imageByApplyingSymbolConfiguration:cfg]
+            forState:UIControlStateNormal];
+        b.tintColor = [UIColor whiteColor];
+        [b addTarget:self action:lsSelectors[i]
+            forControlEvents:UIControlEventTouchUpInside];
+        [ls addSubview:b];
+    }
+    MPVolumeView *volume = [[MPVolumeView alloc] init];
+    volume.tag = 8108;
+    volume.showsRouteButton = NO;
+    [ls addSubview:volume];
+    MPRoutePickerView *route = [[MPRoutePickerView alloc] init];
+    route.tag = 8109;
+    route.tintColor = [UIColor whiteColor];
+    route.activeTintColor = [UIColor whiteColor];
+    [ls addSubview:route];
+    for (NSInteger t = 8110; t <= 8111; t++) {
+        UILabel *time = [[UILabel alloc] init];
+        time.tag = t;
+        time.font = [UIFont systemFontOfSize:11];
+        time.textColor =
+            [[UIColor whiteColor] colorWithAlphaComponent:0.6];
+        time.textAlignment = t == 8110
+            ? NSTextAlignmentLeft : NSTextAlignmentRight;
+        [ls addSubview:time];
+    }
+
     // Whole-page container (v1.5.17): every main-page view
     // (background stack, cover, lyrics, title, progress,
     // actions) lives in one container so a swipe transforms
@@ -3187,12 +3261,12 @@ static NSUInteger YZMusicLibraryContext(void) {
     artist.frame = CGRectMake(24, titleRowY + 27, width - 48 - 150, 20);
     artist.text = row[@"artist"];
     UIView *titleBar = [preview viewWithTag:8082];
-    titleBar.frame = CGRectMake(titleX, titleRowY + 4,
-                                MIN(180, titleW), 18);
+    titleBar.frame = CGRectMake(24, titleRowY + 4,
+                                MIN(180, width - 48 - 150), 18);
     titleBar.hidden = title.text.length > 0;
     YZSetSkeletonPulse(titleBar, !titleBar.hidden);
     UIView *artistBar = [preview viewWithTag:8083];
-    artistBar.frame = CGRectMake(titleX, titleRowY + 30, 110, 14);
+    artistBar.frame = CGRectMake(24, titleRowY + 30, 110, 14);
     artistBar.hidden = artist.text.length > 0;
     YZSetSkeletonPulse(artistBar, !artistBar.hidden);
     for (NSUInteger i = 0; i < 3; i++) {
@@ -3205,6 +3279,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 - (void)handlePlayerSwipe:(UIPanGestureRecognizer *)pan {
     if (self.fullLyrics) return;   // lyrics scroll wins
+    if (pan.view.bounds.size.width >
+        pan.view.bounds.size.height) return;
     UIView *view = pan.view;
     CGFloat height = view.bounds.size.height;
     if (pan.state == UIGestureRecognizerStateBegan) {
@@ -3436,7 +3512,9 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat safeTop = root.safeAreaInsets.top;
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
-    CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) - width * 0.15;
+    BOOL landscape = width > height;
+    CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) -
+        MIN(width, height) * 0.15;
     [root viewWithTag:7999].frame = root.bounds;
 
     NSDictionary *info = self.nowPlayingInfo;
@@ -3507,12 +3585,12 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     UIView *searchButton = [root viewWithTag:8095];
     searchButton.frame = CGRectMake(width - 16 - 44, safeTop + 4, 44, 44);
-    searchButton.hidden = self.fullLyrics;
+    searchButton.hidden = self.fullLyrics || landscape;
     [root bringSubviewToFront:searchButton];
 
     CGFloat progressY = barTop - 18;
     CGFloat titleRowY = progressY - 62;
-    BOOL fullLyrics = self.fullLyrics;
+    BOOL fullLyrics = self.fullLyrics || landscape;
 
     UIImageView *cover = [root viewWithTag:8010];
     // Immersive: full-width cover over the upper screen; its
@@ -3537,7 +3615,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     } else {
         YZLayoutImmersiveCover(cover, width, coverHeight, safeTop);
     }
-    cover.hidden = fullLyrics;
+    cover.hidden = self.fullLyrics && !landscape;
     UIImageView *topExt = [root viewWithTag:8003];
     if (landscape) {
         topExt.hidden = YES;
@@ -3563,7 +3641,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         [[UIColor whiteColor] colorWithAlphaComponent:0.12];
     UIImageView *coverNote = [root viewWithTag:8011];
     coverNote.frame = cover.frame;
-    coverNote.hidden = fullLyrics || cover.image != nil;
+    coverNote.hidden = (self.fullLyrics && !landscape) || cover.image != nil;
     YZSetSkeletonPulse(cover, !fullLyrics && cover.image == nil);
     YZSetSkeletonPulse(coverNote, !coverNote.hidden);
 
@@ -3728,8 +3806,112 @@ static NSUInteger YZMusicLibraryContext(void) {
             CGRectMake(0, 0, track.bounds.size.width * fraction, 3);
     }
 
+    // Native landscape split replica (v1.5.28), geometry from
+    // host NowPlayingSplitGeometry / phoneRegularLayout:
+    // halves meet at centered handle, left artwork + info row,
+    // right lyrics panel with floating controls stack.
+    UIView *ls = [root viewWithTag:8120];
+    ls.hidden = !landscape;
+    [root viewWithTag:8061].hidden = landscape;
+    [root viewWithTag:8062].hidden = landscape;
+    if (landscape) {
+        ls.frame = root.bounds;
+        [root bringSubviewToFront:ls];
+        CGFloat insetL = safeLeft, insetR = safeRight;
+        CGFloat contentW = width - insetL - insetR;
+        CGFloat top = 8 + 5 + 16;
+        CGFloat contentH = MAX(0, height - top - 8);
+        CGFloat half = MAX(0, (contentW - 44) * 0.5);
+        CGFloat hInset = 20;
+        CGFloat rowH = 70;
+        CGFloat coverSz = MAX(0, MIN(half - hInset * 2,
+                                     contentH - rowH));
+        CGFloat coverX = insetL + (half - coverSz) / 2;
+        cover.frame = CGRectMake(coverX, top, coverSz, coverSz);
+        cover.contentMode = UIViewContentModeScaleAspectFill;
+        cover.layer.cornerRadius = 12;
+        cover.layer.mask = nil;
+        coverNote.frame = cover.frame;
+        CGFloat infoY = top + coverSz + 14;
+        title.frame = CGRectMake(coverX, infoY,
+                                 MAX(0, coverSz - 96), 26);
+        artist.frame = CGRectMake(coverX, infoY + 27,
+                                  MAX(0, coverSz - 96), 20);
+        [root viewWithTag:8060].frame =
+            CGRectMake(coverX + coverSz - 88, infoY, 44, 44);
+        [ls viewWithTag:8107].frame =
+            CGRectMake(coverX + coverSz - 44, infoY, 44, 44);
+        titleBar.frame = title.frame;
+        artistBar.frame = artist.frame;
+        CGFloat rightX2 = insetL + half + 44;
+        CGFloat rightW = MAX(0, contentW - half - 44 - hInset);
+        CGFloat scale = MIN(1, MAX(0.72, contentH * 0.62 / 280));
+        CGFloat controlsH = (52 + 24 + 82 + 36 + 32 + 4 + 50) * scale;
+        CGFloat controlsY = top + contentH - controlsH;
+        full.hidden = NO;
+        full.frame = CGRectMake(rightX2, top, rightW,
+                                MAX(0, controlsY - top));
+        [self layoutFullLyrics:full];
+        lyricArea.hidden = YES;
+        // Progress scrubber row (existing track) + times.
+        CGFloat progY = controlsY;
+        track.frame = CGRectMake(rightX2, progY + 6, rightW, 24);
+        line.frame = CGRectMake(0, 10.5, rightW, 3);
+        if (!self.progressScrubbing) {
+            [root viewWithTag:8052].frame =
+                CGRectMake(0, 0, rightW * fraction, 3);
+        }
+        UILabel *elapsedLabel = [ls viewWithTag:8110];
+        UILabel *remainLabel = [ls viewWithTag:8111];
+        elapsedLabel.frame = CGRectMake(rightX2, progY + 30, 60, 14);
+        remainLabel.frame = CGRectMake(rightX2 + rightW - 60,
+                                       progY + 30, 60, 14);
+        elapsedLabel.text = [NSString stringWithFormat:@"%d:%02d",
+            (int)elapsed / 60, (int)elapsed % 60];
+        double remain = MAX(0, duration - elapsed);
+        remainLabel.text = [NSString stringWithFormat:@"-%d:%02d",
+            (int)remain / 60, (int)remain % 60];
+        // Transport: prev / play / next centered.
+        CGFloat transY = progY + (52 + 24) * scale;
+        CGFloat transH = 82 * scale;
+        CGFloat cx = rightX2 + rightW / 2;
+        [ls viewWithTag:8101].frame =
+            CGRectMake(cx - 110, transY, 64, transH);
+        UIButton *playBtn = [ls viewWithTag:8102];
+        playBtn.frame = CGRectMake(cx - 36, transY, 72, transH);
+        UIImageSymbolConfiguration *playCfg =
+            [UIImageSymbolConfiguration
+                configurationWithPointSize:34
+                weight:UIImageSymbolWeightSemibold];
+        [playBtn setImage:[[UIImage systemImageNamed:
+            [self isPlaying] ? @"pause.fill" : @"play.fill"]
+            imageByApplyingSymbolConfiguration:playCfg]
+            forState:UIControlStateNormal];
+        [ls viewWithTag:8103].frame =
+            CGRectMake(cx + 46, transY, 64, transH);
+        // Volume row.
+        CGFloat volY = transY + transH + 36 * scale;
+        [ls viewWithTag:8108].frame =
+            CGRectMake(rightX2, volY, rightW, 32 * scale);
+        // Utility row: device left, comments/queue/lyrics right.
+        CGFloat utilY = volY + (32 + 4) * scale;
+        CGFloat utilH = 50 * scale;
+        [ls viewWithTag:8109].frame =
+            CGRectMake(rightX2, utilY + 3, 44, 44);
+        [ls viewWithTag:8104].frame = CGRectMake(
+            rightX2 + rightW - 132, utilY, 44, utilH);
+        [ls viewWithTag:8105].frame = CGRectMake(
+            rightX2 + rightW - 88, utilY, 44, utilH);
+        [ls viewWithTag:8106].frame = CGRectMake(
+            rightX2 + rightW - 44, utilY, 44, utilH);
+        // Centered handle.
+        [ls viewWithTag:8100].frame =
+            CGRectMake((width - 44) / 2, 8, 44, 5);
+        [ls viewWithTag:8112].frame =
+            CGRectMake((width - 120) / 2, 0, 120, 32);
+    }
     UIWindow *window = [self hostWindow];
-    if (window && self.bar.superview == window) {
+    if (!landscape && window && self.bar.superview == window) {
         [window bringSubviewToFront:self.bar];
     }
     [self precacheNeighborCovers];
@@ -4201,7 +4383,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIView *root = self.playerVC.view;
     if (!root) return;
     double now = [self playbackTime];
-    if (self.fullLyrics) {
+    if (self.fullLyrics ||
+        root.bounds.size.width > root.bounds.size.height) {
         [self updateFullLyrics:[root viewWithTag:8030]];
     } else {
         UIView *lyricArea = [root viewWithTag:8020];
