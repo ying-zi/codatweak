@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.50";
+static NSString *const kVersion = @"YingziPlayer v1.5.51";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -2184,8 +2184,37 @@ static NSUInteger YZMusicLibraryContext(void) {
     void (^finish)(void) = ^{
         __strong typeof(weakSelf) s = weakSelf;
         if (!s || s.manualGeneration != generation) return;
+        // The crossfade already rotated the native page out
+        // and faded it to alpha 0. Closing it via
+        // showNowPlaying=NO makes the host run its own sheet
+        // dismiss, and restoring alpha first (v1.5.50) made
+        // that dismiss visible as an extra slide-down of the
+        // native portrait page over ours at the very end.
+        // Keep the view hidden through the host dismiss and
+        // dismiss unanimated ourselves; restore alpha/hidden
+        // only once the view is out of the window, so a
+        // later native open is never invisible.
+        if (vc) {
+            vc.view.hidden = YES;
+            vc.view.alpha = 0;
+        }
         YZCloseNativePlayer();
+        if (vc) {
+            [vc dismissViewControllerAnimated:NO completion:nil];
+        }
         [s restoreManualNativeView:vc];
+        if (vc) {
+            vc.view.hidden = YES;
+            vc.view.alpha = 0;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.8 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                if (!vc.view.window) {
+                    vc.view.alpha = 1;
+                    vc.view.hidden = NO;
+                }
+            });
+        }
         if (s.manualNativeVC == vc) s.manualNativeVC = nil;
         s.manualAnimating = NO;
         [s resetPlayerViewForReuse];
