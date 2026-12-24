@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.90";
+static NSString *const kVersion = @"YingziPlayer v1.5.91";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -148,6 +148,15 @@ static NSString *const kVersion = @"YingziPlayer v1.5.90";
 // shake-to-landscape, a landscape request while the native
 // landscape player is up is a desynced shake-back. Every
 // shake toggles, whatever the host thinks the state is.
+// v1.5.91 (user correction): the buttons stay fixed; the
+// real fault on this route is the host never switching back
+// to portrait mode after shake-back, leaving its shake
+// controller desynced and later shakes dead/disordered.
+// Replaying the host portrait request is not proof it
+// landed: the return now verifies rotation actually starts
+// and re-requests portrait (original function, bypassing
+// our intercept) until the window is portrait, instead of
+// waiting for the watchdog to abort into a landscape host.
 static void (*gOrigRequestGeometry)(id, SEL, id, id);
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
@@ -1208,6 +1217,11 @@ static NSUInteger YZMusicLibraryContext(void) {
 // (underlayer / native return crossfade): refreshPlayer
 // must not front it over the native page (v1.5.90).
 @property (nonatomic, assign) BOOL nativeBarUnderContainer;
+// When the portrait request was last sent on the native
+// return + retry count, so a host that never switches to
+// portrait mode is re-asked instead of left desynced.
+@property (nonatomic, assign) NSTimeInterval nativeReturnReplayAt;
+@property (nonatomic, assign) NSInteger nativeReturnPortraitAttempts;
 @property (nonatomic, assign) NSInteger nativeUnderlayerReturnTab;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
 // Portrait safe-area top from the last portrait layout, and
@@ -2474,6 +2488,8 @@ static NSUInteger YZMusicLibraryContext(void) {
         : MAX(window.safeAreaInsets.left,
               window.safeAreaInsets.right);
     self.nativeReturnDeadline = now + 6.0;
+    self.nativeReturnReplayAt = 0;
+    self.nativeReturnPortraitAttempts = 0;
     self.manualIgnoreGeometryUntil = now + 0.65;
     YZLog(@"native return: start io=%ld angle=%.2f",
           (long)io, angle);
@@ -2564,6 +2580,8 @@ static NSUInteger YZMusicLibraryContext(void) {
                     [NSDate timeIntervalSinceReferenceDate] + 4.0;
                 YZLog(@"native return: static cover staged");
             }
+            s.nativeReturnReplayAt =
+                [NSDate timeIntervalSinceReferenceDate];
             if (s.nativeReturnPrefs) {
                 // Replay the host's own portrait request
                 // untouched: it already unlocked its forced
@@ -2864,8 +2882,48 @@ static NSUInteger YZMusicLibraryContext(void) {
             // Unified return in flight: do not hide the bar,
             // suspend the player or follow landscape nav --
             // the crossfade owns the screen until portrait.
-            if ([NSDate timeIntervalSinceReferenceDate] >
-                    self.nativeReturnDeadline &&
+            NSTimeInterval now3 =
+                [NSDate timeIntervalSinceReferenceDate];
+            if (self.nativeReturnReplayAt > 0 &&
+                !self.nativeReturnRotationStarted &&
+                now3 - self.nativeReturnReplayAt > 0.8 &&
+                self.nativeReturnPortraitAttempts < 4) {
+                // Host never switched to portrait mode: its
+                // shake controller stays desynced and later
+                // shakes read dead. Re-ask through the
+                // original function (no intercept, no toggle
+                // flip) until rotation actually starts. The
+                // page/bar/cover stay fixed meanwhile.
+                self.nativeReturnPortraitAttempts++;
+                self.nativeReturnReplayAt = now3;
+                Class prefsClass = NSClassFromString(
+                    @"UIWindowSceneGeometryPreferencesIOS");
+                UIWindowScene *scene = window.windowScene;
+                YZLog(@"native return: host still landscape, "
+                      @"re-requesting portrait attempt=%ld",
+                      (long)self.nativeReturnPortraitAttempts);
+                if (scene && prefsClass) {
+                    id prefs = [[prefsClass alloc]
+                        initWithInterfaceOrientations:
+                            UIInterfaceOrientationMaskPortrait];
+                    void (^onError)(NSError *) =
+                        ^(NSError *error) {
+                        YZLog(@"native return: portrait "
+                              @"re-request error %@", error);
+                    };
+                    if (gOrigRequestGeometry) {
+                        gOrigRequestGeometry(scene,
+                            @selector(requestGeometryUpdateWithPreferences:
+                                      errorHandler:),
+                            prefs, onError);
+                    } else {
+                        self.bypassNextGeometry = YES;
+                        [scene requestGeometryUpdateWithPreferences:prefs
+                            errorHandler:onError];
+                    }
+                }
+            }
+            if (now3 > self.nativeReturnDeadline &&
                 self.nativeReturnDeadline > 0) {
                 [self abortNativeReturnWithGeneration:
                     self.nativeReturnGeneration
