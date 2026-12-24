@@ -2369,7 +2369,12 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.bar.hidden = NO;
     [window bringSubviewToFront:self.bar];
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.55 delay:0
+    // Duration follows the native pages' own rotation
+    // (~0.3s frame-measured from the user's recording:
+    // library page starts turning ~0.6s, settled ~0.9s),
+    // not the manual path's 0.55 crossfade; the system
+    // rotation that follows is the same native ~0.3s.
+    [UIView animateWithDuration:0.30 delay:0
         options:UIViewAnimationOptionCurveEaseInOut
         animations:^{
             vc.view.transform =
