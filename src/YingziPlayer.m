@@ -28,7 +28,12 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.53";
+static NSString *const kVersion = @"YingziPlayer v1.5.54";
+// Portrait pin deadline (v1.5.54): while in the future the app
+// delegate's supported orientations are forced to portrait.
+// Defined/used by the swizzle at the bottom of this file.
+static NSTimeInterval gPortraitPinUntil;
+static void YZEnsureOrientationPinInstalled(void);
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1081,6 +1086,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) CGFloat nativeReturnAngle;
 @property (nonatomic, assign) NSInteger nativeReturnGeneration;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
+@property (nonatomic, assign) NSTimeInterval portraitPinUntil;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1115,6 +1121,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)tick;
 - (void)willTransitionToSize:(CGSize)size coordinator:(id)coordinator;
 - (BOOL)handleInterceptedGeometry:(id)preferences;
+- (void)pinPortraitOrientationsForSeconds:(NSTimeInterval)seconds;
+- (void)refreshSupportedOrientations;
 - (void)correctTransitionCoverRotation;
 - (void)layoutTransitionCoverInWindow:(UIWindow *)window;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
@@ -1992,6 +2000,42 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
 }
 
+- (void)refreshSupportedOrientations {
+    UIWindow *window = [self hostWindow];
+    UIViewController *controller = window.rootViewController;
+    while (controller) {
+        if (@available(iOS 16.0, *)) {
+            [controller
+                setNeedsUpdateOfSupportedInterfaceOrientations];
+        }
+        controller = controller.presentedViewController;
+    }
+}
+
+- (void)pinPortraitOrientationsForSeconds:(NSTimeInterval)seconds {
+    YZEnsureOrientationPinInstalled();
+    NSTimeInterval until =
+        [NSDate timeIntervalSinceReferenceDate] + seconds;
+    self.portraitPinUntil = until;
+    gPortraitPinUntil = until;
+    [self refreshSupportedOrientations];
+    YZLog(@"native return: portrait orientations pinned %.1fs",
+          seconds);
+    // Hand supported orientations back to the host once the
+    // guard window closes, unless a newer pin superseded us.
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)((seconds + 0.05) * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || s.portraitPinUntil != until) return;
+        s.portraitPinUntil = 0;
+        gPortraitPinUntil = 0;
+        [s refreshSupportedOrientations];
+        YZLog(@"native return: portrait pin released");
+    });
+}
+
 - (BOOL)handleInterceptedGeometry:(id)preferences {
     NSUInteger mask = 0;
     @try {
@@ -2033,6 +2077,22 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (self.manualExiting || self.manualEntering ||
         self.nativeReturnActive ||
         now < self.manualIgnoreGeometryUntil) {
+        // The host shake controller unpins its forced mask and
+        // refreshes supported orientations BEFORE it sends the
+        // geometry request we swallow here (rotate() in
+        // ShakeToRotate.swift), so swallowing the request alone
+        // does not stop the system autorotating on its own --
+        // that unpinned window is the late black-corner
+        // rotation after landing portrait (still present in
+        // v1.5.53, whose bypass fix only covered requests).
+        // While our portrait pin is up, force UIKit to re-read
+        // supported orientations so it sees portrait again.
+        if (now < self.portraitPinUntil) {
+            [self refreshSupportedOrientations];
+            YZLog(@"native return: portrait pin re-asserted "
+                  @"over swallowed geometry mask=%lu",
+                  (unsigned long)mask);
+        }
         return YES;
     }
     if (self.manualLandscape) {
@@ -2633,6 +2693,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     [self removeTransitionCoverNow];
 }
 - (void)tick {
+    YZEnsureOrientationPinInstalled();
     UIWindow *window = [self hostWindow];
     if (!window) return;
     if (!self.tabs) {
@@ -2874,6 +2935,15 @@ static NSUInteger YZMusicLibraryContext(void) {
             self.manualIgnoreGeometryUntil =
                 [NSDate timeIntervalSinceReferenceDate] + 2.0;
             self.bypassNextGeometry = NO;
+            // Pin supported orientations to portrait for the
+            // same 2s guard window: the host's late second
+            // shake detection / device-orientation release
+            // unpins its mask ~0.5-0.75s after landing and the
+            // SYSTEM then autorotates the whole interface once
+            // with black corners -- no geometry request ever
+            // reaches our swizzle for that rotation, which is
+            // why v1.5.53 still showed it.
+            [self pinPortraitOrientationsForSeconds:2.0];
             YZLog(@"native return: landed portrait");
         }
         id svc = YZPlayerService();
@@ -5596,6 +5666,70 @@ static void YZRequestGeometry(id self_, SEL _cmd, id prefs,
     }
     if (!handled) gOrigRequestGeometry(self_, _cmd, prefs,
                                        errorHandler);
+}
+
+/// Portrait pin (v1.5.54): force the app delegate's supported
+/// orientations to portrait during the guard window after a
+/// native-landscape return lands. Installed lazily on the
+/// delegate's own class (SwiftUI adaptor delegate; the class
+/// may not exist yet at constructor time).
+static UIInterfaceOrientationMask (*gOrigSupportedOrientations)(
+    id, SEL, UIApplication *, UIWindow *);
+static UIInterfaceOrientationMask YZSupportedOrientations(
+    id self_, SEL _cmd, UIApplication *app, UIWindow *window) {
+    if ([NSDate timeIntervalSinceReferenceDate] <
+            gPortraitPinUntil) {
+        return UIInterfaceOrientationMaskPortrait;
+    }
+    if (gOrigSupportedOrientations) {
+        return gOrigSupportedOrientations(self_, _cmd, app, window);
+    }
+    return UIInterfaceOrientationMaskAllButUpsideDown;
+}
+static void YZEnsureOrientationPinInstalled(void) {
+    static BOOL installed;
+    if (installed) return;
+    SEL sel = @selector(application:
+        supportedInterfaceOrientationsForWindow:);
+    // SwiftUI's delegate adaptor forwards to the host's own
+    // delegate class (DownloadAppDelegate), which is where
+    // supportedInterfaceOrientationsForWindow: actually lives;
+    // swizzling the adaptor would find no method (or worse,
+    // bypass the forwarding). Find the host class by name,
+    // falling back to the delegate's class if it defines it.
+    Class cls = Nil;
+    int count = objc_getClassList(NULL, 0);
+    if (count > 0) {
+        Class *classes = malloc(sizeof(Class) * count);
+        count = objc_getClassList(classes, count);
+        for (int i = 0; i < count; i++) {
+            NSString *name = NSStringFromClass(classes[i]);
+            if ([name hasSuffix:@"DownloadAppDelegate"] &&
+                class_getInstanceMethod(classes[i], sel)) {
+                cls = classes[i];
+                break;
+            }
+        }
+        free(classes);
+    }
+    if (!cls) {
+        id delegate = UIApplication.sharedApplication.delegate;
+        if (delegate &&
+            class_getInstanceMethod([delegate class], sel)) {
+            cls = [delegate class];
+        }
+    }
+    if (!cls) return;
+    gOrigSupportedOrientations =
+        (UIInterfaceOrientationMask (*)(id, SEL, UIApplication *,
+                                        UIWindow *))
+        YZInstallOverride(cls, sel,
+                          (IMP)YZSupportedOrientations);
+    installed = gOrigSupportedOrientations != NULL;
+    if (installed) {
+        YZLog(@"native return: orientation pin installed on %@",
+              NSStringFromClass(cls));
+    }
 }
 
 #pragma mark - Entry
