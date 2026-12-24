@@ -334,8 +334,9 @@ private struct YZThickClosure {
     /// Host AccountStore.toggleLike — updates liked set, toasts and
     /// Now Playing like state itself.
     @objc static func toggleLike(_ account: AnyObject, trackID: Int,
-                                 fnPointer: UInt) {
-        guard trackID != 0, fnPointer != 0 else { return }
+                                 fnPointer: UInt,
+                                 completion: @escaping () -> Void) {
+        guard trackID != 0, fnPointer != 0 else { completion(); return }
         let thick = YZThickClosure(
             fn: fnPointer,
             context: Unmanaged.passUnretained(account).toOpaque())
@@ -343,43 +344,77 @@ private struct YZThickClosure {
         Task { @MainActor in
             _ = account  // keep alive until the call lands
             await fn(trackID)
+            completion()
         }
     }
 
-    /// AccountStore.userPlaylists rows (id/name/trackCount).
-    @objc static func playlistRows(_ account: AnyObject) -> [[String: Any]] {
-        guard let stored = childValue(account, "userPlaylists") else {
-            return []
+    /// Native AddToPlaylistContent data for the active account:
+    /// liked row (flagged specialType 5 playlist when present) and
+    /// created playlists only -- AccountStore.createdPlaylists:
+    /// qishui keeps !liked && !subscribed, every other platform
+    /// keeps creator == profile userId && !liked. Subscribed and
+    /// other people's lists are not save targets.
+    @objc static func favoriteInfo(_ account: AnyObject) -> [String: Any] {
+        var provider = ""
+        if let stored = childValue(account, "provider"),
+           let raw = deepFind(stored, match: { $0.subjectType == String.self }) as? String {
+            provider = raw
         }
-        let array = deepFind(stored) { mirror in
-            mirror.displayStyle == .collection &&
-            mirror.children.contains {
-                mirrorChildren($0.value)["name"] is String &&
-                mirrorChildren($0.value)["trackCount"] is Int
-            }
+        var uid: Int? = nil
+        if let stored = childValue(account, "profile"),
+           let profile = structWithChild(stored, "userId") {
+            uid = mirrorChildren(profile)["userId"] as? Int
         }
-        guard let array else { return [] }
-        return Mirror(reflecting: array).children.compactMap { element in
+        guard let stored = childValue(account, "userPlaylists"),
+              let array = deepFind(stored, match: { mirror in
+                  mirror.displayStyle == .collection &&
+                  mirror.children.contains {
+                      mirrorChildren($0.value)["name"] is String &&
+                      mirrorChildren($0.value)["trackCount"] is Int
+                  }
+              }) else {
+            return ["loggedIn": uid != nil, "provider": provider,
+                    "playlists": [[String: Any]]()]
+        }
+        var liked: [String: Any]? = nil
+        var created: [[String: Any]] = []
+        for element in Mirror(reflecting: array).children {
             let fields = mirrorChildren(element.value)
             guard let id = fields["id"] as? Int,
-                  let name = fields["name"] as? String else { return nil }
-            // Native AddToPlaylistContent lists created playlists
-            // only; the liked list (specialType 5) is the heart
-            // row above, subscribed lists are not save targets.
-            if (fields["specialType"] as? Int) == 5 { return nil }
-            if (fields["subscribed"] as? Bool) == true { return nil }
+                  let name = fields["name"] as? String else { continue }
             var pic = ""
             if let cover = fields["coverURL"] {
                 pic = deepFind(cover) { $0.subjectType == String.self }
                     as? String ?? ""
             }
-            return ["id": id, "name": name, "pic": pic,
-                    "count": fields["trackCount"] as? Int ?? 0]
+            let row: [String: Any] = ["id": id, "name": name, "pic": pic,
+                "count": fields["trackCount"] as? Int ?? 0]
+            let isLikedList = (fields["specialType"] as? Int) == 5
+            if isLikedList {
+                if liked == nil { liked = row }
+                continue
+            }
+            let subscribed = (fields["subscribed"] as? Bool) == true
+            if provider == "qishui" {
+                if !subscribed { created.append(row) }
+            } else if let uid {
+                var creatorID: Int? = nil
+                if let creator = fields["creator"],
+                   let creatorStruct = structWithChild(creator, "userId") {
+                    creatorID = mirrorChildren(creatorStruct)["userId"] as? Int
+                }
+                if creatorID == uid { created.append(row) }
+            }
         }
+        var out: [String: Any] = ["loggedIn": uid != nil,
+                                  "provider": provider,
+                                  "playlists": created]
+        if let liked { out["liked"] = liked }
+        return out
     }
 
     /// Host MusicLibrary.playlistTracks(op:playlistID:trackIDs:).
-    @objc static func addToPlaylist(trackID: Int, playlistID: Int,
+    @objc static func addToPlaylist(op: String, trackID: Int, playlistID: Int,
                                     fnPointer: UInt, context: UInt,
                                     completion: @escaping (Bool, String?) -> Void) {
         guard trackID != 0, playlistID != 0, fnPointer != 0 else {
@@ -395,7 +430,7 @@ private struct YZThickClosure {
         let fn = unsafeBitCast(thick, to: PlaylistTracksFn.self)
         Task { @MainActor in
             do {
-                try await fn("add", playlistID, [trackID])
+                try await fn(op, playlistID, [trackID])
                 completion(true, nil)
             } catch {
                 completion(false, String(describing: error))
@@ -403,13 +438,39 @@ private struct YZThickClosure {
         }
     }
 
-    /// Host MusicLibrary.songComments via shape-resolved symbol.
+    /// Host MusicLibrary.createPlaylist(name:isPrivate:) -> Int?
+    /// Exact-symbol only in ObjC; a missing symbol disables the
+    /// plus button instead of binding a lookalike function.
+    @objc static func createPlaylist(name: String, fnPointer: UInt,
+                                     context: UInt,
+                                     completion: @escaping (Int, String?) -> Void) {
+        guard !name.isEmpty, fnPointer != 0 else {
+            completion(0, "name/fn missing"); return
+        }
+        typealias CreateFn = @convention(swift)
+            (String, Bool) async throws -> Int?
+        let thick = YZThickClosure(
+            fn: fnPointer,
+            context: UnsafeRawPointer(bitPattern: context))
+        let fn = unsafeBitCast(thick, to: CreateFn.self)
+        Task { @MainActor in
+            do {
+                let id = try await fn(name, false)
+                completion(id ?? 0, id == nil ? "未能创建歌单" : nil)
+            } catch {
+                completion(0, String(describing: error))
+            }
+        }
+    }
+
+    /// Host MusicLibrary.songComments via exact symbol only.
     @objc static func loadComments(trackID: Int, latest: Bool,
+                                   offset: Int, before: Double,
                                    fnPointer: UInt,
                                    context: UInt,
-                                   completion: @escaping ([[String: Any]], String?) -> Void) {
+                                   completion: @escaping ([[String: Any]], String?, Bool, Int, Double) -> Void) {
         guard trackID != 0, fnPointer != 0 else {
-            completion([], "trackID=\(trackID) fn=\(fnPointer)")
+            completion([], "trackID=\(trackID) fn=\(fnPointer)", false, 0, 0)
             return
         }
         let thick = YZThickClosure(
@@ -418,11 +479,17 @@ private struct YZThickClosure {
         let fn = unsafeBitCast(thick, to: SongCommentsFn.self)
         Task { @MainActor in
             do {
-                let page = try await fn(trackID, latest ? .latest : .hot, 0, 0, 30)
-                let source = latest ? page.comments
-                    : page.hotComments + page.comments
+                // Native SongCommentsStore: limit 20 (loader default),
+                // hot shows hotComments ONLY, latest comments ONLY
+                // (SongCommentsPage.items(for:)); hasMore =
+                // !unique.isEmpty && (more ?? hasMore ?? count>=20).
+                let page = try await fn(trackID, latest ? .latest : .hot,
+                                        offset, before, 20)
+                let source = latest ? page.comments : page.hotComments
                 var seen = Set<Int>()
                 let unique = source.filter { seen.insert($0.commentId).inserted }
+                let hasMore = !unique.isEmpty &&
+                    (page.more ?? page.hasMore ?? (source.count >= 20))
                 let rows = unique.map { c in
                     ["id": c.commentId,
                      "name": c.user.nickname,
@@ -436,9 +503,10 @@ private struct YZThickClosure {
                              + ($0.content ?? "原评论已删除")
                      }] as [String: Any]
                 }
-                completion(rows, nil)
+                completion(rows, nil, hasMore, source.count,
+                           source.last?.time ?? 0)
             } catch {
-                completion([], String(describing: error))
+                completion([], String(describing: error), false, 0, 0)
             }
         }
     }
@@ -466,7 +534,7 @@ private struct YZThickClosure {
                 // Swift array buffer: heap header 16, count, capacity,
                 // then elements. Track starts id:Int, name:String.
                 let count = buffer.load(fromByteOffset: 16, as: Int.self)
-                guard count > 0 else { completion([:]); return }
+                guard count > 0, count <= 200 else { completion([:]); return }
                 let first = buffer.advanced(by: 32)
                 let id = first.load(as: Int.self)
                 let words = first.load(fromByteOffset: 8,
