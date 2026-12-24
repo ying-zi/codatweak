@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.61";
+static NSString *const kVersion = @"YingziPlayer v1.5.62";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -2113,11 +2113,30 @@ static NSUInteger YZMusicLibraryContext(void) {
         // manual path, so both routes look identical.
         UIWindow *window = [self hostWindow];
         if (window && [self isLandscapeWindow:window] &&
-            mask && !wantsLandscape &&
-            self.landscapePageIsPlayer &&
-            [self nativePresentedVC]) {
-            if ([self startNativeLandscapeReturn]) return YES;
-            return NO;
+            !wantsLandscape) {
+            // Identify the native player page by LIVE signals,
+            // not the tick-maintained landscapePageIsPlayer
+            // cache: tick runs at 0.5s, so a shake right after
+            // tapping the landscape chrome bar (or after the
+            // flag flipped) missed the cache, fell through to
+            // the host, and the whole interface rotated with
+            // the native page sideways -- the inconsistent
+            // return on this route. mask==0 (unreadable
+            // preferences) in a landscape window with the
+            // native page up is also the shake back.
+            UIViewController *nativeVC = [self nativePresentedVC];
+            id svc = YZPlayerService();
+            BOOL nativeShown = nativeVC != nil || (svc &&
+                [YZBridge nativePlayerShown:svc]);
+            if (nativeShown) {
+                self.landscapePageIsPlayer = YES;
+                if (nativeVC &&
+                    [self startNativeLandscapeReturn]) return YES;
+                YZLog(@"native return: live native page but no "
+                      @"presented VC (mask=%lu), host fallback",
+                      (unsigned long)mask);
+                return NO;
+            }
         }
         return NO;
     }
@@ -2402,8 +2421,11 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.manualLandscape || self.manualExiting ||
         self.manualEntering ||
         self.portraitRestoreUntil >
-            [NSDate timeIntervalSinceReferenceDate] ||
-        self.transitionCover) return NO;
+            [NSDate timeIntervalSinceReferenceDate]) return NO;
+    // A stale drawer cover (autorotate leak from the player
+    // route) must not veto the unified return and hand the
+    // shake back to the host rotation; clear it instead.
+    if (self.transitionCover) [self removeTransitionCoverNow];
     CGSize b = window.bounds.size; // landscape W x H
     UIInterfaceOrientation io =
         window.windowScene.interfaceOrientation;
