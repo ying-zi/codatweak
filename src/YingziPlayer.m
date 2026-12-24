@@ -28,7 +28,22 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.6.3";
+static NSString *const kVersion = @"YingziPlayer v1.6.4";
+// v1.6.4 panel functions actually wired (v1.6.3 form was right,
+// comments showed 评论不可用, queue/favorite half-dead). Native
+// landscape utility buttons toggle iPadPanel in NowPlayingView;
+// comments come from SongCommentsStore(track:), whose locator
+// (SongCommentSources) finds the same song on a comment-capable
+// platform via AggregateSearch.request -- a plugin track ID alone
+// throws unsupported. Also MusicLibrary.songComments may not
+// survive as a clean symtab name (only called from the store's
+// loader closure, WMO can internalize/clone it), so resolution
+// now tries exact, shape, then any containing symbol (preferring
+// MusicLibrary, then PlatformCatalogStore.comments with its
+// shared instance as context) and logs candidates on failure.
+// Comments fall back to the NetEase same-song search; queue rows
+// long-press removeUpcoming like native; favorite rows use
+// coverURL and drop liked/subscribed duplicates.
 // v1.6.3 in-page panels (host native NowPlayingView read-through):
 // star/comments/queue no longer present half sheets. Native:
 // star (TrackInfoRow) toggles playlistTrack -> AddToPlaylistColumn
@@ -854,6 +869,53 @@ static uintptr_t YZLookupSymbolShapeLogged(const char *prefix,
     return 0;
 }
 
+/// Any symbol containing `contains` and ending `suffix`, scored
+/// by `prefer` substring; logs the chosen name, and on failure
+/// logs candidate names containing `contains` (any suffix) so a
+/// device log shows what the host binary actually exports.
+static uintptr_t YZLookupSymbolAny(const char *contains,
+                                   const char *suffix,
+                                   const char *prefer,
+                                   const char *label,
+                                   NSString **outName) {
+    const struct nlist_64 *syms; const char *strs;
+    uint32_t count, strsize; uintptr_t slide;
+    if (!YZSymtab(&syms, &strs, &count, &strsize, &slide)) return 0;
+    size_t suffixLen = strlen(suffix);
+    uintptr_t best = 0; int bestScore = -100; NSString *bestName = nil;
+    int logged = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct nlist_64 *nl = &syms[i];
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (nl->n_value == 0 || nl->n_sect == 0) continue;
+        const char *name = strs + nl->n_un.n_strx;
+        if (!strstr(name, contains)) continue;
+        size_t len = strlen(name);
+        BOOL suffixOK = len >= suffixLen &&
+            strcmp(name + len - suffixLen, suffix) == 0;
+        if (!suffixOK || strstr(name, "acfU")) {
+            if (label && logged < 10) {
+                YZLog(@"symbol candidate %s: %s", label, name);
+                logged++;
+            }
+            continue;
+        }
+        uintptr_t addr = (uintptr_t)nl->n_value + slide;
+        if (!YZInTextSegment(addr)) continue;
+        int score = 0;
+        if (prefer && strstr(name, prefer)) score += 4;
+        if (strstr(name, "MusicLibraryO")) score += 2;
+        if (strstr(name, "Tg5") || strstr(name, "Ts")) score -= 1;
+        if (score > bestScore) {
+            bestScore = score; best = addr;
+            bestName = [NSString stringWithUTF8String:name];
+        }
+    }
+    if (best && label) YZLog(@"symbol %s -> %@", label, bestName);
+    if (outName) *outName = bestName;
+    return best;
+}
+
 #pragma mark - PlayerService bridge
 
 static uintptr_t gSharedStorage, gToggle, gPrevious, gNext, gSeek, gMetadata,
@@ -963,6 +1025,10 @@ static BOOL YZSeekTo(double seconds) {
                        fnPointer:(NSUInteger)fnPointer
                          context:(NSUInteger)context
                       completion:(void (^)(BOOL, NSString *))completion;
++ (void)searchFirstTrackWithKeyword:(NSString *)keyword
+                                   fnPointer:(NSUInteger)fnPointer
+                                     context:(NSUInteger)context
+                                  completion:(void (^)(NSDictionary *))completion;
 + (void)loadCommentsWithTrackID:(NSInteger)trackID
                          latest:(BOOL)latest
                       fnPointer:(NSUInteger)fnPointer
@@ -973,7 +1039,9 @@ static BOOL YZSeekTo(double seconds) {
 
 static uintptr_t gAccountShared, gAccountMetadata, gToggleLikeSym,
     gSongCommentsSym, gJumpUpcoming, gPlaylistTracksSym,
-    gMusicLibraryMetadata;
+    gMusicLibraryMetadata, gAggregateRequestSym,
+    gAggregateSearchMetadata, gRemoveUpcoming, gCatalogShared;
+static BOOL gSongCommentsViaCatalog;
 static BOOL gNativeResolved;
 static void YZResolveNative(void) {
     if (gNativeResolved) return;
@@ -985,9 +1053,40 @@ static void YZResolveNative(void) {
         "_$s8CodaCore12AccountStoreC10toggleLike7trackIDySi_tYaF");
     gMusicLibraryMetadata = YZLookupSymbol(
         "_$s8CodaCore12MusicLibraryOMa");
-    gSongCommentsSym = YZLookupSymbolShapeLogged(
-        "_$s8CodaCore12MusicLibraryO", "12songComments", "YaKF",
-        "songComments");
+    gSongCommentsSym = YZLookupSymbol(
+        "_$s8CodaCore12MusicLibraryO12songComments2id4sort6offset"
+        "6before5limitAA16SongCommentsPageVSi_AA15SongCommentSortO"
+        "SiSdSitYaKF");
+    if (!gSongCommentsSym) {
+        gSongCommentsSym = YZLookupSymbolShapeLogged(
+            "_$s8CodaCore12MusicLibraryO", "12songComments", "YaKF",
+            "songComments");
+    }
+    if (!gSongCommentsSym) {
+        NSString *foundName = nil;
+        gSongCommentsSym = YZLookupSymbolAny(
+            "songComments", "YaKF", "MusicLibraryO",
+            "songComments", &foundName);
+        // PlatformCatalogStore.comments is an instance method:
+        // context must be the shared instance, not a metatype.
+        gSongCommentsViaCatalog =
+            [foundName containsString:@"PlatformCatalogStore"];
+    }
+    gCatalogShared = YZLookupSymbol(
+        "_$s8CodaCore20PlatformCatalogStoreC6sharedACvpZ");
+    gAggregateRequestSym = YZLookupSymbolShapeLogged(
+        "_$s8CodaCore15AggregateSearchC", "7request", "YaKF",
+        "aggregateRequest");
+    if (!gAggregateRequestSym) {
+        gAggregateRequestSym = YZLookupSymbolAny(
+            "AggregateSearch", "YaKF", "7request",
+            "aggregateRequest", NULL);
+    }
+    gAggregateSearchMetadata = YZLookupSymbol(
+        "_$s8CodaCore15AggregateSearchCMa");
+    gRemoveUpcoming = YZLookupSymbolShapeLogged(
+        "_$s8CodaCore13PlayerServiceC", "removeUpcoming", "F",
+        "removeUpcoming");
     gPlaylistTracksSym = YZLookupSymbol(
         "_$s8CodaCore12MusicLibraryO14playlistTracks2op10playlistID"
         "8trackIDsySS_SiSaySiGtYaKF");
@@ -1005,11 +1104,14 @@ static void YZResolveNative(void) {
             "jumpToUpcoming");
     }
     YZLog(@"native resolve accountShared=%p accountMeta=%p "
-          @"toggleLike=%p songComments=%p playlistTracks=%p "
-          @"jumpUpcoming=%p musicLibraryMeta=%p",
+          @"toggleLike=%p songComments=%p viaCatalog=%d "
+          @"playlistTracks=%p jumpUpcoming=%p removeUpcoming=%p "
+          @"aggregateRequest=%p musicLibraryMeta=%p",
           (void *)gAccountShared, (void *)gAccountMetadata,
           (void *)gToggleLikeSym, (void *)gSongCommentsSym,
+          gSongCommentsViaCatalog,
           (void *)gPlaylistTracksSym, (void *)gJumpUpcoming,
+          (void *)gRemoveUpcoming, (void *)gAggregateRequestSym,
           (void *)gMusicLibraryMetadata);
 }
 static id YZAccountStore(void) {
@@ -1034,6 +1136,23 @@ static NSUInteger YZMusicLibraryContext(void) {
     typedef void *(*MetadataFn)(long);
     void *meta = ((MetadataFn)gMusicLibraryMetadata)(0);
     return (NSUInteger)meta;
+}
+
+static NSUInteger YZSongCommentsContext(void) {
+    YZResolveNative();
+    if (gSongCommentsViaCatalog && gCatalogShared) {
+        id store = (__bridge id)(*(void **)gCatalogShared);
+        uintptr_t p = (uintptr_t)store;
+        if (p && (p & 0xF) == 0 && p >= 0x100000000ULL)
+            return (NSUInteger)p;
+    }
+    return YZMusicLibraryContext();
+}
+static NSUInteger YZAggregateSearchContext(void) {
+    YZResolveNative();
+    if (!gAggregateSearchMetadata) return 0;
+    typedef void *(*MetadataFn)(long);
+    return (NSUInteger)((MetadataFn)gAggregateSearchMetadata)(0);
 }
 
 #pragma mark - Settings page
@@ -6363,15 +6482,17 @@ static NSUInteger YZMusicLibraryContext(void) {
     YZLog(@"playlist row tap track=%ld playlist=%ld sym=%p",
           (long)trackID, (long)playlistID,
           (void *)gPlaylistTracksSym);
-    if (gPlaylistTracksSym) {
-        [YZBridge addToPlaylistWithTrackID:trackID
-            playlistID:playlistID
-            fnPointer:(NSUInteger)gPlaylistTracksSym
-            context:YZMusicLibraryContext()
-            completion:^(BOOL ok, NSString *error) {
-                YZLog(@"addToPlaylist ok=%d error=%@", ok, error);
-            }];
+    if (!gPlaylistTracksSym) {
+        YZLog(@"addToPlaylist unavailable: symbol unresolved");
+        return;
     }
+    [YZBridge addToPlaylistWithTrackID:trackID
+        playlistID:playlistID
+        fnPointer:(NSUInteger)gPlaylistTracksSym
+        context:YZMusicLibraryContext()
+        completion:^(BOOL ok, NSString *error) {
+            YZLog(@"addToPlaylist ok=%d error=%@", ok, error);
+        }];
     [self togglePanel:0];   // native closes on save
 }
 
@@ -6381,6 +6502,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)buildCommentsPanel:(UIScrollView *)scroll {
+    YZResolveNative();
     NSInteger trackID = [self currentTrackID];
     CGFloat width = self.playerVC.view.bounds.size.width;
     CGFloat inset = 24;
@@ -6390,116 +6512,167 @@ static NSUInteger YZMusicLibraryContext(void) {
     loading.textAlignment = NSTextAlignmentCenter;
     [scroll addSubview:loading];
     scroll.contentSize = CGSizeMake(width, 120);
-    YZLog(@"comments panel track=%ld latest=%d sym=%p",
+    YZLog(@"comments panel track=%ld latest=%d sym=%p viaCatalog=%d",
           (long)trackID, self.commentsLatest,
-          (void *)gSongCommentsSym);
+          (void *)gSongCommentsSym, gSongCommentsViaCatalog);
     if (trackID == 0 || !gSongCommentsSym) {
-        loading.text = @"评论不可用";
+        loading.text = [NSString stringWithFormat:
+            @"评论不可用（track=%ld sym=%p）",
+            (long)trackID, (void *)gSongCommentsSym];
         return;
     }
+    [self loadCommentsTrackID:trackID scroll:scroll
+                   panelTrack:trackID allowFallback:YES];
+}
+
+/// Native chain: SongCommentsStore(track:) reads the track's own
+/// platform first; when that platform has no comments (plugin
+/// track, unsupported), SongCommentSources locates the same song
+/// on a comment-capable platform. Mirror it: direct call, then
+/// NetEase same-song search (AggregateSearch.request) and read
+/// comments by that ID.
+- (void)loadCommentsTrackID:(NSInteger)trackID
+                     scroll:(UIScrollView *)scroll
+                 panelTrack:(NSInteger)panelTrack
+              allowFallback:(BOOL)allowFallback {
+    CGFloat width = self.playerVC.view.bounds.size.width;
     __weak UIScrollView *weakScroll = scroll;
-    NSInteger panelTrack = trackID;
     [YZBridge loadCommentsWithTrackID:trackID
         latest:self.commentsLatest
         fnPointer:(NSUInteger)gSongCommentsSym
-        context:YZMusicLibraryContext()
+        context:YZSongCommentsContext()
         completion:^(NSArray<NSDictionary *> *rows, NSString *error) {
-        YZLog(@"comments loaded rows=%lu error=%@",
-              (unsigned long)rows.count, error);
+        YZLog(@"comments loaded track=%ld rows=%lu error=%@",
+              (long)trackID, (unsigned long)rows.count, error);
         if (self.panelMode != 2 ||
             self.panelTrackID != panelTrack) return;
         UIScrollView *scroll = weakScroll;
         if (!scroll) return;
-        for (UIView *sub in [scroll.subviews copy])
-            [sub removeFromSuperview];
-        CGFloat y = 12;
-        if (rows.count == 0) {
-            UILabel *empty = [self panelLabel:
-                error ? [NSString stringWithFormat:
-                    @"评论加载失败：%@", error]
-                      : @"还没有评论，来说说你的感受吧"
-                size:15 weight:UIFontWeightRegular alpha:0.6];
-            empty.frame = CGRectMake(inset, 40,
-                                     width - inset * 2, 48);
-            empty.numberOfLines = 0;
-            empty.textAlignment = NSTextAlignmentCenter;
-            [scroll addSubview:empty];
-            y = 110;
+        if (error && allowFallback && gAggregateRequestSym) {
+            NSString *keyword = [NSString stringWithFormat:@"%@ %@",
+                self.songTitle ?: @"", self.songArtist ?: @""];
+            YZLog(@"comments fallback search keyword=%@", keyword);
+            [YZBridge searchFirstTrackWithKeyword:keyword
+                fnPointer:(NSUInteger)gAggregateRequestSym
+                context:YZAggregateSearchContext()
+                completion:^(NSDictionary *hit) {
+                NSInteger foundID = [hit[@"id"] integerValue];
+                YZLog(@"comments fallback hit id=%ld name=%@ error=%@",
+                      (long)foundID, hit[@"name"], hit[@"error"]);
+                if (self.panelMode != 2 ||
+                    self.panelTrackID != panelTrack) return;
+                UIScrollView *scroll2 = weakScroll;
+                if (!scroll2) return;
+                if (foundID != 0 && foundID != trackID) {
+                    [self loadCommentsTrackID:foundID scroll:scroll2
+                                   panelTrack:panelTrack
+                                allowFallback:NO];
+                } else {
+                    [self renderCommentsRows:@[] error:error
+                                      scroll:scroll2 width:width];
+                }
+            }];
+            return;
         }
-        NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
-        fmt.dateStyle = NSDateFormatterMediumStyle;
-        fmt.timeStyle = NSDateFormatterNoStyle;
-        for (NSDictionary *row in rows) {
-            UIImageView *avatar = [[UIImageView alloc]
-                initWithFrame:CGRectMake(inset, y, 34, 34)];
-            avatar.contentMode = UIViewContentModeScaleAspectFill;
-            avatar.clipsToBounds = YES;
-            avatar.layer.cornerRadius = 17;
-            avatar.backgroundColor = [[UIColor whiteColor]
-                colorWithAlphaComponent:0.12];
-            [self panelLoadImage:row[@"avatar"] into:avatar];
-            [scroll addSubview:avatar];
-            UILabel *name = [self panelLabel:row[@"name"] ?: @""
-                size:13 weight:UIFontWeightSemibold alpha:0.7];
-            name.frame = CGRectMake(inset + 46, y,
-                                    width - inset * 2 - 46 - 70, 18);
-            [scroll addSubview:name];
-            double time = [row[@"time"] doubleValue];
-            UILabel *date = [self panelLabel:time > 0
-                ? [fmt stringFromDate:
-                    [NSDate dateWithTimeIntervalSince1970:time / 1000]]
-                : @"" size:11 weight:UIFontWeightRegular alpha:0.4];
-            date.frame = CGRectMake(inset + 46, y + 18,
-                                    width - inset * 2 - 46 - 70, 15);
-            [scroll addSubview:date];
-            UILabel *likes = [self panelLabel:
-                [NSString stringWithFormat:@"%@ %@",
-                    row[@"likes"] ?: @0,
-                    [row[@"liked"] boolValue] ? @"👍" : @"♡"]
-                size:12 weight:UIFontWeightRegular
-                alpha:[row[@"liked"] boolValue] ? 1 : 0.5];
-            likes.frame = CGRectMake(width - inset - 70, y, 70, 20);
-            likes.textAlignment = NSTextAlignmentRight;
-            [scroll addSubview:likes];
-            y += 40;
-            UILabel *content = [[UILabel alloc] init];
-            content.text = row[@"content"] ?: @"";
-            content.font = [UIFont systemFontOfSize:15];
-            content.textColor = [[UIColor whiteColor]
-                colorWithAlphaComponent:0.9];
-            content.numberOfLines = 0;
-            CGSize size = [content sizeThatFits:
-                CGSizeMake(width - inset * 2 - 46, CGFLOAT_MAX)];
-            content.frame = CGRectMake(inset + 46, y,
-                width - inset * 2 - 46, size.height);
-            [scroll addSubview:content];
-            y += size.height + 8;
-            for (NSString *reply in row[@"replies"] ?: @[]) {
-                UILabel *replyLabel = [[UILabel alloc] init];
-                replyLabel.text = reply;
-                replyLabel.font = [UIFont systemFontOfSize:13];
-                replyLabel.textColor = [[UIColor whiteColor]
-                    colorWithAlphaComponent:0.55];
-                replyLabel.numberOfLines = 0;
-                CGSize rsize = [replyLabel sizeThatFits:
-                    CGSizeMake(width - inset * 2 - 46 - 24,
-                               CGFLOAT_MAX)];
-                replyLabel.frame = CGRectMake(inset + 46 + 12, y + 8,
-                    width - inset * 2 - 46 - 24, rsize.height);
-                UIView *replyBg = [[UIView alloc] initWithFrame:
-                    CGRectMake(inset + 46, y,
-                        width - inset * 2 - 46, rsize.height + 16)];
-                replyBg.backgroundColor = [[UIColor whiteColor]
-                    colorWithAlphaComponent:0.06];
-                replyBg.layer.cornerRadius = 8;
-                [scroll addSubview:replyBg];
-                [scroll addSubview:replyLabel];
-                y += rsize.height + 24;
-            }
-            y += 16;
-        }
-        scroll.contentSize = CGSizeMake(width, y + 20);
+        [self renderCommentsRows:rows error:error
+                          scroll:scroll width:width];
     }];
+}
+
+- (void)renderCommentsRows:(NSArray<NSDictionary *> *)rows
+                     error:(NSString *)error
+                    scroll:(UIScrollView *)scroll
+                     width:(CGFloat)width {
+    CGFloat inset = 24;
+    for (UIView *sub in [scroll.subviews copy])
+        [sub removeFromSuperview];
+    CGFloat y = 12;
+    if (rows.count == 0) {
+        UILabel *empty = [self panelLabel:
+            error ? [NSString stringWithFormat:
+                @"评论加载失败：%@", error]
+                  : @"还没有评论，来说说你的感受吧"
+            size:15 weight:UIFontWeightRegular alpha:0.6];
+        empty.frame = CGRectMake(inset, 40,
+                                 width - inset * 2, 48);
+        empty.numberOfLines = 0;
+        empty.textAlignment = NSTextAlignmentCenter;
+        [scroll addSubview:empty];
+        y = 110;
+    }
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateStyle = NSDateFormatterMediumStyle;
+    fmt.timeStyle = NSDateFormatterNoStyle;
+    for (NSDictionary *row in rows) {
+        UIImageView *avatar = [[UIImageView alloc]
+            initWithFrame:CGRectMake(inset, y, 34, 34)];
+        avatar.contentMode = UIViewContentModeScaleAspectFill;
+        avatar.clipsToBounds = YES;
+        avatar.layer.cornerRadius = 17;
+        avatar.backgroundColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:0.12];
+        [self panelLoadImage:row[@"avatar"] into:avatar];
+        [scroll addSubview:avatar];
+        UILabel *name = [self panelLabel:row[@"name"] ?: @""
+            size:13 weight:UIFontWeightSemibold alpha:0.7];
+        name.frame = CGRectMake(inset + 46, y,
+                                width - inset * 2 - 46 - 70, 18);
+        [scroll addSubview:name];
+        double time = [row[@"time"] doubleValue];
+        UILabel *date = [self panelLabel:time > 0
+            ? [fmt stringFromDate:
+                [NSDate dateWithTimeIntervalSince1970:time / 1000]]
+            : @"" size:11 weight:UIFontWeightRegular alpha:0.4];
+        date.frame = CGRectMake(inset + 46, y + 18,
+                                width - inset * 2 - 46 - 70, 15);
+        [scroll addSubview:date];
+        UILabel *likes = [self panelLabel:
+            [NSString stringWithFormat:@"%@ %@",
+                row[@"likes"] ?: @0,
+                [row[@"liked"] boolValue] ? @"👍" : @"♡"]
+            size:12 weight:UIFontWeightRegular
+            alpha:[row[@"liked"] boolValue] ? 1 : 0.5];
+        likes.frame = CGRectMake(width - inset - 70, y, 70, 20);
+        likes.textAlignment = NSTextAlignmentRight;
+        [scroll addSubview:likes];
+        y += 40;
+        UILabel *content = [[UILabel alloc] init];
+        content.text = row[@"content"] ?: @"";
+        content.font = [UIFont systemFontOfSize:15];
+        content.textColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:0.9];
+        content.numberOfLines = 0;
+        CGSize size = [content sizeThatFits:
+            CGSizeMake(width - inset * 2 - 46, CGFLOAT_MAX)];
+        content.frame = CGRectMake(inset + 46, y,
+            width - inset * 2 - 46, size.height);
+        [scroll addSubview:content];
+        y += size.height + 8;
+        for (NSString *reply in row[@"replies"] ?: @[]) {
+            UILabel *replyLabel = [[UILabel alloc] init];
+            replyLabel.text = reply;
+            replyLabel.font = [UIFont systemFontOfSize:13];
+            replyLabel.textColor = [[UIColor whiteColor]
+                colorWithAlphaComponent:0.55];
+            replyLabel.numberOfLines = 0;
+            CGSize rsize = [replyLabel sizeThatFits:
+                CGSizeMake(width - inset * 2 - 46 - 24,
+                           CGFLOAT_MAX)];
+            replyLabel.frame = CGRectMake(inset + 46 + 12, y + 8,
+                width - inset * 2 - 46 - 24, rsize.height);
+            UIView *replyBg = [[UIView alloc] initWithFrame:
+                CGRectMake(inset + 46, y,
+                    width - inset * 2 - 46, rsize.height + 16)];
+            replyBg.backgroundColor = [[UIColor whiteColor]
+                colorWithAlphaComponent:0.06];
+            replyBg.layer.cornerRadius = 8;
+            [scroll addSubview:replyBg];
+            [scroll addSubview:replyLabel];
+            y += rsize.height + 24;
+        }
+        y += 16;
+    }
+    scroll.contentSize = CGSizeMake(width, y + 20);
 }
 
 - (void)buildQueuePanel:(UIScrollView *)scroll {
@@ -6534,10 +6707,38 @@ static NSUInteger YZMusicLibraryContext(void) {
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [row addTarget:self action:@selector(handleQueueRowTap:)
             forControlEvents:UIControlEventTouchUpInside];
+        UILongPressGestureRecognizer *lp =
+            [[UILongPressGestureRecognizer alloc]
+                initWithTarget:self
+                action:@selector(handleQueueRowLongPress:)];
+        lp.minimumPressDuration = 0.5;
+        [row addGestureRecognizer:lp];
         [scroll addSubview:row];
         y += 64;
     }
     scroll.contentSize = CGSizeMake(width, y + 20);
+}
+
+/// Native queue row context menu: 从待播清单移除
+/// (PlayerService.removeUpcoming(at:matching:)).
+- (void)handleQueueRowLongPress:(UILongPressGestureRecognizer *)lp {
+    if (lp.state != UIGestureRecognizerStateBegan) return;
+    YZResolveNative();
+    UIButton *row = (UIButton *)lp.view;
+    id svc = YZPlayerService();
+    NSInteger index = row.tag - 9000;
+    NSInteger trackID =
+        [objc_getAssociatedObject(row, "yzTrackID") integerValue];
+    YZLog(@"queue row longpress index=%ld track=%ld sym=%p",
+          (long)index, (long)trackID, (void *)gRemoveUpcoming);
+    if (svc && gRemoveUpcoming && YZInTextSegment(gRemoveUpcoming)) {
+        YZSwiftTwoInts(gRemoveUpcoming, svc, index, trackID);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.15 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            if (self.panelMode == 3) [self buildPanelContent];
+        });
+    }
 }
 
 - (void)handleQueueRowTap:(UIButton *)row {
