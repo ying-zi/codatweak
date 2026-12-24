@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.66";
+static NSString *const kVersion = @"YingziPlayer v1.5.67";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -1064,6 +1064,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 // covers the whole handoff, native opens exactly once, and
 // heavy tick work freezes until the rotation settles.
 @property (nonatomic, strong) UIView *rotationSnapshot;
+@property (nonatomic, strong) UIView *rotationBackdrop;
 @property (nonatomic, assign) NSTimeInterval orientationTransitionUntil;
 @property (nonatomic, assign) NSTimeInterval lastNativeOpenAssertAt;
 @property (nonatomic, assign) BOOL nativeOpenRequested;
@@ -1895,9 +1896,24 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIView *container = vc.view.superview;
     while (container && container.superview != window)
         container = container.superview;
+    // Square backdrop, long-side sized, cover-tinted: covers
+    // rotation corners under the still page (v1.5.67).
+    [self.rotationBackdrop removeFromSuperview];
+    UIView *backdrop = [[UIView alloc] init];
+    CGFloat side = MAX(b.width, b.height) + 80;
+    backdrop.bounds = CGRectMake(0, 0, side, side);
+    backdrop.center = CGPointMake(b.width / 2.0, b.height / 2.0);
+    backdrop.transform = CGAffineTransformMakeRotation(angle);
+    UIColor *tint = YZCoverBottomColor(self.capsuleCover.image ?: self.pendingCover);
+    backdrop.backgroundColor = tint ?: [UIColor blackColor];
+    backdrop.alpha = 0;
+    backdrop.userInteractionEnabled = NO;
+    self.rotationBackdrop = backdrop;
     if (container) {
-        [window insertSubview:page belowSubview:container];
+        [window insertSubview:backdrop belowSubview:container];
+        [window insertSubview:page aboveSubview:backdrop];
     } else {
+        [window addSubview:backdrop];
         [window addSubview:page];
     }
     [self refreshPlayer];
@@ -1917,6 +1933,38 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.bar.center = CGPointMake(b.width / 2.0 + off.x,
                                   b.height / 2.0 + off.y);
     self.bar.transform = CGAffineTransformMakeRotation(angle);
+    // Narrow player form NOW, not after landing: capsule
+    // frame/info/ring still held the wide form from the last
+    // portrait layout, so the return showed a wide capsule
+    // with title, then morphed narrow (8.25s recording).
+    CGFloat pw = b.height; // portrait width
+    CGFloat margin = pw * 0.07;
+    self.leftButton.frame =
+        CGRectMake(margin, 0, diameter, diameter);
+    self.rightButton.frame =
+        CGRectMake(pw - margin - diameter, 0, diameter, diameter);
+    for (UIButton *button in @[self.leftButton, self.rightButton]) {
+        UIView *disc = [button viewWithTag:7001];
+        disc.frame = button.bounds;
+        [button viewWithTag:7002].frame = button.bounds;
+        [self layoutGlassDisc:disc radius:diameter / 2];
+        [button viewWithTag:7002].layer.cornerRadius = diameter / 2;
+    }
+    CGFloat capsuleWidth = pw * 0.36;
+    self.capsuleMorphGeneration++;
+    self.capsuleAnimating = NO;
+    [self.capsule.layer removeAllAnimations];
+    self.capsule.frame = CGRectMake((pw - capsuleWidth) / 2, 0,
+                                    capsuleWidth, diameter);
+    [self layoutGlassDisc:self.capsule radius:diameter / 2];
+    self.capsulePlay.frame = self.capsule.bounds;
+    [self layoutCapsuleInfo];
+    self.capsuleInfo.alpha = 0;
+    self.capsuleRing.opacity = 0;
+    self.lastCapsuleInfoAlpha = 0;
+    self.capsuleTargetWidth = capsuleWidth;
+    self.lastBarWindowWidth = pw;
+    [self refreshBar]; // play icon, player form (return active)
     self.bar.alpha = 0;
     self.bar.hidden = NO;
     [window bringSubviewToFront:self.bar];
@@ -1935,6 +1983,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         animations:^{
             vc.view.alpha = 0;
             page.alpha = 1;
+            backdrop.alpha = 1;
             self.bar.alpha = 1;
         } completion:nil];
     return YES;
@@ -1971,6 +2020,8 @@ static NSUInteger YZMusicLibraryContext(void) {
             nvc.view.frame = w.bounds;
     }
     [self hideRestoreOverlay];
+    [self.rotationBackdrop removeFromSuperview];
+    self.rotationBackdrop = nil;
     [self resetPlayerViewForReuse];
     self.bar.transform = CGAffineTransformIdentity;
     self.bar.alpha = 1;
@@ -2004,17 +2055,20 @@ static NSUInteger YZMusicLibraryContext(void) {
             [NSDate timeIntervalSinceReferenceDate] + 0.6;
         UIView *snap = self.rotationSnapshot;
         if (snap && coordinator) {
-            UIInterfaceOrientation io =
-                window.windowScene.interfaceOrientation;
-            CGFloat angle =
-                (io == UIInterfaceOrientationLandscapeLeft)
-                ? M_PI_2 : -M_PI_2;
+            // v1.5.67: counter-rotate with the coordinator's
+            // OWN targetTransform inverted, never a guessed
+            // angle sign. The guessed sign matched the system
+            // rotation instead of cancelling it, so the
+            // snapshot spun diagonally over black
+            // (6.5/13/23s in the recording). Inverted target
+            // keeps the snapshot visually still and
+            // full-bleed while it crossfades out.
             [coordinator animateAlongsideTransition:
                 ^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
                 snap.center = CGPointMake(size.width / 2.0,
                                           size.height / 2.0);
-                snap.transform =
-                    CGAffineTransformMakeRotation(angle);
+                snap.transform = CGAffineTransformInvert(
+                    ctx.targetTransform);
                 snap.alpha = 0;
             } completion:^(id ctx) {
                 [self clearRotationSnapshot];
@@ -2040,23 +2094,26 @@ static NSUInteger YZMusicLibraryContext(void) {
         CGFloat diameter = size.width * 0.15;
         YZLog(@"native return: counter-rotating overlay");
         if (coordinator) {
+            // Bounds held (already portrait-sized); only
+            // centre + transform animate to identity, page
+            // stays visually still. The square backdrop
+            // staged under it covers the corners the still
+            // page exposes mid-rotation (black corner,
+            // 24.75s) with the cover-tinted colour.
+            UIView *backdrop = self.rotationBackdrop;
             [coordinator animateAlongsideTransition:
                 ^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-                page.bounds = CGRectMake(0, 0,
-                    size.width, size.height);
                 page.center = CGPointMake(size.width / 2.0,
                                           size.height / 2.0);
                 page.transform = CGAffineTransformIdentity;
-                bar.bounds = CGRectMake(0, 0,
-                    size.width, diameter);
                 bar.center = CGPointMake(size.width / 2.0,
-                    size.height -
-                    YZBarBottomWhitespace(34) - diameter / 2.0);
+                    size.height - YZBarBottomWhitespace(34) -
+                    diameter / 2.0);
                 bar.transform = CGAffineTransformIdentity;
+                backdrop.center = CGPointMake(size.width / 2.0,
+                                              size.height / 2.0);
+                backdrop.transform = CGAffineTransformIdentity;
             } completion:nil];
-        } else {
-            page.transform = CGAffineTransformIdentity;
-            bar.transform = CGAffineTransformIdentity;
         }
     } else {
         YZLog(@"transition: landscape->portrait direct, no cover");
@@ -2254,6 +2311,8 @@ static NSUInteger YZMusicLibraryContext(void) {
             self.bar.transform = CGAffineTransformIdentity;
             self.bar.alpha = 1;
             self.bar.hidden = NO;
+            [self.rotationBackdrop removeFromSuperview];
+            self.rotationBackdrop = nil;
             // Guard window: the host's
             // late shake/orientation re-request arrives after
             // landing on this route (it rotated the interface
