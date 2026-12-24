@@ -175,6 +175,173 @@ private struct YZThickClosure {
 // _OBJC_CLASS_$__TtC12YingziBridge8YZBridge while ObjC references
 // _OBJC_CLASS_$_YZBridge, an undefined flat-namespace symbol that
 // made dlopen fail on v1.1.
+
+// MARK: - Aggregate (all signed-in platforms) native data
+//
+// Native AddToPlaylistContent does NOT read only the active
+// account: platforms = AggregateMode.providers (every signed-in,
+// enabled platform that can save), own platform first, each with
+// AccountStore.createdPlaylists(on:) -- the active account's
+// userPlaylists for the active platform and
+// AggregateMode.libraries[provider].playlists for the rest
+// (loaded by AggregateMode.refresh, which
+// AccountStore.refreshLibrary also runs). Reading only
+// AccountStore.userPlaylists showed one platform's lists --
+// the user's screenshot shows 汽水音乐 section first, then
+// 酷我音乐「未找到这首歌」. Same for comments:
+// SongCommentSources.providers(for:) is every enabled platform
+// with comments+search in the user's order, own included.
+
+private func providerRaw(_ value: Any) -> String? {
+    if let raw = value as? String { return raw }
+    if let raw = mirrorChildren(value)["rawValue"] as? String {
+        return raw
+    }
+    return nil
+}
+
+private func providerList(_ value: Any?) -> [String] {
+    guard let value else { return [] }
+    let found = deepFind(value) { mirror in
+        (mirror.displayStyle == .collection ||
+         mirror.displayStyle == .set) &&
+        mirror.children.contains { providerRaw($0.value) != nil }
+    }
+    guard let found else { return [] }
+    return Mirror(reflecting: found).children.compactMap {
+        providerRaw($0.value)
+    }
+}
+
+private func providerName(_ raw: String) -> String {
+    switch raw {
+    case "netease": return "网易云音乐"
+    case "qq": return "QQ音乐"
+    case "kugou": return "酷狗音乐"
+    case "qishui": return "汽水音乐"
+    case "bodian": return "波点音乐"
+    case "kuwo": return "酷我音乐"
+    default: return raw
+    }
+}
+
+private func playlistFieldsList(_ value: Any?) -> [[String: Any]] {
+    guard let value else { return [] }
+    let array = deepFind(value) { mirror in
+        mirror.displayStyle == .collection &&
+        mirror.children.contains {
+            mirrorChildren($0.value)["name"] is String &&
+            mirrorChildren($0.value)["trackCount"] is Int
+        }
+    }
+    guard let array else { return [] }
+    return Mirror(reflecting: array).children.map {
+        mirrorChildren($0.value)
+    }
+}
+
+private func playlistRow(_ fields: [String: Any]) -> [String: Any]? {
+    guard let id = fields["id"] as? Int,
+          let name = fields["name"] as? String else { return nil }
+    var pic = ""
+    if let cover = fields["coverURL"] {
+        pic = deepFind(cover) { $0.subjectType == String.self }
+            as? String ?? ""
+    }
+    return ["id": id, "name": name, "pic": pic,
+            "count": fields["trackCount"] as? Int ?? 0]
+}
+
+private func likedIDList(_ value: Any?) -> [Int] {
+    guard let value else { return [] }
+    let set = deepFind(value) { $0.subjectType == Set<Int>.self }
+    return Array((set as? Set<Int>) ?? [])
+}
+
+/// One platform section exactly as native AddToPlaylistContent
+/// builds it: liked row + created playlists only.
+private func favoriteSection(provider: String, userID: String?,
+                             playlists: [[String: Any]],
+                             likedIDs: [Int]) -> [String: Any] {
+    var liked: [String: Any]? = nil
+    var created: [[String: Any]] = []
+    let uid = userID.flatMap(Int.init)
+    for fields in playlists {
+        guard let row = playlistRow(fields) else { continue }
+        if (fields["specialType"] as? Int) == 5 {
+            if liked == nil { liked = row }
+            continue
+        }
+        let subscribed = (fields["subscribed"] as? Bool) == true
+        if subscribed { continue }
+        var creatorID: Int? = nil
+        if let creator = fields["creator"],
+           let creatorStruct = structWithChild(creator, "userId") {
+            creatorID = mirrorChildren(creatorStruct)["userId"] as? Int
+        }
+        // Native isCreated: qishui !subscribed; NetEase creator
+        // must be the account; other platforms' creator ids are
+        // catalog-internal, subscribed already separates saved
+        // lists, so a non-subscribed list with a creator is own.
+        let isCreated: Bool
+        if provider == "qishui" {
+            isCreated = true
+        } else if provider == "netease" {
+            isCreated = uid != nil && creatorID == uid
+        } else {
+            isCreated = creatorID != nil || uid == nil
+        }
+        if isCreated { created.append(row) }
+    }
+    var section: [String: Any] = [
+        "provider": provider, "name": providerName(provider),
+        "playlists": created, "likedIDs": likedIDs,
+    ]
+    if let liked { section["liked"] = liked }
+    return section
+}
+
+private struct AggregateInfo {
+    var order: [String] = []
+    var disabled: Set<String> = []
+    var libraries: [String: (userID: String,
+                              playlists: [[String: Any]],
+                              likedIDs: [Int])] = [:]
+}
+
+private func aggregateInfo(_ aggregate: AnyObject?) -> AggregateInfo {
+    var info = AggregateInfo()
+    guard let aggregate else { return info }
+    info.order = providerList(childValue(aggregate, "order"))
+    info.disabled = Set(providerList(
+        childValue(aggregate, "disabledProviders")))
+    if let stored = childValue(aggregate, "libraries"),
+       let dict = deepFind(stored, match: {
+           $0.displayStyle == .dictionary
+       }) {
+        for element in Mirror(reflecting: dict).children {
+            let pair = mirrorChildren(element.value)
+            guard let key = pair["key"],
+                  let raw = providerRaw(key),
+                  let library = pair["value"] else { continue }
+            let fields = mirrorChildren(library)
+            info.libraries[raw] = (
+                userID: fields["userID"] as? String ?? "",
+                playlists: playlistFieldsList(fields["playlists"]),
+                likedIDs: likedIDList(fields["likedIDs"]))
+        }
+    }
+    return info
+}
+
+private func accountProvider(_ account: AnyObject) -> String {
+    guard let stored = childValue(account, "provider"),
+          let raw = deepFind(stored, match: {
+              $0.subjectType == String.self
+          }) as? String else { return "" }
+    return raw
+}
+
 @objc(YZBridge) final class YZBridge: NSObject {
 
     /// [[t: seconds, s: text, w: [[start, duration, text], ...]], ...]
@@ -507,6 +674,196 @@ private struct YZThickClosure {
                            source.last?.time ?? 0)
             } catch {
                 completion([], String(describing: error), false, 0, 0)
+            }
+        }
+    }
+
+
+    /// Track's own platform (Track.provider: platformSong
+    /// reference case, netease when there is no platform song).
+    @objc static func currentTrackProvider(_ service: AnyObject) -> String {
+        guard let stored = childValue(service, "currentTrack"),
+              let track = structWithChild(stored, "id"),
+              let song = mirrorChildren(track)["platformSong"],
+              let songStruct = structWithChild(song, "reference"),
+              let reference = mirrorChildren(songStruct)["reference"]
+        else { return "netease" }
+        // Enum case name: associated-value cases expose it as
+        // the child label, plain cases describe as the name.
+        if let label = Mirror(reflecting: reference).children.first?.label,
+           label != "netease" {
+            if label == "plugin" {
+                let found = deepFind(reference) { mirror in
+                    String(describing: mirror.subjectType)
+                        .contains("MusicProvider") &&
+                    mirror.children.contains {
+                        $0.label == "rawValue"
+                    }
+                }
+                if let found, let raw = providerRaw(found) {
+                    return raw
+                }
+            }
+            return label
+        }
+        let described = String(describing: reference)
+        for known in ["netease", "qq", "kugou", "qishui", "bodian"]
+        where described.hasPrefix(known) {
+            return known
+        }
+        return "netease"
+    }
+
+    /// All-platform favorite sections, own platform first, then
+    /// the user's platform order (native AddToPlaylistContent).
+    @objc static func favoriteSections(_ account: AnyObject,
+                                       aggregate: AnyObject?,
+                                       ownProvider: String)
+        -> [[String: Any]] {
+        let active = accountProvider(account)
+        var uid: Int? = nil
+        if let stored = childValue(account, "profile"),
+           let profile = structWithChild(stored, "userId") {
+            uid = mirrorChildren(profile)["userId"] as? Int
+        }
+        let info = aggregateInfo(aggregate)
+        var order = info.order.filter { !info.disabled.contains($0) }
+        if order.isEmpty { order = [active] }
+        // Own platform first, rest in user order (native).
+        order = order.filter { $0 == ownProvider } +
+            order.filter { $0 != ownProvider }
+        var sections: [[String: Any]] = []
+        for provider in order where !provider.isEmpty {
+            if provider == active {
+                guard uid != nil else { continue }
+                sections.append(favoriteSection(
+                    provider: provider,
+                    userID: uid.map(String.init),
+                    playlists: playlistFieldsList(
+                        childValue(account, "userPlaylists")),
+                    likedIDs: likedIDList(
+                        childValue(account, "likedTrackIDs"))))
+            } else if let library = info.libraries[provider] {
+                sections.append(favoriteSection(
+                    provider: provider, userID: library.userID,
+                    playlists: library.playlists,
+                    likedIDs: library.likedIDs))
+            }
+        }
+        return sections
+    }
+
+    /// Comment platform candidates in user order, own included
+    /// (native SongCommentSources.providers(for:) minus the
+    /// capability filter we cannot read; unsupported platforms
+    /// answer with an error and the panel moves on).
+    @objc static func commentProviders(_ aggregate: AnyObject?,
+                                       ownProvider: String)
+        -> [[String: Any]] {
+        let info = aggregateInfo(aggregate)
+        var order = info.order.filter {
+            $0 == ownProvider || !info.disabled.contains($0)
+        }
+        if !order.contains(ownProvider) {
+            order.insert(ownProvider, at: 0)
+        }
+        if order.isEmpty { order = [ownProvider] }
+        return order.map {
+            ["provider": $0, "name": providerName($0)]
+        }
+    }
+
+    @objc static func isLikedAny(_ account: AnyObject,
+                                 aggregate: AnyObject?,
+                                 trackID: Int) -> Bool {
+        if isLiked(account, trackID: trackID) { return true }
+        let info = aggregateInfo(aggregate)
+        return info.libraries.values.contains {
+            $0.likedIDs.contains(trackID)
+        }
+    }
+
+    /// Native AccountStore.refreshLibrary(force:) -- refreshes
+    /// the active library AND AggregateMode's other platforms,
+    /// which is what fills every favorite section.
+    @objc static func refreshLibrary(_ account: AnyObject,
+                                     fnPointer: UInt,
+                                     completion: @escaping () -> Void) {
+        guard fnPointer != 0 else { completion(); return }
+        typealias RefreshFn = (Bool) async -> Void
+        let thick = YZThickClosure(
+            fn: fnPointer,
+            context: Unmanaged.passUnretained(account).toOpaque())
+        let fn = unsafeBitCast(thick, to: RefreshFn.self)
+        Task { @MainActor in
+            _ = account
+            await fn(true)
+            completion()
+        }
+    }
+
+    /// All song hits (id+name) from host AggregateSearch.request.
+    /// Track stride comes from the host Track metadata's value
+    /// witness table (size/stride words), so every hit can be
+    /// matched by name instead of blindly taking the first.
+    /// The SearchPage value is leaked, never destroyed with a
+    /// guessed layout.
+    @objc static func searchTracks(keyword: String,
+                                   provider: String,
+                                   fnPointer: UInt,
+                                   context: UInt,
+                                   trackMetadata: UInt,
+                                   completion: @escaping ([[String: Any]]) -> Void) {
+        guard fnPointer != 0, !keyword.isEmpty else {
+            completion([]); return
+        }
+        let thick = YZThickClosure(
+            fn: fnPointer,
+            context: UnsafeRawPointer(bitPattern: context))
+        let fn = unsafeBitCast(thick, to: AggregateRequestFn.self)
+        Task { @MainActor in
+            do {
+                let page = try await fn(
+                    YZMusicProvider(rawValue: provider),
+                    keyword, .songs, 20, 0)
+                guard let buffer = page.w0 else {
+                    completion([]); return
+                }
+                let count = buffer.load(fromByteOffset: 16,
+                                        as: Int.self)
+                guard count > 0, count <= 200 else {
+                    completion([]); return
+                }
+                var stride = 0
+                if trackMetadata != 0,
+                   let meta = UnsafeRawPointer(
+                       bitPattern: trackMetadata) {
+                    // VWT sits one word before the metadata;
+                    // stride is its 10th word.
+                    let vwt = meta.load(fromByteOffset: -8,
+                                        as: UnsafeRawPointer?.self)
+                    if let vwt {
+                        stride = vwt.load(fromByteOffset: 72,
+                                          as: Int.self)
+                    }
+                }
+                if stride < 32 || stride > 2048 { stride = 0 }
+                var rows: [[String: Any]] = []
+                let hits = stride == 0 ? 1 : min(count, 20)
+                for i in 0..<hits {
+                    let element = buffer.advanced(
+                        by: 32 + i * stride)
+                    let id = element.load(as: Int.self)
+                    let words = element.load(
+                        fromByteOffset: 8, as: YZStringWords.self)
+                    let name = unsafeBitCast(words, to: String.self)
+                    if id != 0 {
+                        rows.append(["id": id, "name": name])
+                    }
+                }
+                completion(rows)
+            } catch {
+                completion([["error": String(describing: error)]])
             }
         }
     }
