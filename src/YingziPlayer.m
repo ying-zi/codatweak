@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.39";
+static NSString *const kVersion = @"YingziPlayer v1.5.40";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1042,6 +1042,11 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, strong) UIView *transitionCover;
 @property (nonatomic, strong) UIWindow *transitionWindow;
 @property (nonatomic, assign) BOOL transitionDrawerAnimating;
+// Return drawer landed: cover stays until the formal player
+// presentation settles underneath (removing it at drawer
+// completion flashed the still-presented native portrait
+// page, v1.5.39 video frame ~3.75s).
+@property (nonatomic, assign) BOOL returnDrawerLanded;
 // Last in-window portrait player render, cached on the way to
 // landscape; the return cover reuses it (off-window renders
 // of the player view come out black, v1.5.29 device video).
@@ -1086,6 +1091,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)install;
 - (void)tick;
 - (void)willTransitionToSize:(CGSize)size coordinator:(id)coordinator;
+- (void)correctTransitionCoverRotation;
 - (void)layoutTransitionCoverInWindow:(UIWindow *)window;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
 - (void)updateCapsuleRing;
@@ -1499,6 +1505,14 @@ static NSUInteger YZMusicLibraryContext(void) {
         [self tick];
     }
     if (window) [self layoutTransitionCoverInWindow:window];
+    [self correctTransitionCoverRotation];
+    if (self.returnDrawerLanded && [self isPlayerOpen] &&
+        self.portraitRestoreUntil == 0 &&
+        self.transitionCoverRemoveAt > now + 0.3) {
+        // Formal page settled under the identical cover:
+        // remove it shortly, no native page left to flash.
+        self.transitionCoverRemoveAt = now + 0.3;
+    }
     [self updateTransitionCover];
     if ([self isPlayerOpen]) {
         [self refreshLyricsOnly];
@@ -1651,6 +1665,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.transitionWindow.hidden = YES;
     self.transitionWindow = nil;
     self.transitionDrawerAnimating = NO;
+    self.returnDrawerLanded = NO;
     self.transitionCoverRemoveAt = 0;
     self.transitionCoverRemovalScheduled = NO;
     self.returnDrawerPending = NO;
@@ -1718,10 +1733,54 @@ static NSUInteger YZMusicLibraryContext(void) {
     coverWindow.hidden = NO;
     self.transitionWindow = coverWindow;
     self.transitionCover = cover;
+    // A separate window in the same scene still rotates with
+    // the scene (portrait-locked root VC does not stop it:
+    // v1.5.39 video, whole portrait page tilts diagonal).
+    // Counter-rotate the cover alongside the coordinator so
+    // it stays visually still; displayTick then corrects it
+    // per frame from the window presentation layer, exact
+    // sync with the system rotation, no guessed curve.
+    if (coordinator) {
+        __weak UIView *weakCover = cover;
+        [coordinator animateAlongsideTransition:
+            ^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                UIView *c = weakCover;
+                if (!c) return;
+                c.transform =
+                    CGAffineTransformInvert(ctx.targetTransform);
+                if (c.superview.bounds.size.width > 1) {
+                    c.center = CGPointMake(
+                        CGRectGetMidX(c.superview.bounds),
+                        CGRectGetMidY(c.superview.bounds));
+                }
+            } completion:nil];
+    }
+    [self correctTransitionCoverRotation];
     self.transitionCoverRemoveAt =
         [NSDate timeIntervalSinceReferenceDate] + 4.0;
     YZLog(@"transition: drawer cover shown drawer=%d",
           drawerImage != nil);
+}
+
+/// Per-frame exact counter-rotation: read the cover
+/// window's presentation-layer rotation (the system's own
+/// in-flight rotation) and apply its inverse to the cover,
+/// recentered on the superview. The snapshot page stays
+/// visually still while the host rotates underneath; then
+/// the drawer slide/push runs in portrait coordinates.
+- (void)correctTransitionCoverRotation {
+    UIView *cover = self.transitionCover;
+    UIWindow *win = self.transitionWindow;
+    if (!cover || !win || !cover.superview) return;
+    CALayer *pres = win.layer.presentationLayer ?: win.layer;
+    CATransform3D t = pres.transform;
+    CGFloat angle = atan2(t.m12, t.m11);
+    cover.transform = CGAffineTransformMakeRotation(-angle);
+    CGRect b = cover.superview.bounds;
+    if (b.size.width > 1 && b.size.height > 1) {
+        cover.center = CGPointMake(CGRectGetMidX(b),
+                                   CGRectGetMidY(b));
+    }
 }
 
 - (void)willTransitionToSize:(CGSize)size
@@ -1818,7 +1877,15 @@ static NSUInteger YZMusicLibraryContext(void) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             YZLog(@"transition: landscape layer released");
             if (strongSelf.transitionCover == cover) {
-                [strongSelf removeTransitionCoverNow];
+                // Do NOT remove yet: the native page may still
+                // be presented underneath in portrait and
+                // flashes (v1.5.39). The landed cover is the
+                // identical page; displayTick removes it once
+                // the formal presentation has settled.
+                strongSelf.transitionDrawerAnimating = NO;
+                strongSelf.returnDrawerLanded = YES;
+                strongSelf.transitionCoverRemoveAt =
+                    [NSDate timeIntervalSinceReferenceDate] + 4.0;
             } else {
                 [cover removeFromSuperview];
             }
