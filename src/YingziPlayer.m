@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.47";
+static NSString *const kVersion = @"YingziPlayer v1.5.48";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -406,6 +406,7 @@ static void YZSetSkeletonPulse(UIView *view, BOOL on) {
 @interface YZKaraokeLabel : UILabel
 @property (nonatomic, assign) double sweep;
 @property (nonatomic, assign) BOOL verticalCenter;
+@property (nonatomic, assign) CGFloat lineSpacing;
 @end
 
 @implementation YZKaraokeLabel
@@ -436,6 +437,7 @@ static void YZSetSkeletonPulse(UIView *view, BOOL on) {
     NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
     style.alignment = self.textAlignment;
     style.lineBreakMode = NSLineBreakByWordWrapping;
+    style.lineSpacing = self.lineSpacing;
     NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
         initWithString:text attributes:@{
             NSFontAttributeName: self.font,
@@ -497,10 +499,13 @@ static void YZSetSkeletonPulse(UIView *view, BOOL on) {
         // not the used rect: glyphs extend above the used rect,
         // and clipping there left the dim layer's top edge showing
         // as a shadow above the bright layer.
+        // Slack only 2pt (v1.5.48): the old +-8 reached into
+        // the next wrapped subline and brightened its left
+        // part early -- wrapped highlight looked cut/stacked.
         CGRect clip = CGRectMake(usedRect.origin.x + origin.x,
-            fragRect.origin.y + origin.y - 8,
+            fragRect.origin.y + origin.y - 2,
             MAX(0, clipRight - usedRect.origin.x),
-            fragRect.size.height + 16);
+            fragRect.size.height + 4);
         if (clip.size.width > 0) {
             [clips addObject:[NSValue valueWithCGRect:clip]];
         }
@@ -3115,7 +3120,8 @@ static NSUInteger YZMusicLibraryContext(void) {
         // in refreshPlayer once text/frame are known.
         UILabel *label = i == 1
             ? [[YZKaraokeLabel alloc] init] : [[UILabel alloc] init];
-        if (i == 1) ((YZKaraokeLabel *)label).verticalCenter = YES;
+        if (i == 1) { ((YZKaraokeLabel *)label).verticalCenter = YES;
+            ((YZKaraokeLabel *)label).lineSpacing = 4; }
         label.tag = 8021 + (NSInteger)i;
         label.textColor = [UIColor whiteColor];
         // Highlight row reads several sizes larger than the
@@ -4126,10 +4132,38 @@ static NSUInteger YZMusicLibraryContext(void) {
     } else {
         self.previewIndexValid = NO;
     }
+    // Wrapped lines get their real height (v1.5.48): equal
+    // quarters clipped the 28pt highlight when it wrapped to
+    // two sublines (needs ~72pt, slot was ~45) and it stacked
+    // over the next row. Highlight row stays anchored at the
+    // second slot; rows above/below shift around it.
+    CGFloat rowH[4], rowY[4];
     for (NSUInteger i = 0; i < 4; i++) {
         UILabel *label = [lyricArea viewWithTag:8021 + (NSInteger)i];
-        label.frame = CGRectMake(24, labelHeight * i,
-                                 width - 48, labelHeight);
+        NSString *t = i < lines.count ? lines[i] : @"";
+        if (i == 1 && label.text.length) t = label.text;
+        NSMutableParagraphStyle *ps =
+            [[NSMutableParagraphStyle alloc] init];
+        ps.lineBreakMode = NSLineBreakByWordWrapping;
+        ps.lineSpacing = i == 1 ? 4 : 2;
+        CGFloat th = t.length ? [t boundingRectWithSize:
+            CGSizeMake(width - 48, CGFLOAT_MAX)
+            options:NSStringDrawingUsesLineFragmentOrigin
+            attributes:@{NSFontAttributeName: label.font,
+                         NSParagraphStyleAttributeName: ps}
+            context:nil].size.height : 0;
+        CGFloat maxH = label.font.lineHeight * 2 +
+            (i == 1 ? 4 : 2) + 6;
+        rowH[i] = MIN(maxH, MAX(labelHeight, ceil(th) + 6));
+    }
+    rowY[1] = labelHeight;
+    rowY[0] = rowY[1] - rowH[0];
+    rowY[2] = rowY[1] + rowH[1];
+    rowY[3] = rowY[2] + rowH[2];
+    for (NSUInteger i = 0; i < 4; i++) {
+        UILabel *label = [lyricArea viewWithTag:8021 + (NSInteger)i];
+        label.frame = CGRectMake(24, rowY[i],
+                                 width - 48, rowH[i]);
         NSString *text = i < lines.count ? lines[i] : @"";
         if (i == 2 && text.length == 0) {
             text = [self lyricsConfirmedEmpty] ? @"暂无歌词" : @"";
@@ -4559,11 +4593,13 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// future max(0.30, 0.58 - 0.055*d), karaoke wipe on the active row.
 - (void)layoutFullLyrics:(UIScrollView *)full {
     [self refreshHostLyrics];
-    NSString *signature = [NSString stringWithFormat:@"%ld|%lu|%@|%d",
+    NSString *signature = [NSString stringWithFormat:
+        @"%ld|%lu|%@|%d|%.0fx%.0f",
         (long)self.hostLyricsTrackID,
         (unsigned long)self.hostLyrics.count,
         self.hostLyrics.firstObject[@"s"] ?: @"",
-        [self lyricsConfirmedEmpty]];
+        [self lyricsConfirmedEmpty],
+        full.bounds.size.width, full.bounds.size.height];
     CGFloat width = full.bounds.size.width;
     if (width <= 0) return;
     if (![signature isEqualToString:self.fullLyricsSig ?: @""]) {
@@ -4594,12 +4630,26 @@ static NSUInteger YZMusicLibraryContext(void) {
             label.lineBreakMode = NSLineBreakByWordWrapping;
             label.textAlignment = NSTextAlignmentCenter;
             label.font = font;
+            label.lineSpacing = 6;
             label.textColor = [UIColor whiteColor];
             label.text = self.hostLyrics[i][@"s"];
-            CGSize size = [label sizeThatFits:
-                CGSizeMake(width - 56, CGFLOAT_MAX)];
+            // Measure with the same paragraph style the karaoke
+            // draw uses (v1.5.48): sizeThatFits ignored the
+            // wrapped subline spacing, so long lines got short
+            // frames and the next row crowded/overlapped them.
+            NSMutableParagraphStyle *ps =
+                [[NSMutableParagraphStyle alloc] init];
+            ps.alignment = NSTextAlignmentCenter;
+            ps.lineBreakMode = NSLineBreakByWordWrapping;
+            ps.lineSpacing = 6;
+            CGFloat th = [label.text boundingRectWithSize:
+                CGSizeMake(width - 56, CGFLOAT_MAX)
+                options:NSStringDrawingUsesLineFragmentOrigin
+                attributes:@{NSFontAttributeName: font,
+                             NSParagraphStyleAttributeName: ps}
+                context:nil].size.height;
             label.frame = CGRectMake(28, y, width - 56,
-                                     MAX(size.height, fontSize * 1.2));
+                MAX(ceil(th) + 4, fontSize * 1.2));
             [full addSubview:label];
             UIImageView *frost = [[UIImageView alloc] init];
             frost.tag = 20000 + (NSInteger)i;
