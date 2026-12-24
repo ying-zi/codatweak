@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.91";
+static NSString *const kVersion = @"YingziPlayer v1.5.92";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -157,6 +157,19 @@ static NSString *const kVersion = @"YingziPlayer v1.5.91";
 // and re-requests portrait (original function, bypassing
 // our intercept) until the window is portrait, instead of
 // waiting for the watchdog to abort into a landscape host.
+// v1.5.92 (user recording 06): native-landscape return
+// landed on the custom page visually, first shake did
+// nothing, second shake rotated the whole interface to the
+// landscape library (the pre-open tab). The custom page was
+// only the restore overlay/cover: formal presentation never
+// happened, so geometry handling saw a tab page. Restore
+// only checked tabs.presentedViewController, but the native
+// player can hang off the root VC -- restore judged it
+// cleared, openPlayerAnimated refused on the foreign VC,
+// restore state was dropped and the overlay orphaned.
+// Restore now checks/dismisses foreign VCs on both roots
+// and keeps retrying until the player is formally open
+// (hard deadline), never dropping to a tab page silently.
 static void (*gOrigRequestGeometry)(id, SEL, id, id);
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
@@ -1167,6 +1180,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 // a deliberate close afterwards is never fought.
 @property (nonatomic, assign) NSTimeInterval landscapeNativeOpenUntil;
 @property (nonatomic, assign) NSTimeInterval portraitRestoreUntil;
+@property (nonatomic, assign) NSTimeInterval portraitRestoreHardDeadline;
 // Static snapshot cover over the native-landscape return
 // rotation + formal presentation (v1.5.87).
 @property (nonatomic, strong) UIView *transitionCover;
@@ -1849,7 +1863,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     for (int i = 0; i < 2; i++) {
         UIViewController *vc = roots[i].presentedViewController;
         while (vc) {
-            if (vc != self.playerVC) return vc;
+            if (vc != self.playerVC && !vc.isBeingDismissed)
+                return vc;
             vc = vc.presentedViewController;
         }
     }
@@ -3171,6 +3186,8 @@ static NSUInteger YZMusicLibraryContext(void) {
         }
         self.portraitRestoreUntil =
             [NSDate timeIntervalSinceReferenceDate] + 3.0;
+        self.portraitRestoreHardDeadline =
+            [NSDate timeIntervalSinceReferenceDate] + 8.0;
         YZLog(@"portrait: nativeShown=%d suspended=%d "
               @"pageIsPlayer=%d tab=%ld, restoring %@",
               nativeShown, self.landscapeSuspendedPlayer,
@@ -3184,9 +3201,9 @@ static NSUInteger YZMusicLibraryContext(void) {
         id svc = YZPlayerService();
         BOOL nativeShown = svc &&
             [YZBridge nativePlayerShown:svc];
-        UIViewController *presented = self.tabs.presentedViewController;
-        BOOL foreignPresented = presented &&
-            presented != self.playerVC;
+        UIViewController *presented =
+            [self foreignPresentedVC];
+        BOOL foreignPresented = presented != nil;
         if (nativeShown) {
             YZLog(@"portrait: closing native player setter=%d",
                   YZCloseNativePlayer());
@@ -3206,11 +3223,23 @@ static NSUInteger YZMusicLibraryContext(void) {
                 [window bringSubviewToFront:self.bar];
             }
         }
-        if (cleared || timedOut) {
+        if ((cleared || timedOut) &&
+            self.portraitRestoreToPlayer &&
+            ![self isPlayerOpen] && foreignPresented &&
+            [NSDate timeIntervalSinceReferenceDate] <
+                self.portraitRestoreHardDeadline) {
+            // Native page still in a presented chain (root
+            // or tabs): keep the overlay up and retry the
+            // formal presentation next tick instead of
+            // dropping restore state onto a tab page.
+            self.portraitRestoreUntil =
+                [NSDate timeIntervalSinceReferenceDate] + 0.5;
+            YZLog(@"portrait: restore waiting foreign VC");
+        } else if (cleared || timedOut) {
             self.portraitRestoreUntil = 0;
             if (self.portraitRestoreToPlayer &&
                 ![self isPlayerOpen] &&
-                !self.tabs.presentedViewController) {
+                ![self foreignPresentedVC]) {
                 YZLog(@"portrait: opening custom player "
                       @"(cleared=%d timedOut=%d)", cleared, timedOut);
                 // Unanimated: overlay already shows this exact
