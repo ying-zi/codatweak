@@ -28,7 +28,18 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.98";
+static NSString *const kVersion = @"YingziPlayer v1.5.99";
+// v1.5.99 settings entry fix: v1.5.98 walked only the
+// presented chain looking for a UINavigationController and
+// set leftBarButtonItem -- the settings sheet root is a
+// UIHostingController (NavigationStack inside), so it never
+// matched, and SwiftUI rebuilds nav items from toolbar state
+// and wipes leftBarButtonItem anyway (original fork learned
+// this: entry must be a UIButton direct subview of the nav
+// bar). Now: find the visible nav bar titled 设置 inside the
+// presented sheet, add the entry as its subview (root page
+// only; backItem means subpage, remove), tap pushes our page
+// onto the stack found in the sheet, modal fallback if none.
 // v1.5.98 autoplay + settings page. Root cause of autoplay
 // never firing (device logs, many launches): hostPlaying=0
 // but ratePlaying=1 -- the NowPlaying playback rate survives
@@ -1141,6 +1152,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL launchSequenceDone;
 @property (nonatomic, assign) BOOL autoplayDone;
 @property (nonatomic, assign) NSInteger autoplayAttempts;
+@property (nonatomic, weak) UIButton *settingsEntryButton;
 // Player was open when the host rotated to landscape (shake-to-
 // rotate Cover Flow): suspended until portrait returns.
 @property (nonatomic, assign) BOOL landscapeSuspendedPlayer;
@@ -3368,48 +3380,157 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 /// Settings entry, original-fork route: a top-left button on
-/// the host settings page pushes our settings page. The host
-/// settings sheet is a SwiftUI NavigationStack titled 设置;
-/// inject only on its root page and only when the left slot
-/// is empty, so subpage back buttons are never clobbered.
+/// the host settings page opens our settings page. The sheet
+/// root is a UIHostingController wrapping a NavigationStack
+/// (the nav controller is a CHILD inside it, never on the
+/// presented chain), and SwiftUI rebuilds navigation items
+/// from toolbar state, wiping any leftBarButtonItem we set.
+/// So the entry is a UIButton added as a direct subview of
+/// the visible navigation bar titled 设置 -- SwiftUI's nav
+/// item rebuilds do not touch bar subviews. Root page only:
+/// a backItem means a pushed subpage (or our own page), and
+/// the entry is removed so it never covers the back button.
 - (void)injectSettingsEntryIfNeeded:(UIWindow *)window {
+    UIViewController *presented = nil;
     UIViewController *vc = window.rootViewController;
     while (vc.presentedViewController) {
         vc = vc.presentedViewController;
-        if ([vc isKindOfClass:[UINavigationController class]]) {
-            UINavigationController *nav =
-                (UINavigationController *)vc;
-            if (nav.viewControllers.count != 1) continue;
-            UIViewController *top = nav.topViewController;
-            if (![top.title isEqualToString:@"设置"] &&
-                ![top.navigationItem.title isEqualToString:@"设置"])
-                continue;
-            if (top.navigationItem.leftBarButtonItem) return;
-            UIBarButtonItem *entry = [[UIBarButtonItem alloc]
-                initWithTitle:@"插件"
-                style:UIBarButtonItemStylePlain
-                target:self
-                action:@selector(openPluginSettings:)];
-            top.navigationItem.leftBarButtonItem = entry;
-            YZLog(@"settings: entry injected");
-            return;
-        }
+        if (vc != self.playerVC) presented = vc;
     }
+    if (!presented && self.tabs.presentedViewController &&
+        self.tabs.presentedViewController != self.playerVC) {
+        presented = self.tabs.presentedViewController;
+    }
+    NSInteger budget = 3000;
+    UINavigationBar *bar = presented
+        ? [self settingsNavBarInView:presented.view budget:&budget]
+        : nil;
+    if (!bar || bar.backItem) {
+        if (self.settingsEntryButton) {
+            [self.settingsEntryButton removeFromSuperview];
+            self.settingsEntryButton = nil;
+        }
+        return;
+    }
+    UIButton *entry = self.settingsEntryButton;
+    if (entry && entry.superview == bar) {
+        [bar bringSubviewToFront:entry];
+        return;
+    }
+    [entry removeFromSuperview];
+    entry = [UIButton buttonWithType:UIButtonTypeSystem];
+    [entry setTitle:@"插件" forState:UIControlStateNormal];
+    entry.tintColor = [UIColor colorWithRed:0.925
+                                      green:0.286
+                                       blue:0.286
+                                      alpha:1.0];
+    entry.titleLabel.font = [UIFont systemFontOfSize:17];
+    [entry addTarget:self
+              action:@selector(openPluginSettings:)
+    forControlEvents:UIControlEventTouchUpInside];
+    [entry sizeToFit];
+    CGRect f = entry.frame;
+    f.origin.x = 16;
+    f.origin.y = MAX(0, (44.0 - f.size.height) / 2.0);
+    f.size.width += 12;
+    f.size.height = MAX(f.size.height, 44.0);
+    f.origin.y = 0;
+    entry.frame = f;
+    entry.autoresizingMask =
+        UIViewAutoresizingFlexibleRightMargin |
+        UIViewAutoresizingFlexibleBottomMargin;
+    [bar addSubview:entry];
+    self.settingsEntryButton = entry;
+    YZLog(@"settings: entry injected as nav bar subview");
 }
 
-- (void)openPluginSettings:(UIBarButtonItem *)sender {
+/// Visible nav bar whose title is 设置 (topItem.title, or the
+/// large-title label SwiftUI renders inside the bar).
+- (UINavigationBar *)settingsNavBarInView:(UIView *)view
+                                   budget:(NSInteger *)budget {
+    if (!view || *budget <= 0) return nil;
+    (*budget)--;
+    if ([view isKindOfClass:[UINavigationBar class]]) {
+        UINavigationBar *bar = (UINavigationBar *)view;
+        if (bar.window && !bar.hidden && bar.alpha > 0.01 &&
+            [self navBarShowsSettings:bar]) return bar;
+    }
+    for (UIView *sub in view.subviews) {
+        UINavigationBar *found =
+            [self settingsNavBarInView:sub budget:budget];
+        if (found) return found;
+    }
+    return nil;
+}
+
+- (BOOL)navBarShowsSettings:(UINavigationBar *)bar {
+    if ([bar.topItem.title isEqualToString:@"设置"]) return YES;
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithObject:bar];
+    NSInteger budget = 300;
+    while (stack.count && budget-- > 0) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if ([v isKindOfClass:[UILabel class]] &&
+            [((UILabel *)v).text isEqualToString:@"设置"])
+            return YES;
+        [stack addObjectsFromArray:v.subviews];
+    }
+    return NO;
+}
+
+/// Nav controller inside the presented sheet (child of the
+/// hosting root), for pushing our settings page.
+- (UINavigationController *)navControllerIn:(UIViewController *)vc
+                                      depth:(NSInteger)depth {
+    if (!vc || depth > 6) return nil;
+    if ([vc isKindOfClass:[UINavigationController class]])
+        return (UINavigationController *)vc;
+    for (UIViewController *child in vc.childViewControllers) {
+        UINavigationController *found =
+            [self navControllerIn:child depth:depth + 1];
+        if (found) return found;
+    }
+    return nil;
+}
+
+- (void)openPluginSettings:(id)sender {
     UIWindow *window = [self hostWindow];
+    UIViewController *top = nil;
     UIViewController *vc = window.rootViewController;
     while (vc.presentedViewController) {
         vc = vc.presentedViewController;
-        if ([vc isKindOfClass:[UINavigationController class]]) {
-            YZSettingsViewController *settings =
-                [[YZSettingsViewController alloc] init];
-            [(UINavigationController *)vc
-                pushViewController:settings animated:YES];
-            return;
-        }
+        if (vc != self.playerVC) top = vc;
     }
+    if (!top) top = self.tabs.presentedViewController;
+    YZSettingsViewController *settings =
+        [[YZSettingsViewController alloc] init];
+    UINavigationController *nav = [self navControllerIn:top depth:0];
+    if (nav) {
+        [nav pushViewController:settings animated:YES];
+        YZLog(@"settings: pushed onto host stack");
+        return;
+    }
+    // No stack to push onto: present our own sheet so the
+    // switch is always reachable.
+    settings.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc]
+            initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                 target:self
+                                 action:@selector(closePluginSettings:)];
+    UINavigationController *own = [[UINavigationController alloc]
+        initWithRootViewController:settings];
+    [(top ?: window.rootViewController)
+        presentViewController:own animated:YES completion:nil];
+    YZLog(@"settings: presented modally (no host stack)");
+}
+
+- (void)closePluginSettings:(id)sender {
+    UIWindow *window = [self hostWindow];
+    UIViewController *vc = window.rootViewController;
+    while (vc.presentedViewController)
+        vc = vc.presentedViewController;
+    [vc dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)hideNativeChrome {
