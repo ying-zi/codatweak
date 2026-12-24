@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.78";
+static NSString *const kVersion = @"YingziPlayer v1.5.79";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -2130,9 +2130,12 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.manualDeadline = now + 4.0;
     self.manualAngle = angle;
     YZLog(@"manual landscape: enter angle=%.2f", angle);
-    // Crossfade, no blurred background (v1.5.46, user scheme):
-    // crisp portrait page stays still and fades out while the
-    // native landscape page rotates in over it and fades in.
+    // No blurred background (v1.5.46, user scheme). The
+    // portrait snapshot does NOT fade out (v1.5.79, user):
+    // fading it while the native page was still translucent
+    // let the tab page underneath flash through. It stays
+    // fully opaque under the rotating native page and is
+    // removed only once that page is opaque and covering.
     UIImage *img = [self renderedImageOfView:window];
     UIImageView *snap = [[UIImageView alloc]
         initWithFrame:window.bounds];
@@ -2216,7 +2219,7 @@ static NSUInteger YZMusicLibraryContext(void) {
                         vc.view.transform =
                             CGAffineTransformMakeRotation(s.manualAngle);
                         vc.view.alpha = 1;
-                        snap2.alpha = 0;
+                        // snap2.alpha stays 1: no fade-out.
                     } completion:^(BOOL finished) {
                         [snap2 removeFromSuperview];
                         if (s.manualSnapshot == snap2) {
