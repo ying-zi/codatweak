@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.26";
+static NSString *const kVersion = @"YingziPlayer v1.5.27";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -978,6 +978,12 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) NSTimeInterval lastLyricScroll;
 @property (nonatomic, assign) NSInteger scrubIndex;
 @property (nonatomic, assign) NSTimeInterval scrubHideAt;
+// Progress scrub (native logic, v1.5.27): tap does not seek;
+// press-and-hold shows the dot, dragging moves it, release seeks.
+@property (nonatomic, assign) BOOL progressScrubbing;
+@property (nonatomic, assign) double progressScrubFraction;
+@property (nonatomic, assign) CGFloat progressScrubStartX;
+@property (nonatomic, assign) double progressScrubStartFraction;
 @property (nonatomic, assign) BOOL swipeEligible;
 @property (nonatomic, assign) BOOL swipeCommitted;
 // YES from first follow-finger movement until rebound/commit
@@ -2645,12 +2651,30 @@ static NSUInteger YZMusicLibraryContext(void) {
     fill.backgroundColor = [UIColor whiteColor];
     fill.layer.cornerRadius = 1.5;
     [line addSubview:fill];
-    UITapGestureRecognizer *seekTap = [[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(handleProgressGesture:)];
-    [track addGestureRecognizer:seekTap];
-    UIPanGestureRecognizer *seekPan = [[UIPanGestureRecognizer alloc]
-        initWithTarget:self action:@selector(handleProgressGesture:)];
-    [track addGestureRecognizer:seekPan];
+    // Scrub dot: hidden until press-and-hold (native logic).
+    UIView *dot = [[UIView alloc] init];
+    dot.tag = 8053;
+    dot.backgroundColor = [UIColor whiteColor];
+    dot.layer.cornerRadius = 7;
+    dot.layer.shadowColor = [UIColor blackColor].CGColor;
+    dot.layer.shadowOpacity = 0.35;
+    dot.layer.shadowRadius = 3;
+    dot.layer.shadowOffset = CGSizeMake(0, 1);
+    dot.hidden = YES;
+    dot.userInteractionEnabled = NO;
+    [track addSubview:dot];
+    // Native progress logic (v1.5.27): a tap does NOT seek.
+    // Press-and-hold brings up the dot, dragging moves it to
+    // any position, releasing seeks. One long-press recognizer
+    // covers hold + drag + release; allowableMovement is
+    // unbounded so the drag is not cancelled mid-scrub.
+    UILongPressGestureRecognizer *scrub =
+        [[UILongPressGestureRecognizer alloc]
+            initWithTarget:self
+                    action:@selector(handleProgressGesture:)];
+    scrub.minimumPressDuration = 0.18;
+    scrub.allowableMovement = CGFLOAT_MAX;
+    [track addGestureRecognizer:scrub];
 
     // Favorite / comments / queue, right of the title row.
     NSArray<NSString *> *actionIcons =
@@ -3329,20 +3353,61 @@ static NSUInteger YZMusicLibraryContext(void) {
         }];
 }
 
-- (void)handleProgressGesture:(UIGestureRecognizer *)gesture {
+- (void)handleProgressGesture:(UILongPressGestureRecognizer *)gesture {
     UIView *track = gesture.view;
     if (!track || track.bounds.size.width <= 0) return;
-    if (gesture.state != UIGestureRecognizerStateEnded) return;
-    CGFloat x = [gesture locationInView:track].x;
-    double fraction = MAX(0, MIN(1, x / track.bounds.size.width));
+    UIView *dot = [track viewWithTag:8053];
+    UIView *fill = [track viewWithTag:8052];
+    CGFloat width = track.bounds.size.width;
     double duration = self.songDuration;
     if (duration <= 0) {
         duration = [self.nowPlayingInfo[
             MPMediaItemPropertyPlaybackDuration] doubleValue];
     }
-    if (duration > 0) {
-        YZSeekTo(fraction * duration);
-        [self resetClockTo:fraction * duration];
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        // Hold: dot appears at the current progress head.
+        double elapsed = [self playbackTime];
+        double fraction = duration > 0
+            ? MAX(0, MIN(1, elapsed / duration)) : 0;
+        self.progressScrubbing = YES;
+        self.progressScrubFraction = fraction;
+        self.progressScrubStartFraction = fraction;
+        self.progressScrubStartX =
+            [gesture locationInView:track].x;
+        dot.frame = CGRectMake(width * fraction - 7, 5, 14, 14);
+        dot.hidden = NO;
+        dot.transform = CGAffineTransformMakeScale(0.6, 0.6);
+        [UIView animateWithDuration:0.15 animations:^{
+            dot.transform = CGAffineTransformIdentity;
+        }];
+    } else if (gesture.state == UIGestureRecognizerStateChanged &&
+               self.progressScrubbing) {
+        // Drag: dot + fill follow the finger relative to where
+        // the hold started, so pressing away from the head does
+        // not jump the position.
+        CGFloat dx = [gesture locationInView:track].x -
+            self.progressScrubStartX;
+        double fraction = MAX(0, MIN(1,
+            self.progressScrubStartFraction + dx / width));
+        self.progressScrubFraction = fraction;
+        dot.frame = CGRectMake(width * fraction - 7, 5, 14, 14);
+        fill.frame = CGRectMake(0, 0, width * fraction, 3);
+    } else if (gesture.state == UIGestureRecognizerStateEnded &&
+               self.progressScrubbing) {
+        // Release: seek to the dot, dot goes away.
+        self.progressScrubbing = NO;
+        dot.hidden = YES;
+        if (duration > 0) {
+            double target = self.progressScrubFraction * duration;
+            YZSeekTo(target);
+            [self resetClockTo:target];
+        }
+        [self refreshPlayer];
+    } else if (gesture.state == UIGestureRecognizerStateCancelled ||
+               gesture.state == UIGestureRecognizerStateFailed) {
+        self.progressScrubbing = NO;
+        dot.hidden = YES;
+        [self refreshPlayer];
     }
 }
 
@@ -3606,8 +3671,10 @@ static NSUInteger YZMusicLibraryContext(void) {
     double elapsed = [self playbackTime];
     double fraction = duration > 0
         ? MAX(0, MIN(1, elapsed / duration)) : 0;
-    [root viewWithTag:8052].frame =
-        CGRectMake(0, 0, track.bounds.size.width * fraction, 3);
+    if (!self.progressScrubbing) {
+        [root viewWithTag:8052].frame =
+            CGRectMake(0, 0, track.bounds.size.width * fraction, 3);
+    }
 
     UIWindow *window = [self hostWindow];
     if (window && self.bar.superview == window) {
@@ -4119,7 +4186,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     UIView *track = [root viewWithTag:8050];
     double duration = self.songDuration;
-    if (duration > 0 && track.bounds.size.width > 0) {
+    if (!self.progressScrubbing && duration > 0 &&
+        track.bounds.size.width > 0) {
         [root viewWithTag:8052].frame = CGRectMake(0, 0,
             track.bounds.size.width *
                 MAX(0, MIN(1, now / duration)), 3);
