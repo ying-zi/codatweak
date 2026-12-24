@@ -28,7 +28,14 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.6.0";
+static NSString *const kVersion = @"YingziPlayer v1.6.1";
+// v1.6.1 settings entry capsule: the plain red 插件 text at
+// top-left now wears the same capsule as the host's 完成
+// button top-right. Its frame is measured live from that
+// button (mirrored to the left, same width/height/center),
+// so the pair stays symmetric whatever the host toolbar
+// metrics are; glass material + dynamic tint matches the
+// white capsule in light mode and adapts in dark.
 // v1.6.0 bar during player slide-in: presentation container
 // sometimes inserts above the window bar AFTER openPlayer's
 // same-runloop re-front; the 0.5s tick then misses the
@@ -3437,35 +3444,121 @@ static NSUInteger YZMusicLibraryContext(void) {
         return;
     }
     UIButton *entry = self.settingsEntryButton;
-    if (entry && entry.superview == bar) {
-        [bar bringSubviewToFront:entry];
-        return;
+    if (!entry || entry.superview != bar) {
+        [entry removeFromSuperview];
+        entry = [UIButton buttonWithType:UIButtonTypeCustom];
+        [entry setTitle:@"插件" forState:UIControlStateNormal];
+        UIColor *red = [UIColor colorWithRed:0.925
+                                       green:0.286
+                                        blue:0.286
+                                       alpha:1.0];
+        [entry setTitleColor:red forState:UIControlStateNormal];
+        [entry setTitleColor:[red colorWithAlphaComponent:0.55]
+                    forState:UIControlStateHighlighted];
+        entry.titleLabel.font =
+            [UIFont systemFontOfSize:17
+                              weight:UIFontWeightSemibold];
+        // Capsule glass, same recipe family as the bottom bar
+        // discs but tinted to the host toolbar capsule: near
+        // white in light mode, lifted gray in dark.
+        UIVisualEffectView *glass = [[UIVisualEffectView alloc]
+            initWithEffect:[UIBlurEffect effectWithStyle:
+                UIBlurEffectStyleSystemMaterial]];
+        glass.tag = 7010;
+        glass.userInteractionEnabled = NO;
+        glass.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth |
+            UIViewAutoresizingFlexibleHeight;
+        glass.layer.masksToBounds = YES;
+        glass.contentView.layer.masksToBounds = YES;
+        glass.contentView.backgroundColor =
+            [UIColor colorWithDynamicProvider:
+                ^UIColor *(UITraitCollection *traits) {
+                    return traits.userInterfaceStyle ==
+                            UIUserInterfaceStyleDark
+                        ? [UIColor colorWithWhite:1.0 alpha:0.16]
+                        : [UIColor colorWithWhite:1.0 alpha:0.72];
+                }];
+        [entry insertSubview:glass atIndex:0];
+        entry.layer.shadowColor = [UIColor blackColor].CGColor;
+        entry.layer.shadowOpacity = 0.10;
+        entry.layer.shadowRadius = 6;
+        entry.layer.shadowOffset = CGSizeMake(0, 1);
+        [entry addTarget:self
+                  action:@selector(openPluginSettings:)
+        forControlEvents:UIControlEventTouchUpInside];
+        entry.autoresizingMask =
+            UIViewAutoresizingFlexibleRightMargin |
+            UIViewAutoresizingFlexibleBottomMargin;
+        [bar addSubview:entry];
+        self.settingsEntryButton = entry;
+        YZLog(@"settings: entry injected as nav bar subview");
     }
-    [entry removeFromSuperview];
-    entry = [UIButton buttonWithType:UIButtonTypeSystem];
-    [entry setTitle:@"插件" forState:UIControlStateNormal];
-    entry.tintColor = [UIColor colorWithRed:0.925
-                                      green:0.286
-                                       blue:0.286
-                                      alpha:1.0];
-    entry.titleLabel.font = [UIFont systemFontOfSize:17];
-    [entry addTarget:self
-              action:@selector(openPluginSettings:)
-    forControlEvents:UIControlEventTouchUpInside];
-    [entry sizeToFit];
-    CGRect f = entry.frame;
-    f.origin.x = 16;
-    f.origin.y = MAX(0, (44.0 - f.size.height) / 2.0);
-    f.size.width += 12;
-    f.size.height = MAX(f.size.height, 44.0);
-    f.origin.y = 0;
-    entry.frame = f;
-    entry.autoresizingMask =
-        UIViewAutoresizingFlexibleRightMargin |
-        UIViewAutoresizingFlexibleBottomMargin;
-    [bar addSubview:entry];
-    self.settingsEntryButton = entry;
-    YZLog(@"settings: entry injected as nav bar subview");
+    // Mirror the host 完成 capsule: same size and vertical
+    // center, same inset from the left edge as it keeps from
+    // the right. Re-measured every tick (idempotent) so a
+    // late-appearing toolbar button or rotation re-aligns.
+    CGRect done = [self doneCapsuleFrameInBar:bar];
+    CGRect f;
+    if (!CGRectIsEmpty(done)) {
+        f = CGRectMake(bar.bounds.size.width - CGRectGetMaxX(done),
+                       done.origin.y,
+                       done.size.width, done.size.height);
+    } else {
+        f = CGRectMake(16, 0, 64, 48);
+        f.origin.y = MAX(0, (44.0 - f.size.height) / 2.0);
+    }
+    if (!CGRectEqualToRect(entry.frame, f)) entry.frame = f;
+    CGFloat radius = f.size.height / 2.0;
+    UIVisualEffectView *glass = [entry viewWithTag:7010];
+    glass.frame = entry.bounds;
+    glass.layer.cornerRadius = radius;
+    glass.layer.cornerCurve = kCACornerCurveContinuous;
+    glass.contentView.layer.cornerRadius = radius;
+    glass.contentView.layer.cornerCurve = kCACornerCurveContinuous;
+    entry.layer.shadowPath =
+        [UIBezierPath bezierPathWithRoundedRect:entry.bounds
+            cornerRadius:radius].CGPath;
+    [entry bringSubviewToFront:entry.titleLabel];
+    [bar bringSubviewToFront:entry];
+}
+
+/// Frame (in bar coordinates) of the host's 完成 capsule at
+/// top-right, measured from its label's control ancestor.
+/// Empty when not found / implausible; caller falls back.
+- (CGRect)doneCapsuleFrameInBar:(UINavigationBar *)bar {
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithObject:bar];
+    NSInteger budget = 400;
+    while (stack.count && budget-- > 0) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (v == self.settingsEntryButton) continue;
+        if ([v isKindOfClass:[UILabel class]] &&
+            [((UILabel *)v).text isEqualToString:@"完成"]) {
+            UIView *host = v;
+            while (host.superview && host.superview != bar &&
+                   ![host isKindOfClass:[UIControl class]])
+                host = host.superview;
+            CGRect f = [host convertRect:host.bounds toView:bar];
+            if (f.size.width >= 48 && f.size.width <= 96 &&
+                f.size.height >= 36 && f.size.height <= 58 &&
+                CGRectGetMidX(f) > bar.bounds.size.width / 2.0)
+                return f;
+            // Label only: pad to capsule metrics around it.
+            CGRect lf = [v convertRect:v.bounds toView:bar];
+            if (lf.size.width > 0 &&
+                CGRectGetMidX(lf) > bar.bounds.size.width / 2.0) {
+                CGFloat h = 48;
+                return CGRectMake(CGRectGetMidX(lf) - 32,
+                                  CGRectGetMidY(lf) - h / 2.0,
+                                  64, h);
+            }
+            return CGRectZero;
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    return CGRectZero;
 }
 
 /// Visible nav bar whose title is 设置 (topItem.title, or the
