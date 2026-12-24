@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.87";
+static NSString *const kVersion = @"YingziPlayer v1.5.88";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -104,6 +104,20 @@ static NSString *const kVersion = @"YingziPlayer v1.5.87";
 // A static snapshot of the custom page (in-page buttons
 // included) covers the rotation + formal presentation, so
 // the live page/bar refresh underneath is never visible.
+// v1.5.88 (user scheme): whatever the host orientation, the
+// landscape player always has the custom portrait page
+// solidified underneath it. On the native-landscape route
+// that underlayer is staged the moment the native player
+// opens (custom page + narrow bar, portrait-sized, rotated
+// upright, below the native container, kept refreshed), so
+// shake-back only fades the native page out -- nothing is
+// staged or refreshed at return time. Tap-cover / handle
+// dismiss is the other exit: the underlayer is torn down at
+// display rate the moment dismissal starts and the recorded
+// pre-open tab is restored, so the native slide-down reveals
+// the page the user opened it from, never the custom page.
+// Manual route (host portrait) already has its snapshot +
+// tab underlayer and is untouched.
 static NSUInteger gSupportedOverrideMask;
 static void (*gOrigRequestGeometry)(id, SEL, id, id);
 static void YZEnsureSupportedOverrideInstalled(void);
@@ -1177,6 +1191,10 @@ static NSUInteger YZMusicLibraryContext(void) {
 // and replayed after the crossfade (v1.5.87).
 @property (nonatomic, strong) id nativeReturnPrefs;
 @property (nonatomic, strong) id nativeReturnErrorHandler;
+// Solidified custom-portrait underlayer under the native
+// landscape player (v1.5.88) + tab to return to on dismiss.
+@property (nonatomic, assign) BOOL nativeUnderlayerStaged;
+@property (nonatomic, assign) NSInteger nativeUnderlayerReturnTab;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
 // Portrait safe-area top from the last portrait layout, and
 // the value frozen for a native-landscape return (v1.5.85).
@@ -1634,6 +1652,21 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (edge || (busy && now - self.transitionTickAt > 0.1)) {
         self.transitionTickAt = now;
         [self tick];
+    }
+    if (self.nativeUnderlayerStaged &&
+        !self.nativeReturnActive && window &&
+        [self isLandscapeWindow:window]) {
+        UIViewController *presented =
+            self.tabs.presentedViewController ?:
+            window.rootViewController.presentedViewController;
+        if (!presented || presented.isBeingDismissed ||
+            presented == self.playerVC) {
+            // Tap-cover / handle dismiss: slide-down must
+            // reveal the pre-open tab, not the underlayer.
+            [self teardownNativeUnderlayerRestoreTab:YES];
+            self.landscapePageIsPlayer = NO;
+            self.landscapeNativeWasShown = NO;
+        }
     }
     if (window) [self layoutTransitionCoverInWindow:window];
     [self correctTransitionCoverRotation];
@@ -2140,7 +2173,9 @@ static NSUInteger YZMusicLibraryContext(void) {
         ![self isPlayerOpen]) {
         return YES;
     }
-    if (![self isPlayerOpen] && ![self restoreOverlayPresent]) {
+    if (![self isPlayerOpen] &&
+        (![self restoreOverlayPresent] ||
+         self.nativeUnderlayerStaged)) {
         // Host-landscape native player (opened from the
         // landscape chrome bar) shaking back to portrait:
         // intercept and run the same crossfade return as the
@@ -2422,48 +2457,14 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 /// Native-landscape return, unified with the manual path
 /// (v1.5.52, user feedback): home/library/explore -> shake to
-/// host landscape -> tap chrome bar -> native landscape
-/// player -> shake back used to rotate the WHOLE interface
-/// with the native page sideways, unlike the player-page
-/// route's crossfade. Now intercept that shake too: crossfade
-/// in landscape coordinates exactly like exitManualLandscape
-/// (native page rotates out + fades, custom player + bar fade
-/// in, already upright for the portrait-held phone), close
-/// the native page hidden, then request portrait geometry
-/// ourselves; willTransitionToSize counter-animates the
-/// overlay transform to identity alongside the system
-/// rotation so the page stays visually still, and the normal
-/// portrait-edge restore presents it formally.
-- (void)startNativeLandscapeReturn {
-    UIWindow *window = [self hostWindow];
-    UIViewController *vc = [self nativePresentedVC];
-    if (!window || !vc || self.nativeReturnActive) return;
+/// Stage the custom portrait page + narrow bar under the
+/// native landscape player (v1.5.88 solidified underlayer).
+/// Also used by the shake-back return when the underlayer
+/// was not staged at open time (no presented VC then).
+- (void)stageCustomPortraitUnderNativeVC:(UIViewController *)vc
+                                  window:(UIWindow *)window
+                                   angle:(CGFloat)angle {
     CGSize b = window.bounds.size; // landscape W x H
-    UIInterfaceOrientation io =
-        window.windowScene.interfaceOrientation;
-    // Inverse of the manual-entry angle: landscapeRight was
-    // simulated by rotating the native page +90 in a portrait
-    // window, so portrait content in a landscapeRight window
-    // is rotated -90 to sit upright.
-    CGFloat angle = (io == UIInterfaceOrientationLandscapeLeft)
-        ? M_PI_2 : -M_PI_2;
-    NSInteger generation = ++self.nativeReturnGeneration;
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    self.nativeReturnActive = YES;
-    self.nativeReturnRotationStarted = NO;
-    self.nativeReturnAngle = angle;
-    // Freeze portrait layout metrics before the first
-    // refreshPlayer of the return (v1.5.85): prefer the last
-    // real portrait safe top; in landscape the side insets
-    // carry the same island/notch depth as a fallback.
-    self.nativeReturnSafeTop = self.portraitSafeTop > 0
-        ? self.portraitSafeTop
-        : MAX(window.safeAreaInsets.left,
-              window.safeAreaInsets.right);
-    self.nativeReturnDeadline = now + 6.0;
-    self.manualIgnoreGeometryUntil = now + 0.65;
-    YZLog(@"native return: start io=%ld angle=%.2f",
-          (long)io, angle);
     // Custom player as restore overlay, portrait-sized and
     // rotated upright under the native page, fading in.
     [self ensurePlayerVC];
@@ -2547,6 +2548,87 @@ static NSUInteger YZMusicLibraryContext(void) {
     } else {
         [window bringSubviewToFront:self.bar];
     }
+    self.nativeUnderlayerStaged = YES;
+    YZLog(@"landscape: custom portrait underlayer staged");
+}
+
+/// Tap-cover / handle dismiss exit: remove the underlayer
+/// before the native slide-down reveals anything, and put
+/// back the tab the native player was opened from.
+- (void)teardownNativeUnderlayerRestoreTab:(BOOL)restoreTab {
+    if (!self.nativeUnderlayerStaged) return;
+    self.nativeUnderlayerStaged = NO;
+    [self.playerVC.view removeFromSuperview];
+    [self resetPlayerViewForReuse];
+    self.bar.transform = CGAffineTransformIdentity;
+    self.bar.hidden = YES;
+    if (restoreTab && self.tabs &&
+        self.tabs.selectedIndex !=
+            self.nativeUnderlayerReturnTab) {
+        self.tabs.selectedIndex =
+            self.nativeUnderlayerReturnTab;
+    }
+    YZLog(@"landscape: underlayer torn down, back to tab %ld",
+          (long)self.nativeUnderlayerReturnTab);
+}
+
+/// host landscape -> tap chrome bar -> native landscape
+/// player -> shake back used to rotate the WHOLE interface
+/// with the native page sideways, unlike the player-page
+/// route's crossfade. Now intercept that shake too: crossfade
+/// in landscape coordinates exactly like exitManualLandscape
+/// (native page rotates out + fades, custom player + bar fade
+/// in, already upright for the portrait-held phone), close
+/// the native page hidden, then request portrait geometry
+/// ourselves; willTransitionToSize counter-animates the
+/// overlay transform to identity alongside the system
+/// rotation so the page stays visually still, and the normal
+/// portrait-edge restore presents it formally.
+- (void)startNativeLandscapeReturn {
+    UIWindow *window = [self hostWindow];
+    UIViewController *vc = [self nativePresentedVC];
+    if (!window || !vc || self.nativeReturnActive) return;
+    CGSize b = window.bounds.size; // landscape W x H
+    UIInterfaceOrientation io =
+        window.windowScene.interfaceOrientation;
+    // Inverse of the manual-entry angle: landscapeRight was
+    // simulated by rotating the native page +90 in a portrait
+    // window, so portrait content in a landscapeRight window
+    // is rotated -90 to sit upright.
+    CGFloat angle = (io == UIInterfaceOrientationLandscapeLeft)
+        ? M_PI_2 : -M_PI_2;
+    NSInteger generation = ++self.nativeReturnGeneration;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    self.nativeReturnActive = YES;
+    self.nativeReturnRotationStarted = NO;
+    self.nativeReturnAngle = angle;
+    // Freeze portrait layout metrics before the first
+    // refreshPlayer of the return (v1.5.85): prefer the last
+    // real portrait safe top; in landscape the side insets
+    // carry the same island/notch depth as a fallback.
+    self.nativeReturnSafeTop = self.portraitSafeTop > 0
+        ? self.portraitSafeTop
+        : MAX(window.safeAreaInsets.left,
+              window.safeAreaInsets.right);
+    self.nativeReturnDeadline = now + 6.0;
+    self.manualIgnoreGeometryUntil = now + 0.65;
+    YZLog(@"native return: start io=%ld angle=%.2f",
+          (long)io, angle);
+    if (self.nativeUnderlayerStaged) {
+        // Already solidified under the native page since it
+        // opened: shake-back stages nothing, refreshes
+        // nothing -- only the native page fades out.
+        self.nativeUnderlayerStaged = NO;
+        [self refreshPlayer];
+        [self syncCapsulePlayIcons];
+        YZLog(@"native return: underlayer already staged");
+    } else {
+        [self stageCustomPortraitUnderNativeVC:vc
+                                        window:window
+                                         angle:angle];
+        self.nativeUnderlayerStaged = NO;
+    }
+    UIView *page = self.playerVC.view;
     __weak typeof(self) weakSelf = self;
     // Duration follows the native pages' own rotation
     // (~0.3s frame-measured from the user's recording:
@@ -3033,7 +3115,8 @@ static NSUInteger YZMusicLibraryContext(void) {
         // in the main window; our full-screen modal player and
         // window-level bar covered it. Suspend both, remember
         // the player was open, leave native chrome as-is.
-        if (!self.bar.hidden) self.bar.hidden = YES;
+        if (!self.bar.hidden && !self.nativeUnderlayerStaged)
+            self.bar.hidden = YES;
         if ([self isPlayerOpen]) {
             self.landscapeSuspendedPlayer = YES;
             YZLog(@"landscape: suspending custom player + bar");
@@ -3076,6 +3159,31 @@ static NSUInteger YZMusicLibraryContext(void) {
             [self startLandscapeRevealInWindow:window];
             if (!self.landscapeNativeWasShown) {
                 YZLog(@"landscape: native player opened");
+                // Record where tap-cover dismiss must land,
+                // then solidify the custom portrait page
+                // underneath (v1.5.88).
+                self.nativeUnderlayerReturnTab =
+                    self.landscapeTabIndex;
+                UIViewController *nvc =
+                    [self nativePresentedVC];
+                if (nvc && !self.nativeUnderlayerStaged &&
+                    !self.manualLandscape) {
+                    UIInterfaceOrientation io =
+                        window.windowScene.interfaceOrientation;
+                    CGFloat angle =
+                        (io == UIInterfaceOrientationLandscapeLeft)
+                        ? M_PI_2 : -M_PI_2;
+                    [self stageCustomPortraitUnderNativeVC:nvc
+                                                    window:window
+                                                     angle:angle];
+                }
+            }
+            if (self.nativeUnderlayerStaged) {
+                // Keep the underlayer current (cover, title,
+                // lyrics, play icon) so shake-back reveals
+                // the live page, not a stale staging.
+                [self refreshPlayer];
+                [self syncCapsulePlayIcons];
             }
             self.landscapePageIsPlayer = YES;
         } else if (self.landscapeNativeOpenUntil > 0 &&
@@ -3089,6 +3197,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             // Native player closed inside landscape: page is
             // the underlying tab again, in real time.
             YZLog(@"landscape: native player closed");
+            [self teardownNativeUnderlayerRestoreTab:YES];
             self.landscapePageIsPlayer = NO;
             self.landscapeSuspendedPlayer = NO;
             self.landscapeNativeOpenUntil = 0;
