@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.41";
+static NSString *const kVersion = @"YingziPlayer v1.5.42";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1654,7 +1654,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.landscapeRevealPending = NO;
 }
 
-/// Drawer cover in the HOST window (v1.5.41). The own-window
+/// Drawer cover in the HOST window (v1.5.42). The own-window
 /// scheme (v1.5.39/40) could never be positioned right: the
 /// scene rotates the cover window's root view, not the window
 /// layer, so the per-frame correction read angle 0, reset the
@@ -1680,13 +1680,29 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (portrait.width > portrait.height) {
         portrait = CGSizeMake(portrait.height, portrait.width);
     }
-    CGRect frame = CGRectMake(0, 0, portrait.width, portrait.height);
+    // Square cover, side = long screen edge (v1.5.42): a
+    // portrait-size cover in landscape only covered the
+    // center band, both sides showed the landscape page --
+    // the double-layer residual in the v1.5.42 video. The
+    // square covers the whole screen in either orientation;
+    // sides are the same image aspect-filled and darkened
+    // (extension, like the immersive cover), foreground is
+    // the exact portrait page, never zoomed.
+    CGFloat side = MAX(portrait.width, portrait.height) + 80;
+    CGRect frame = CGRectMake(0, 0, side, side);
     UIView *cover = [[UIView alloc] initWithFrame:frame];
     cover.backgroundColor = [UIColor blackColor];
     cover.userInteractionEnabled = NO;
     cover.clipsToBounds = YES;
-    CGPoint center = CGPointMake(portrait.width / 2.0,
-                                 portrait.height / 2.0);
+    CGPoint center = CGPointMake(side / 2.0, side / 2.0);
+    UIImageView *ext = [[UIImageView alloc] initWithFrame:frame];
+    ext.image = stillImage;
+    ext.contentMode = UIViewContentModeScaleAspectFill;
+    ext.clipsToBounds = YES;
+    [cover addSubview:ext];
+    UIView *dim = [[UIView alloc] initWithFrame:frame];
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    [cover addSubview:dim];
     UIImageView *still = [self transitionLayerWithImage:stillImage
         size:portrait center:center tag:2];
     [cover addSubview:still];
@@ -1733,7 +1749,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// visually still while the host rotates underneath; then
 /// the drawer slide/push runs in portrait coordinates.
 - (void)correctTransitionCoverRotation {
-    // Intentionally empty (v1.5.41): the coordinator
+    // Intentionally empty (v1.5.42): the coordinator
     // animateAlongsideTransition in showDrawerCover is the
     // only rotation driver. The old per-frame version read
     // the cover WINDOW layer angle (always 0 -- the scene
@@ -1759,7 +1775,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.landscapeRevealPending = YES;
         YZLog(@"transition: pre-cover portrait->landscape");
     } else {
-        // Return trip: NO cover at all (user scheme v1.5.41).
+        // Return trip: NO cover at all (user scheme v1.5.42).
         // The host already lands directly on the correct
         // portrait page; the extra portrait image pushing up
         // over it and then vanishing was the whole problem.
@@ -1795,7 +1811,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         [NSDate timeIntervalSinceReferenceDate] + 4.0;
     YZLog(@"transition: landscape reveal slide-down");
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.55 delay:0.45
+    [UIView animateWithDuration:0.5 delay:0.15
         options:UIViewAnimationOptionCurveEaseInOut
         animations:^{ cover.center = end; }
         completion:^(BOOL finished) {
@@ -1813,7 +1829,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         return;
     self.returnDrawerPending = NO;
     (void)window;
-    // No second drawer layer (v1.5.41): the cover itself is
+    // No second drawer layer (v1.5.42): the cover itself is
     // the portrait page, already rotating upright with the
     // interface over the landscape page. The old dimmed
     // backdrop + identical drawer pushed over it was the
