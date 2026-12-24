@@ -2877,10 +2877,14 @@ static NSUInteger YZMusicLibraryContext(void) {
     volume.tag = 8108;
     volume.showsRouteButton = NO;
     [ls addSubview:volume];
-    MPRoutePickerView *route = [[MPRoutePickerView alloc] init];
+    // AVKit route picker via runtime lookup: no extra link dep.
+    Class routeClass = NSClassFromString(@"MPRoutePickerView");
+    UIView *route = routeClass ? [[routeClass alloc] init]
+                               : [[UIView alloc] init];
     route.tag = 8109;
-    route.tintColor = [UIColor whiteColor];
-    route.activeTintColor = [UIColor whiteColor];
+    if ([route respondsToSelector:@selector(setTintColor:)]) {
+        route.tintColor = [UIColor whiteColor];
+    }
     [ls addSubview:route];
     for (NSInteger t = 8110; t <= 8111; t++) {
         UILabel *time = [[UILabel alloc] init];
