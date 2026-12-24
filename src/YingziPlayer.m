@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.81";
+static NSString *const kVersion = @"YingziPlayer v1.5.82";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -1111,6 +1111,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
+@property (nonatomic, assign) BOOL swipeNoPrevious;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *coverCache;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *bgCache;
 // Neighbor precache is keyed by the neighbor rows themselves, not
@@ -3766,11 +3767,24 @@ static NSUInteger YZMusicLibraryContext(void) {
     else [self openPlayer];
 }
 
+/// Live check: is there really no previous track? The cached
+/// neighbor pair can lag a track change, and an empty prev row
+/// means the host previous() is a no-op (first track in list) --
+/// swiping down must rebound, not fake a switch with a skeleton
+/// page for the same song (device feedback v1.5.81).
+- (BOOL)liveHasNoPreviousTrack {
+    id svc = YZPlayerService();
+    if (!svc) return NO;
+    NSArray<NSDictionary *> *rows = [YZBridge neighborRows:svc];
+    return rows.count == 2 && rows[0].count == 0;
+}
+
 - (void)handleCapsulePan:(UIPanGestureRecognizer *)pan {
     if (pan.state != UIGestureRecognizerStateEnded) return;
     CGPoint t = [pan translationInView:self.capsule];
     if (fabs(t.x) > 48 && fabs(t.x) > fabs(t.y) * 1.5) {
-        if (t.x < 0) YZNextTrack(); else YZPreviousTrack();
+        if (t.x < 0) YZNextTrack();
+        else if (![self liveHasNoPreviousTrack]) YZPreviousTrack();
     } else if (t.y < -40 && ![self isPlayerOpen]) {
         [self openPlayer];
     }
@@ -4602,6 +4616,8 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.swipePreviewKey = nil;
         // Bottom band (title/progress/bar) keeps its touches.
         self.swipeEligible = start.y < height - 170;
+        self.swipeNoPrevious = self.swipeEligible &&
+            [self liveHasNoPreviousTrack];
         if (self.swipeEligible) {
             // Use the pair preloaded when this track started and
             // the host refreshed the upcoming list; do not read
@@ -4619,6 +4635,16 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (fabs(dy) < fabs(dx) * 1.2 && fabs(dy) < 24) return;
         NSInteger direction = dy < 0 ? -1 : 1;
         self.swipeActive = YES;
+        if (direction > 0 && self.swipeNoPrevious) {
+            // No previous track: rubber-band only. No skeleton
+            // preview pretending a switch is coming; release
+            // rebounds to the same song.
+            preview.hidden = YES;
+            self.swipePreviewKey = nil;
+            self.swipeDirection = direction;
+            [self applySwipeOffset:MIN(dy * 0.3, 100) root:view];
+            return;
+        }
         [self prepareSwipePreview:direction root:view];
         // No neighbor in queue (daily-recommend style sources
         // prepare the next track only after this one ends) must
@@ -4651,6 +4677,11 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat velocity = [pan velocityInView:view].y;
     BOOL commit = fabs(dy) > fabs(dx) &&
         (fabs(dy) > 90 || fabs(velocity) > 600);
+    if (commit && dy > 0 &&
+        (self.swipeNoPrevious || [self liveHasNoPreviousTrack])) {
+        commit = NO;   // rebound: there is no previous track
+        YZLog(@"swipe down rebound: no previous track");
+    }
     if (!commit) {
         [UIView animateWithDuration:0.4 delay:0
             usingSpringWithDamping:0.8
