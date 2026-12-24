@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.77";
+static NSString *const kVersion = @"YingziPlayer v1.5.78";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -40,7 +40,13 @@ static NSString *const kVersion = @"YingziPlayer v1.5.77";
 //    detection). Supported orientations are held portrait
 //    after the native return until the next shake, so the
 //    host pin cannot late-rotate the interface (black
-//    corners); released at that shake, which then owns it.
+//    corners). v1.5.78: that portrait hold is NOT released
+//    at the next player shake -- releasing it let the host's
+//    still-landscape forced mask rotate the interface under
+//    the manual page on presentation changes (upside-down /
+//    stuck on repeated shakes, native-landscape route only).
+//    The hold survives manual round trips and is released
+//    only when a tab-page shake passes to the host.
 static NSUInteger gSupportedOverrideMask;
 static void YZEnsureSupportedOverrideInstalled(void);
 static void YZSetSupportedOverride(NSUInteger mask);
@@ -1096,6 +1102,11 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) CGFloat nativeReturnAngle;
 @property (nonatomic, assign) NSInteger nativeReturnGeneration;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
+// Portrait hold left by a native-landscape return: host's own
+// forced mask is still landscape, so supported orientations
+// must stay pinned portrait through manual round trips.
+@property (nonatomic, assign) BOOL nativePortraitHold;
+@property (nonatomic, assign) NSTimeInterval lastPortraitReassertAt;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -2038,7 +2049,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     if (self.manualLandscape) {
         if (now - self.manualEnteredAt < 0.7) return YES;
-        YZSetSupportedOverride(0);
+        if (!self.nativePortraitHold) YZSetSupportedOverride(0);
         [self exitManualLandscape];
         return YES;
     }
@@ -2060,6 +2071,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             [self startNativeLandscapeReturn];
             return YES;
         }
+        self.nativePortraitHold = NO;
         YZSetSupportedOverride(0);
         [self refreshSupportedOrientations];
         return NO;
@@ -2070,7 +2082,16 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     CGFloat angle = (mask & UIInterfaceOrientationMaskLandscapeLeft)
         ? -M_PI_2 : M_PI_2;
-    YZSetSupportedOverride(0);
+    if (self.nativePortraitHold) {
+        // Interface must stay portrait for the manual page;
+        // clearing the hold here is what let the host rotate
+        // underneath it on the native-landscape route.
+        YZEnsureSupportedOverrideInstalled();
+        YZSetSupportedOverride(UIInterfaceOrientationMaskPortrait);
+        [self refreshSupportedOrientations];
+    } else {
+        YZSetSupportedOverride(0);
+    }
     [self enterManualLandscapeWithAngle:angle];
     return YES;
 }
@@ -2467,6 +2488,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         initWithInterfaceOrientations:
             UIInterfaceOrientationMaskPortrait];
     YZEnsureSupportedOverrideInstalled();
+    self.nativePortraitHold = YES;
     YZSetSupportedOverride(UIInterfaceOrientationMaskPortrait);
     [self refreshSupportedOrientations];
     self.bypassNextGeometry = YES;
@@ -2510,6 +2532,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.nativeReturnRotationStarted = NO;
     self.nativeReturnDeadline = 0;
     self.bypassNextGeometry = NO;
+    self.nativePortraitHold = NO;
     YZSetSupportedOverride(0);
     [self refreshSupportedOrientations];
     YZLog(@"native return: abort (%@)", reason);
@@ -2754,6 +2777,41 @@ static NSUInteger YZMusicLibraryContext(void) {
         }
     }
     if ([self isLandscapeWindow:window]) {
+        if (self.manualLandscape || self.manualExiting) {
+            // Leaked host rotation under the manual page
+            // (native-landscape route): never run landscape
+            // navigation over it -- re-pin portrait and ask
+            // the scene back, throttled. Manual state and
+            // the rotated native page stay untouched.
+            NSTimeInterval now2 =
+                [NSDate timeIntervalSinceReferenceDate];
+            if (now2 - self.lastPortraitReassertAt > 1.0) {
+                self.lastPortraitReassertAt = now2;
+                self.nativePortraitHold = YES;
+                YZEnsureSupportedOverrideInstalled();
+                YZSetSupportedOverride(
+                    UIInterfaceOrientationMaskPortrait);
+                [self refreshSupportedOrientations];
+                Class prefsClass = NSClassFromString(
+                    @"UIWindowSceneGeometryPreferencesIOS");
+                UIWindowScene *scene = window.windowScene;
+                if (scene && prefsClass) {
+                    id prefs = [[prefsClass alloc]
+                        initWithInterfaceOrientations:
+                            UIInterfaceOrientationMaskPortrait];
+                    self.bypassNextGeometry = YES;
+                    YZLog(@"manual landscape: leaked rotation, "
+                          @"re-asserting portrait");
+                    [scene requestGeometryUpdateWithPreferences:prefs
+                        errorHandler:^(NSError *error) {
+                            self.bypassNextGeometry = NO;
+                            YZLog(@"manual landscape: portrait "
+                                  @"re-assert error %@", error);
+                        }];
+                }
+            }
+            return;
+        }
         if (self.nativeReturnActive) {
             // Unified return in flight: do not hide the bar,
             // suspend the player or follow landscape nav --
