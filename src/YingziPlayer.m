@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.35";
+static NSString *const kVersion = @"YingziPlayer v1.5.36";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1037,6 +1037,10 @@ static NSUInteger YZMusicLibraryContext(void) {
 // landscape page expands from center + fades, portrait page
 // drawer-pushes up from the bottom like a capsule tap.
 @property (nonatomic, assign) BOOL returnDrawerPending;
+// Portrait->landscape (user scheme v1.5.36): native landscape
+// page renders underneath first, then the portrait player
+// cover slides DOWN off it like a dismiss, revealing it.
+@property (nonatomic, assign) BOOL landscapeRevealPending;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1622,6 +1626,8 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.transitionCoverRemovalScheduled = NO;
         self.transitionCoverRemoveAt =
             [NSDate timeIntervalSinceReferenceDate] + 4.0;
+        self.transitionCover.transform = CGAffineTransformIdentity;
+        self.transitionCover.alpha = 1;
         [window bringSubviewToFront:self.transitionCover];
         [self layoutTransitionCoverInWindow:window];
         return;
@@ -1711,6 +1717,8 @@ static NSUInteger YZMusicLibraryContext(void) {
         // cover layers so the (perfect) landscape cover is the
         // plain portrait snapshot again.
         self.returnDrawerPending = NO;
+        self.transitionCover.transform = CGAffineTransformIdentity;
+        self.transitionCover.alpha = 1;
         for (UIView *layer in self.transitionCover.subviews) {
             layer.transform = CGAffineTransformIdentity;
             layer.alpha = 1;
@@ -1719,10 +1727,12 @@ static NSUInteger YZMusicLibraryContext(void) {
             UIImage *img = [self renderedImageOfView:window];
             if (img) self.portraitPlayerImage = img;
             [self showTransitionCoverInWindow:window image:img];
+            self.landscapeRevealPending = YES;
             YZLog(@"transition: pre-cover portrait->landscape");
         }
     } else if (self.landscapePageIsPlayer ||
                self.landscapeSuspendedPlayer) {
+        self.landscapeRevealPending = NO;
         // Cached in-window portrait render, NOT an off-window
         // render of the dismissed player view: drawViewHierarchy
         // on a view outside any window renders its material
@@ -1742,6 +1752,37 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
 }
 
+- (void)startLandscapeRevealInWindow:(UIWindow *)window {
+    if (!self.landscapeRevealPending || !self.transitionCover)
+        return;
+    self.landscapeRevealPending = NO;
+    UIView *cover = self.transitionCover;
+    // Native page is presenting underneath; give its own
+    // slide-up time to settle/render, then slide the portrait
+    // cover down off it like a dismiss. Whole-cover transform
+    // (not the image layer) so the native page, not the cover
+    // background, is what gets revealed.
+    self.transitionCoverRemovalScheduled = NO;
+    self.transitionCoverRemoveAt =
+        [NSDate timeIntervalSinceReferenceDate] + 4.0;
+    CGFloat drop = window.bounds.size.height;
+    YZLog(@"transition: landscape reveal slide-down");
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.55 delay:0.45
+        options:UIViewAnimationOptionCurveEaseInOut
+        animations:^{
+            cover.transform =
+                CGAffineTransformMakeTranslation(0, drop);
+        } completion:^(BOOL finished) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf.transitionCover == cover) {
+                strongSelf.transitionCover = nil;
+                strongSelf.transitionCoverRemoveAt = 0;
+            }
+            [cover removeFromSuperview];
+        }];
+}
+
 - (void)startReturnDrawerInWindow:(UIWindow *)window {
     if (!self.returnDrawerPending || !self.transitionCover)
         return;
@@ -1751,22 +1792,27 @@ static NSUInteger YZMusicLibraryContext(void) {
     [self layoutTransitionCoverInWindow:window];
     YZLog(@"transition: return drawer push");
     if (out) {
-        [UIView animateWithDuration:0.5 delay:0
+        // Landscape page stays rendered underneath while the
+        // portrait drawer pushes up over it (slight center
+        // expansion only); released when the push completes.
+        [UIView animateWithDuration:0.55 delay:0
             options:UIViewAnimationOptionCurveEaseOut
             animations:^{
                 out.transform =
-                    CGAffineTransformMakeScale(1.18, 1.18);
-                out.alpha = 0;
-            } completion:^(BOOL finished) {
-                [out removeFromSuperview];
-            }];
+                    CGAffineTransformMakeScale(1.08, 1.08);
+            } completion:nil];
     }
     if (img) {
         [UIView animateWithDuration:0.55 delay:0
             options:UIViewAnimationOptionCurveEaseOut
             animations:^{
                 img.transform = CGAffineTransformIdentity;
-            } completion:nil];
+            } completion:^(BOOL finished) {
+                [out removeFromSuperview];
+                YZLog(@"transition: landscape layer released");
+            }];
+    } else {
+        [out removeFromSuperview];
     }
 }
 
@@ -1833,6 +1879,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             // the native player slides up over it (v1.5.25).
             [self showTransitionCoverInWindow:window
                                  snapshotView:self.playerVC.view];
+            self.landscapeRevealPending = YES;
             [self dismissPlayerAnimated:NO completion:nil];
             // Same page in landscape = native player page.
             // v1.5.22 only remembered the page and left the
@@ -1860,9 +1907,9 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (nativeShown) {
             self.landscapeNativeOpenUntil = 0;
             if (foreignPresented) {
-                // Native cover is presenting under our snapshot;
-                // fade once its slide-up has settled.
-                [self scheduleTransitionCoverRemovalAfter:1.1];
+                // Native landscape page rendered underneath:
+                // portrait cover slides down off it (v1.5.36).
+                [self startLandscapeRevealInWindow:window];
             }
             if (!self.landscapeNativeWasShown) {
                 YZLog(@"landscape: native player opened");
