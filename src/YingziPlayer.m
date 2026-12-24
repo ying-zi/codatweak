@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.55";
+static NSString *const kVersion = @"YingziPlayer v1.5.56";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -956,6 +956,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, strong) id capsuleArtwork;
 @property (nonatomic, assign) CGFloat capsuleTargetWidth;
 @property (nonatomic, assign) BOOL capsuleAnimating;
+@property (nonatomic, assign) NSInteger capsuleMorphGeneration;
 @property (nonatomic, strong) UIViewController *playerVC;
 @property (nonatomic, assign) BOOL fullLyrics;
 @property (nonatomic, copy) NSString *songTitle;
@@ -2002,13 +2003,24 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 - (void)refreshSupportedOrientations {
     UIWindow *window = [self hostWindow];
-    UIViewController *controller = window.rootViewController;
-    while (controller) {
+    // Walk presented chain AND children recursively: UIKit
+    // may consult a child (tab/hosting) controller, and
+    // refreshing only the root left the pin unread on the
+    // controller that mattered (v1.5.56).
+    NSMutableArray<UIViewController *> *stack =
+        [NSMutableArray array];
+    if (window.rootViewController)
+        [stack addObject:window.rootViewController];
+    while (stack.count) {
+        UIViewController *controller = stack.lastObject;
+        [stack removeLastObject];
         if (@available(iOS 16.0, *)) {
             [controller
                 setNeedsUpdateOfSupportedInterfaceOrientations];
         }
-        controller = controller.presentedViewController;
+        [stack addObjectsFromArray:controller.childViewControllers];
+        if (controller.presentedViewController)
+            [stack addObject:controller.presentedViewController];
     }
 }
 
@@ -2093,6 +2105,12 @@ static NSUInteger YZMusicLibraryContext(void) {
                   @"over swallowed geometry mask=%lu",
                   (unsigned long)mask);
         }
+        return YES;
+    }
+    if (wantsLandscape && now < self.portraitPinUntil) {
+        [self refreshSupportedOrientations];
+        YZLog(@"native return: landscape geometry swallowed "
+              @"under portrait pin");
         return YES;
     }
     if (self.manualLandscape) {
@@ -2495,6 +2513,14 @@ static NSUInteger YZMusicLibraryContext(void) {
     id prefs = [[prefsClass alloc]
         initWithInterfaceOrientations:
             UIInterfaceOrientationMaskPortrait];
+    // Pin BEFORE requesting portrait (v1.5.56): pinning only
+    // on landing left a gap -- tick detects landing up to
+    // 0.5s late, and the host's second shake detection
+    // (cooldown 1.2s from the first) releases its forced
+    // mask and lets the system autorotate with black
+    // corners before/around the old pin. Pinning from the
+    // request covers crossfade+rotation+landing+guard.
+    [self pinPortraitOrientationsForSeconds:3.5];
     self.bypassNextGeometry = YES;
     // The bypass must not linger: if our request never comes
     // back through the swizzle, clear it so a later host
@@ -2933,7 +2959,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             // landing on this route (it rotated the interface
             // once with black corners, v1.5.52 feedback).
             self.manualIgnoreGeometryUntil =
-                [NSDate timeIntervalSinceReferenceDate] + 2.0;
+                [NSDate timeIntervalSinceReferenceDate] + 2.5;
             self.bypassNextGeometry = NO;
             // Pin supported orientations to portrait for the
             // same 2s guard window: the host's late second
@@ -2943,7 +2969,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             // with black corners -- no geometry request ever
             // reaches our swizzle for that rotation, which is
             // why v1.5.53 still showed it.
-            [self pinPortraitOrientationsForSeconds:2.0];
+            [self pinPortraitOrientationsForSeconds:2.5];
             YZLog(@"native return: landed portrait");
         }
         id svc = YZPlayerService();
@@ -3450,26 +3476,31 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.capsuleAnimating = YES;
         self.capsuleInfo.alpha = 0;
         self.capsuleRing.opacity = 0;
-        void (^morphDone)(BOOL) = ^(BOOL done) {
-            self.capsuleAnimating = NO;
-            [self refreshBar];
-        };
-        if (coordinator) {
-            // Same clock as the page slide: no separate 0.28s
-            // animation starting whenever the tick noticed.
-            [coordinator animateAlongsideTransition:
-                ^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-                    applyCapsule();
-                } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-                    morphDone(!ctx.isCancelled);
-                }];
-        } else {
-            [UIView animateWithDuration:0.28 delay:0
-                options:UIViewAnimationOptionCurveEaseInOut |
-                    UIViewAnimationOptionBeginFromCurrentState
-                animations:applyCapsule completion:morphDone];
-        }
-    } else if (!CGRectEqualToRect(self.capsule.frame, capsuleFrame)) {
+        // Generation guard (v1.5.56): rapid open/close taps
+        // start a second morph before the first completes;
+        // the first completion then cleared capsuleAnimating
+        // and refreshBar faded info/ring back mid-morph --
+        // the occasional stutter. Only the latest morph may
+        // finish. Own interruptible animation (modal slide
+        // duration) instead of animateAlongsideTransition:
+        // alongside animations queue on the in-flight page
+        // transition and cannot reverse cleanly mid-flight,
+        // BeginFromCurrentState reverses from the exact
+        // presentation frame.
+        NSInteger morphGeneration = ++self.capsuleMorphGeneration;
+        (void)coordinator;
+        [UIView animateWithDuration:0.35 delay:0
+            options:UIViewAnimationOptionCurveEaseInOut |
+                UIViewAnimationOptionBeginFromCurrentState |
+                UIViewAnimationOptionAllowUserInteraction
+            animations:applyCapsule completion:^(BOOL done) {
+                if (self.capsuleMorphGeneration != morphGeneration)
+                    return;
+                self.capsuleAnimating = NO;
+                [self refreshBar];
+            }];
+    } else if (!self.capsuleAnimating &&
+               !CGRectEqualToRect(self.capsule.frame, capsuleFrame)) {
         applyCapsule();
     }
     [self.capsule bringSubviewToFront:self.capsulePlay];
@@ -5726,6 +5757,18 @@ static UIInterfaceOrientationMask YZSupportedOrientations(
     if (gOrigSupportedOrientations) {
         return gOrigSupportedOrientations(self_, _cmd, app, window);
     }
+    // Installed on the SwiftUI adaptor (which had no such
+    // method): forward to its wrapped delegate so the host
+    // forced-mask behaviour is untouched while unpinned.
+    @try {
+        id wrapped = [self_ valueForKey:@"delegate"];
+        if (wrapped && wrapped != self_ &&
+            [wrapped respondsToSelector:_cmd]) {
+            return ((UIInterfaceOrientationMask (*)
+                (id, SEL, UIApplication *, UIWindow *))
+                objc_msgSend)(wrapped, _cmd, app, window);
+        }
+    } @catch (NSException *e) {}
     return UIInterfaceOrientationMaskAllButUpsideDown;
 }
 static void YZEnsureOrientationPinInstalled(void) {
@@ -5755,24 +5798,41 @@ static void YZEnsureOrientationPinInstalled(void) {
         }
         free(classes);
     }
-    if (!cls) {
-        id delegate = UIApplication.sharedApplication.delegate;
-        if (delegate &&
-            class_getInstanceMethod([delegate class], sel)) {
-            cls = [delegate class];
+    // Install on BOTH the host delegate class and the actual
+    // UIApplication.delegate class (SwiftUI adaptor). Pinning
+    // only DownloadAppDelegate (v1.5.54/55) did not stop the
+    // black-corner rotation: UIKit asks the adaptor, and if
+    // the adaptor does not forward this optional method the
+    // host implementation (and our swizzle on it) is never
+    // consulted. Adding the method to the adaptor makes
+    // UIKit ask us; unpinned we forward (above).
+    BOOL anyInstalled = NO;
+    NSMutableArray<Class> *targets = [NSMutableArray array];
+    if (cls) [targets addObject:cls];
+    id delegate = UIApplication.sharedApplication.delegate;
+    if (delegate && [delegate class] != cls)
+        [targets addObject:[delegate class]];
+    for (Class target in targets) {
+        Method method = class_getInstanceMethod(target, sel);
+        IMP orig = NULL;
+        if (method) {
+            orig = YZInstallOverride(target, sel,
+                                     (IMP)YZSupportedOrientations);
+            if (orig && !gOrigSupportedOrientations)
+                gOrigSupportedOrientations =
+                    (UIInterfaceOrientationMask (*)
+                     (id, SEL, UIApplication *, UIWindow *))orig;
+        } else if (class_addMethod(target, sel,
+                       (IMP)YZSupportedOrientations, "Q@:@@")) {
+            orig = (IMP)1; // added; forwarding path above
+        }
+        if (orig) {
+            anyInstalled = YES;
+            YZLog(@"native return: orientation pin installed on %@",
+                  NSStringFromClass(target));
         }
     }
-    if (!cls) return;
-    gOrigSupportedOrientations =
-        (UIInterfaceOrientationMask (*)(id, SEL, UIApplication *,
-                                        UIWindow *))
-        YZInstallOverride(cls, sel,
-                          (IMP)YZSupportedOrientations);
-    installed = gOrigSupportedOrientations != NULL;
-    if (installed) {
-        YZLog(@"native return: orientation pin installed on %@",
-              NSStringFromClass(cls));
-    }
+    installed = anyInstalled;
 }
 
 #pragma mark - Entry
