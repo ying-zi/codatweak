@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.74";
+static NSString *const kVersion = @"YingziPlayer v1.5.75";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -1935,6 +1935,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         // Rotation never landed: stay on the custom page.
         [self clearRotationSnapshot];
         self.bar.hidden = NO;
+        [self refreshPlayer];
         YZLog(@"orientation: landscape handoff aborted, "
               @"still portrait");
         return;
@@ -2118,6 +2119,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.pendingLandscapeHandoff = NO;
         [self clearRotationSnapshot];
         self.bar.hidden = NO;
+        [self refreshPlayer];
         YZLog(@"orientation: landscape handoff cancelled "
               @"by flip back");
         return NO;
@@ -2250,13 +2252,21 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (toLandscape) {
         YZLog(@"transition: portrait->landscape host rotation");
         if (self.pendingLandscapeHandoff && [self isPlayerOpen]) {
-            // Our page re-layouts with the rotation (bounds
-            // are target-sized inside alongside animations);
-            // swap to native only in the completion.
+            // The custom portrait page must NOT follow the
+            // rotation (user, recording c4): no refreshPlayer
+            // re-layout to landscape bounds. It sits frozen
+            // under the cover; the cover counter-rotates by
+            // the inverse targetTransform so the portrait
+            // page stays visually still while the phone
+            // turns, then crossfades to native landscape.
             if (coordinator) {
                 [coordinator animateAlongsideTransition:
                     ^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-                    [self refreshPlayer];
+                    if (self.rotationSnapshot) {
+                        self.rotationSnapshot.transform =
+                            CGAffineTransformInvert(ctx.targetTransform);
+                        [self keepRotationCoverFront];
+                    }
                 } completion:^(id ctx) {
                     [self finishLandscapeHandoff];
                 }];
@@ -2271,8 +2281,14 @@ static NSUInteger YZMusicLibraryContext(void) {
     } else if (self.pendingPortraitHandoff) {
         YZLog(@"transition: landscape->portrait, native rides");
         if (coordinator) {
-            [coordinator animateAlongsideTransition:nil
-                completion:^(id ctx) {
+            [coordinator animateAlongsideTransition:
+                ^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                if (self.rotationSnapshot) {
+                    self.rotationSnapshot.transform =
+                        CGAffineTransformInvert(ctx.targetTransform);
+                    [self keepRotationCoverFront];
+                }
+            } completion:^(id ctx) {
                 [self finishPortraitHandoff];
             }];
         } else {
