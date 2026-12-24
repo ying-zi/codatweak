@@ -372,7 +372,8 @@ private struct YZThickClosure {
     }
 
     /// Host MusicLibrary.songComments via shape-resolved symbol.
-    @objc static func loadComments(trackID: Int, fnPointer: UInt,
+    @objc static func loadComments(trackID: Int, latest: Bool,
+                                   fnPointer: UInt,
                                    context: UInt,
                                    completion: @escaping ([[String: Any]], String?) -> Void) {
         guard trackID != 0, fnPointer != 0 else {
@@ -385,11 +386,20 @@ private struct YZThickClosure {
         let fn = unsafeBitCast(thick, to: SongCommentsFn.self)
         Task { @MainActor in
             do {
-                let page = try await fn(trackID, .hot, 0, 0, 30)
-                let rows = (page.hotComments + page.comments).map {
-                    ["name": $0.user.nickname,
-                     "content": $0.content,
-                     "likes": $0.likedCount] as [String: Any]
+                let page = try await fn(trackID, latest ? .latest : .hot, 0, 0, 30)
+                let source = latest ? page.comments
+                    : page.hotComments + page.comments
+                let rows = source.map { c in
+                    ["name": c.user.nickname,
+                     "avatar": c.user.avatarUrl ?? "",
+                     "content": c.content,
+                     "time": c.time,
+                     "likes": c.likedCount,
+                     "liked": c.liked,
+                     "replies": c.beReplied.map {
+                         ($0.user.map { "@\($0.nickname)：" } ?? "")
+                             + ($0.content ?? "原评论已删除")
+                     }] as [String: Any]
                 }
                 completion(rows, nil)
             } catch {
