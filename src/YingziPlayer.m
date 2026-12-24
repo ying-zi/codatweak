@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.70";
+static NSString *const kVersion = @"YingziPlayer v1.5.71";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -1055,6 +1055,9 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) NSInteger nativeReturnGeneration;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
 @property (nonatomic, assign) NSTimeInterval portraitPinUntil;
+@property (nonatomic, assign) NSTimeInterval snapshotStagedAt;
+@property (nonatomic, assign) NSTimeInterval lastTransitionAt;
+@property (nonatomic, assign) CGSize lastTransitionSize;
 // Rotation animation ownership (v1.5.66, frame-by-frame
 // recording): portrait player -> landscape used to open the
 // native page while our modal was still up; the host tore
@@ -1690,7 +1693,11 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// the switch it started.
 - (void)syncHostOrientationToPlayerWithReason:(NSString *)reason {
     UIWindow *window = [self hostWindow];
-    if (!window || self.nativeReturnActive) return;
+    if (!window || self.nativeReturnActive ||
+        self.pendingLandscapeHandoff ||
+        self.pendingPortraitHandoff ||
+        self.portraitRestoreUntil >
+            [NSDate timeIntervalSinceReferenceDate]) return;
     if ([self isLandscapeWindow:window] == self.playerLandscape)
         return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
@@ -1757,6 +1764,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     snap.userInteractionEnabled = NO;
     [parent addSubview:snap];
     self.rotationSnapshot = snap;
+    self.snapshotStagedAt =
+        [NSDate timeIntervalSinceReferenceDate];
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
         (int64_t)(2.5 * NSEC_PER_SEC)),
@@ -1862,8 +1871,31 @@ static NSUInteger YZMusicLibraryContext(void) {
         }
         return YES;
     }
-    if (self.nativeReturnActive ||
-        self.portraitRestoreUntil > now) {
+    if (self.portraitRestoreUntil > now &&
+        wantsLandscape && !self.nativeReturnActive) {
+        // Log 05:52:20-23: swallowing this shake left host
+        // landscape while state flipped portrait, then sync
+        // was rejected (supported landscapeRight). Cancel the
+        // restore and let this same request rotate the host.
+        BOOL wasPlayer = self.portraitRestoreToPlayer ||
+            [self restoreOverlayPresent] || [self isPlayerOpen];
+        self.portraitRestoreUntil = 0;
+        self.pendingPortraitHandoff = NO;
+        [self clearRotationSnapshot];
+        [self setPlayerLandscape:YES reason:@"shake during restore"];
+        self.orientationAcceptedAt = now;
+        self.orientationTransitionUntil = now + 0.9;
+        [self clearPortraitPin];
+        if (wasPlayer) {
+            self.landscapePageIsPlayer = YES;
+            self.pendingLandscapeHandoff = YES;
+            self.nativeOpenRequested = NO;
+            self.bar.hidden = YES;
+            YZLog(@"orientation: restore cancelled, player rides rotation");
+        }
+        return NO;
+    }
+    if (self.nativeReturnActive) {
         // Shake mid-return: flip the shared state now, defer
         // the host rotation until the return lands (tick
         // syncs the mismatch). Letting it through here would
@@ -1882,7 +1914,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (wantsLandscape) {
         self.pendingPortraitHandoff = NO;
         [self clearPortraitPin];
-        if ([self isPlayerOpen]) {
+        if ([self isPlayerOpen] || [self restoreOverlayPresent] ||
+            self.portraitRestoreToPlayer) {
             // Player page stays the player page across the
             // rotation: open the native landscape page now,
             // tick suspends the custom portrait page under
@@ -2033,7 +2066,14 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIWindow *window = [self hostWindow];
     if (!window || size.width < 1 || size.height < 1) return;
     BOOL toLandscape = size.width > size.height;
-    if (toLandscape == [self isLandscapeWindow:window]) return;
+    NSTimeInterval nowT = [NSDate timeIntervalSinceReferenceDate];
+    if (CGSizeEqualToSize(size, self.lastTransitionSize) &&
+        nowT - self.lastTransitionAt < 0.5) return;
+    self.lastTransitionSize = size;
+    self.lastTransitionAt = nowT;
+    if (toLandscape == [self isLandscapeWindow:window] &&
+        !self.pendingLandscapeHandoff &&
+        !self.pendingPortraitHandoff) return;
     // During the staged return the shared state already
     // holds the target (or a deferred flip); the rotation
     // size must not overwrite it.
@@ -2136,9 +2176,11 @@ static NSUInteger YZMusicLibraryContext(void) {
             UIViewController *presF =
                 self.tabs.presentedViewController ?:
                 window.rootViewController.presentedViewController;
-            BOOL nativeUp = (presF &&
-                presF != self.playerVC) ||
-                (svcF && [YZBridge nativePlayerShown:svcF]);
+            BOOL nativeUp = presF && presF != self.playerVC &&
+                presF.view.window == window && !presF.view.hidden &&
+                presF.view.alpha > 0.95 &&
+                [NSDate timeIntervalSinceReferenceDate] -
+                    self.snapshotStagedAt > 0.45;
             if (nativeUp || [NSDate timeIntervalSinceReferenceDate] >
                     self.nativeFadeDeadline) {
                 self.nativeFadeDeadline = 0;
@@ -2172,6 +2214,17 @@ static NSUInteger YZMusicLibraryContext(void) {
                   @"nativeShown=%d", self.landscapePageIsPlayer,
                   (long)self.landscapeTabIndex,
                   self.landscapeNativeWasShown);
+            if (self.landscapePageIsPlayer &&
+                !self.landscapeNativeWasShown &&
+                ![self isPlayerOpen]) {
+                self.landscapeNativeOpenUntil =
+                    [NSDate timeIntervalSinceReferenceDate] + 3.0;
+                self.nativeOpenRequested = YES;
+                self.lastNativeOpenAssertAt =
+                    [NSDate timeIntervalSinceReferenceDate];
+                YZLog(@"landscape: entry opening native setter=%d",
+                      YZOpenNativePlayer());
+            }
         }
         self.wasLandscape = YES;
         // Host landscape (Cover Flow + its own chrome bar) lives
@@ -2396,7 +2449,9 @@ static NSUInteger YZMusicLibraryContext(void) {
         [window bringSubviewToFront:self.rotationSnapshot];
         if (self.bar.superview == window)
             [window bringSubviewToFront:self.bar];
-        if ([self isPlayerOpen] ||
+        if (([self isPlayerOpen] &&
+             [NSDate timeIntervalSinceReferenceDate] -
+                 self.snapshotStagedAt > 0.40) ||
             [NSDate timeIntervalSinceReferenceDate] >
                 self.portraitFadeDeadline) {
             self.portraitFadeDeadline = 0;
