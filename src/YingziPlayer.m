@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.48";
+static NSString *const kVersion = @"YingziPlayer v1.5.49";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1054,6 +1054,23 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL manualExiting;
 @property (nonatomic, assign) BOOL manualAnimating;
 @property (nonatomic, strong) UIImageView *manualSnapshot;
+// Manual-landscape state machine hardening (v1.5.49): entering
+// and exiting are explicit states, every async step carries a
+// generation, and a deadline watchdog guarantees no snapshot,
+// restore overlay, rotated native view or swallowed shake can
+// outlive the transition that created it.
+@property (nonatomic, assign) BOOL manualEntering;
+@property (nonatomic, assign) BOOL manualNativeSeen;
+@property (nonatomic, assign) NSInteger manualGeneration;
+@property (nonatomic, assign) NSTimeInterval manualIgnoreGeometryUntil;
+@property (nonatomic, assign) NSTimeInterval manualDeadline;
+@property (nonatomic, assign) NSTimeInterval manualSnapshotRemoveAt;
+@property (nonatomic, assign) BOOL manualNativeGeometrySaved;
+@property (nonatomic, assign) CGRect manualNativeOrigBounds;
+@property (nonatomic, assign) CGPoint manualNativeOrigCenter;
+@property (nonatomic, assign) CGAffineTransform manualNativeOrigTransform;
+@property (nonatomic, assign) CGFloat manualNativeOrigAlpha;
+@property (nonatomic, assign) UIViewAutoresizing manualNativeOrigAutoresizing;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1784,6 +1801,175 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// this is the true native landscape page, just turned by
 /// us. No tab intermediate, no cover斜切, no double layer.
 /// Shake again: rotate it back, close it, drawer-open ours.
+- (void)resetPlayerViewForReuse {
+    [self ensurePlayerVC];
+    UIView *view = self.playerVC.view;
+    view.alpha = 1;
+    view.hidden = NO;
+    view.transform = CGAffineTransformIdentity;
+    view.userInteractionEnabled = YES;
+    UIView *page = [view viewWithTag:7999];
+    page.transform = CGAffineTransformIdentity;
+    self.swipeActive = NO;
+}
+
+- (BOOL)isViewControllerInPresentedChain:(UIViewController *)target {
+    if (!target) return NO;
+    UIWindow *window = [self hostWindow];
+    UIViewController *roots[2] = {
+        self.tabs, window.rootViewController
+    };
+    for (int i = 0; i < 2; i++) {
+        UIViewController *vc = roots[i];
+        while (vc) {
+            if (vc == target) return YES;
+            vc = vc.presentedViewController;
+        }
+    }
+    return NO;
+}
+
+- (UIViewController *)foreignPresentedVC {
+    UIWindow *window = [self hostWindow];
+    UIViewController *roots[2] = {
+        self.tabs, window.rootViewController
+    };
+    for (int i = 0; i < 2; i++) {
+        UIViewController *vc = roots[i].presentedViewController;
+        while (vc) {
+            if (vc != self.playerVC) return vc;
+            vc = vc.presentedViewController;
+        }
+    }
+    return nil;
+}
+
+- (BOOL)restoreOverlayPresent {
+    return self.playerVC &&
+        !self.playerVC.presentingViewController &&
+        [self.playerVC.view.superview isKindOfClass:[UIWindow class]];
+}
+
+- (void)restoreManualNativeView:(UIViewController *)vc {
+    if (!vc) return;
+    UIView *view = vc.view;
+    [view.layer removeAllAnimations];
+    view.transform = CGAffineTransformIdentity;
+    if (self.manualNativeGeometrySaved) {
+        view.bounds = self.manualNativeOrigBounds;
+        view.center = self.manualNativeOrigCenter;
+        view.transform = self.manualNativeOrigTransform;
+        view.alpha = MAX(self.manualNativeOrigAlpha, 1.0);
+        view.autoresizingMask = self.manualNativeOrigAutoresizing;
+    } else {
+        view.alpha = 1;
+        UIWindow *window = [self hostWindow];
+        if (window && view.superview == window) {
+            view.frame = window.bounds;
+        }
+    }
+    view.hidden = NO;
+    view.userInteractionEnabled = YES;
+    self.manualNativeGeometrySaved = NO;
+}
+
+- (void)clearManualArtifacts {
+    [self.manualSnapshot removeFromSuperview];
+    self.manualSnapshot = nil;
+    self.manualSnapshotRemoveAt = 0;
+    [self removeTransitionCoverNow];
+}
+
+/// Reopen the custom player after a manual-landscape exit or an
+/// aborted entry. Bounded retries; on final failure the restore
+/// overlay and every manual artifact are removed so the tab UI
+/// is visible and clickable again instead of locked under a
+/// full-screen view that is not actually presented.
+- (void)recoverToCustomPlayerWithGeneration:(NSInteger)generation {
+    __weak typeof(self) weakSelf = self;
+    for (int i = 0; i <= 25; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(i * 0.2 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s || s.manualGeneration != generation) return;
+            if ([s isPlayerOpen]) {
+                s.manualGeneration++;
+                s.manualLandscape = NO;
+                s.manualEntering = NO;
+                s.manualExiting = NO;
+                s.manualAnimating = NO;
+                s.manualNativeVC = nil;
+                s.manualDeadline = 0;
+                s.manualIgnoreGeometryUntil =
+                    [NSDate timeIntervalSinceReferenceDate] + 1.2;
+                [s clearManualArtifacts];
+                [s resetPlayerViewForReuse];
+                YZLog(@"manual landscape: recovered to custom player");
+                [s tick];
+                return;
+            }
+            YZCloseNativePlayer();
+            UIViewController *foreign = [s foreignPresentedVC];
+            if (foreign && i >= 3) {
+                [foreign dismissViewControllerAnimated:NO
+                                            completion:nil];
+            }
+            [s openPlayerAnimated:NO];
+            if (i == 25 && ![s isPlayerOpen]) {
+                s.manualGeneration++;
+                s.manualLandscape = NO;
+                s.manualEntering = NO;
+                s.manualExiting = NO;
+                s.manualAnimating = NO;
+                s.manualNativeVC = nil;
+                s.manualDeadline = 0;
+                s.manualIgnoreGeometryUntil =
+                    [NSDate timeIntervalSinceReferenceDate] + 1.2;
+                [s clearManualArtifacts];
+                [s hideRestoreOverlay];
+                [s resetPlayerViewForReuse];
+                YZLog(@"manual landscape: recovery fallback, "
+                      @"overlay cleared, tab UI released");
+                [s tick];
+            }
+        });
+    }
+}
+
+/// Abort a manual entry/exit and return to a known state.
+/// reopenPlayer=YES lands back on the custom player;
+/// NO lands on the underlying tab (native page was closed
+/// from inside manual landscape by its own handle).
+- (void)abortManualLandscapeWithReason:(NSString *)reason
+                          reopenPlayer:(BOOL)reopenPlayer {
+    NSInteger generation = ++self.manualGeneration;
+    UIViewController *vc = self.manualNativeVC;
+    self.manualNativeVC = nil;
+    [self restoreManualNativeView:vc];
+    YZCloseNativePlayer();
+    [self clearManualArtifacts];
+    self.manualEntering = NO;
+    self.manualAnimating = NO;
+    self.manualNativeSeen = NO;
+    self.manualDeadline = 0;
+    YZLog(@"manual landscape: abort (%@) reopen=%d",
+          reason, reopenPlayer);
+    if (reopenPlayer) {
+        self.manualLandscape = YES;
+        self.manualExiting = YES;
+        self.manualDeadline =
+            [NSDate timeIntervalSinceReferenceDate] + 6.0;
+        [self recoverToCustomPlayerWithGeneration:generation];
+    } else {
+        self.manualLandscape = NO;
+        self.manualExiting = NO;
+        [self hideRestoreOverlay];
+        [self resetPlayerViewForReuse];
+        [self tick];
+    }
+}
+
 - (BOOL)handleInterceptedGeometry:(id)preferences {
     NSUInteger mask = 0;
     @try {
@@ -1793,24 +1979,32 @@ static NSUInteger YZMusicLibraryContext(void) {
     BOOL wantsLandscape = mask &
         (UIInterfaceOrientationMaskLandscapeLeft |
          UIInterfaceOrientationMaskLandscapeRight);
-    YZLog(@"manual landscape: geometry mask=%lu manual=%d",
-          (unsigned long)mask, self.manualLandscape);
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    YZLog(@"manual landscape: geometry mask=%lu manual=%d "
+          @"entering=%d exiting=%d",
+          (unsigned long)mask, self.manualLandscape,
+          self.manualEntering, self.manualExiting);
+    // Never let a shake reach the host mid-transition: the
+    // interface rotating underneath our manual state was what
+    // left pages misaligned and later shakes dead (v1.5.48).
+    // The ignore window also absorbs the host's double
+    // detection (accelerometer + motionEnded) after a switch.
+    if (self.manualExiting || self.manualEntering ||
+        now < self.manualIgnoreGeometryUntil) {
+        return YES;
+    }
     if (self.manualLandscape) {
-        // Shake-back (v1.5.47): the interface itself never
-        // rotated (we swallowed the request), so the host
-        // toggle still sees portrait and EVERY shake asks for
-        // landscape again -- v1.5.46 swallowed those forever
-        // and shake appeared dead after the first one. The
-        // host's two detectors (accelerometer + motionEnded)
-        // double-fire right after entry, so only requests
-        // inside a short debounce are duplicates; any later
-        // request, whatever its mask, is a real shake-back.
-        if ([NSDate timeIntervalSinceReferenceDate] -
-                self.manualEnteredAt < 1.2) return YES;
+        if (now - self.manualEnteredAt < 1.2) return YES;
         [self exitManualLandscape];
         return YES;
     }
-    if (![self isPlayerOpen]) return NO;
+    if (self.portraitRestoreUntil > now &&
+        ![self restoreOverlayPresent]) {
+        return YES;
+    }
+    if (![self isPlayerOpen] && ![self restoreOverlayPresent]) {
+        return NO;
+    }
     // Portrait target while portrait: not a shake-to-landscape.
     if (mask && !wantsLandscape) {
         return NO;
@@ -1826,22 +2020,38 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIViewController *presented =
         self.tabs.presentedViewController ?:
         window.rootViewController.presentedViewController;
-    return (presented && presented != self.playerVC)
+    return (presented && presented != self.playerVC &&
+            !presented.isBeingDismissed)
         ? presented : nil;
 }
 
 - (void)enterManualLandscapeWithAngle:(CGFloat)angle {
     UIWindow *window = [self hostWindow];
-    if (!window || self.manualLandscape) return;
+    if (!window || self.manualLandscape || self.manualExiting) return;
+    // Start from a known-clean slate: a stale native VC from a
+    // previous cycle made every later entry poll return early
+    // and leave the snapshot covering the app (v1.5.48).
+    if (self.manualNativeVC) {
+        [self restoreManualNativeView:self.manualNativeVC];
+        self.manualNativeVC = nil;
+    }
+    [self clearManualArtifacts];
+    [self resetPlayerViewForReuse];
+    NSInteger generation = ++self.manualGeneration;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     self.manualLandscape = YES;
+    self.manualEntering = YES;
     self.manualExiting = NO;
-    self.manualEnteredAt = [NSDate timeIntervalSinceReferenceDate];
+    self.manualAnimating = NO;
+    self.manualNativeSeen = NO;
+    self.manualEnteredAt = now;
+    self.manualIgnoreGeometryUntil = now + 1.2;
+    self.manualDeadline = now + 4.0;
     self.manualAngle = angle;
     YZLog(@"manual landscape: enter angle=%.2f", angle);
     // Crossfade, no blurred background (v1.5.46, user scheme):
     // crisp portrait page stays still and fades out while the
     // native landscape page rotates in over it and fades in.
-    [self removeTransitionCoverNow];
     UIImage *img = [self renderedImageOfView:window];
     UIImageView *snap = [[UIImageView alloc]
         initWithFrame:window.bounds];
@@ -1850,22 +2060,56 @@ static NSUInteger YZMusicLibraryContext(void) {
     snap.userInteractionEnabled = NO;
     [window addSubview:snap];
     self.manualSnapshot = snap;
+    self.manualSnapshotRemoveAt = now + 3.5;
     self.landscapeRevealPending = NO;
     __weak typeof(self) weakSelf = self;
     [self dismissPlayerAnimated:NO completion:^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || s.manualGeneration != generation ||
+            !s.manualEntering) return;
         YZOpenNativePlayer();
         // Wait for the native cover to present, then turn it.
-        for (int i = 1; i <= 20; i++) {
+        for (int i = 1; i <= 30; i++) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                 (int64_t)(i * 0.1 * NSEC_PER_SEC)),
                 dispatch_get_main_queue(), ^{
                 __strong typeof(weakSelf) s = weakSelf;
-                if (!s.manualLandscape || s.manualNativeVC) return;
+                if (!s || s.manualGeneration != generation ||
+                    !s.manualEntering || s.manualNativeVC) return;
+                id svc = YZPlayerService();
+                BOOL shown = svc &&
+                    [YZBridge nativePlayerShown:svc];
+                if (shown) s.manualNativeSeen = YES;
                 UIViewController *vc = [s nativePresentedVC];
-                if (!vc) return;
+                if (!vc) {
+                    if (s.manualNativeSeen && !shown && i >= 5) {
+                        [s abortManualLandscapeWithReason:
+                            @"native closed during entry"
+                            reopenPlayer:NO];
+                    } else if (i == 30) {
+                        [s abortManualLandscapeWithReason:
+                            @"native page never presented"
+                            reopenPlayer:YES];
+                    }
+                    return;
+                }
                 s.manualNativeVC = vc;
+                s.manualNativeSeen = YES;
+                s.manualEntering = NO;
+                s.manualDeadline = 0;
                 UIWindow *w = [s hostWindow];
                 CGSize b = w.bounds.size;
+                // Save the native view's exact original state;
+                // every exit path restores it (alpha included --
+                // a reused native page left at alpha 0 covered
+                // the app invisibly and ate every tap).
+                s.manualNativeOrigBounds = vc.view.bounds;
+                s.manualNativeOrigCenter = vc.view.center;
+                s.manualNativeOrigTransform = vc.view.transform;
+                s.manualNativeOrigAlpha = vc.view.alpha;
+                s.manualNativeOrigAutoresizing =
+                    vc.view.autoresizingMask;
+                s.manualNativeGeometrySaved = YES;
                 // Portrait snapshot below the presentation
                 // container: still, fading out underneath.
                 UIView *container = vc.view.superview;
@@ -1879,8 +2123,11 @@ static NSUInteger YZMusicLibraryContext(void) {
                                              b.height / 2.0);
                 vc.view.transform = CGAffineTransformIdentity;
                 vc.view.alpha = 0;
+                vc.view.userInteractionEnabled = YES;
                 [vc.view layoutIfNeeded];
                 s.manualAnimating = YES;
+                s.manualSnapshotRemoveAt =
+                    [NSDate timeIntervalSinceReferenceDate] + 1.5;
                 UIImageView *snap2 = s.manualSnapshot;
                 [UIView animateWithDuration:0.55
                     delay:0 options:UIViewAnimationOptionCurveEaseInOut
@@ -1890,10 +2137,15 @@ static NSUInteger YZMusicLibraryContext(void) {
                         vc.view.alpha = 1;
                         snap2.alpha = 0;
                     } completion:^(BOOL finished) {
-                        s.manualAnimating = NO;
                         [snap2 removeFromSuperview];
-                        if (s.manualSnapshot == snap2)
+                        if (s.manualSnapshot == snap2) {
                             s.manualSnapshot = nil;
+                            s.manualSnapshotRemoveAt = 0;
+                        }
+                        if (s.manualGeneration == generation &&
+                            !s.manualExiting) {
+                            s.manualAnimating = NO;
+                        }
                     }];
                 YZLog(@"manual landscape: crossfade in");
             });
@@ -1903,44 +2155,33 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 - (void)exitManualLandscape {
     if (!self.manualLandscape || self.manualExiting) return;
+    NSInteger generation = ++self.manualGeneration;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     self.manualExiting = YES;
-    self.manualLandscape = NO;
+    self.manualEntering = NO;
+    self.manualDeadline = now + 6.0;
+    self.manualIgnoreGeometryUntil = now + 1.2;
+    // manualLandscape stays YES until recovery completes, so
+    // geometry requests keep being swallowed and tick never
+    // treats this as a fresh portrait page mid-exit.
     YZLog(@"manual landscape: exit");
+    [self.manualSnapshot removeFromSuperview];
+    self.manualSnapshot = nil;
+    self.manualSnapshotRemoveAt = 0;
     UIViewController *vc = self.manualNativeVC;
-    self.manualNativeVC = nil;
     __weak typeof(self) weakSelf = self;
     void (^finish)(void) = ^{
         __strong typeof(weakSelf) s = weakSelf;
+        if (!s || s.manualGeneration != generation) return;
         YZCloseNativePlayer();
-        if (vc) {
-            vc.view.transform = CGAffineTransformIdentity;
-            UIWindow *w = [s hostWindow];
-            if (w) vc.view.frame = w.bounds;
-        }
-        // Drawer-open ours, same language as the capsule.
-        // Retry (v1.5.45, video d2): at +0.15s the native page
-        // is often still presented/dismissing, openPlayerAnimated
-        // silently returned and the user landed HOME. Keep
-        // retrying until ours is actually open; force-dismiss a
-        // stuck foreign cover after 1s.
-        for (int i = 1; i <= 20; i++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(i * 0.2 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                if ([s isPlayerOpen]) { s.manualExiting = NO; return; }
-                UIViewController *presented =
-                    s.tabs.presentedViewController;
-                if (presented && presented != s.playerVC && i >= 5) {
-                    [presented dismissViewControllerAnimated:NO
-                                                  completion:nil];
-                }
-                [s openPlayerAnimated:NO];
-                [s tick];
-                if (i == 20) s.manualExiting = NO;
-            });
-        }
+        [s restoreManualNativeView:vc];
+        if (s.manualNativeVC == vc) s.manualNativeVC = nil;
+        s.manualAnimating = NO;
+        [s resetPlayerViewForReuse];
+        [s recoverToCustomPlayerWithGeneration:generation];
     };
-    if (vc && vc.view.superview) {
+    if (vc && vc.view.superview &&
+        [self isViewControllerInPresentedChain:vc]) {
         // Reverse crossfade: portrait page fades in underneath
         // (restore overlay) while landscape page rotates back
         // and fades out over it. No blurred background.
@@ -1963,7 +2204,6 @@ static NSUInteger YZMusicLibraryContext(void) {
                 vc.view.alpha = 0;
                 self.playerVC.view.alpha = 1;
             } completion:^(BOOL finished) {
-                self.manualAnimating = NO;
                 finish();
             }];
     } else {
@@ -2083,35 +2323,81 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.tabs = [self findTabsIn:window.rootViewController];
         if (!self.tabs) return;
     }
-    if (self.manualLandscape && self.manualNativeVC &&
-        !self.manualExiting && !self.manualAnimating) {
-        // Keep停在横屏播放页: host layout passes can reset the
-        // presented view frame/transform; re-assert swapped
-        // bounds + rotation while manual landscape is active.
-        UIViewController *mvc = self.manualNativeVC;
-        if (mvc.view.superview) {
-            CGSize b = window.bounds.size;
-            if (fabs(mvc.view.bounds.size.width - b.height) > 1 ||
-                fabs(mvc.view.transform.b -
-                     sin(self.manualAngle)) > 0.01) {
-                mvc.view.bounds = CGRectMake(0, 0, b.height, b.width);
-                mvc.view.center = CGPointMake(b.width / 2.0,
-                                              b.height / 2.0);
-                mvc.view.transform =
-                    CGAffineTransformMakeRotation(self.manualAngle);
+    // Manual-landscape watchdog + state hygiene (v1.5.49).
+    // Every path out of manual landscape -- shake-back, native
+    // handle close, entry failure, stuck exit -- must restore
+    // the native view, drop snapshot/overlay artifacts and
+    // clear state, or the next shake and the whole tab UI
+    // inherit the wreckage.
+    {
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (self.manualSnapshot && !self.manualAnimating &&
+            self.manualSnapshotRemoveAt > 0 &&
+            now > self.manualSnapshotRemoveAt) {
+            [self.manualSnapshot removeFromSuperview];
+            self.manualSnapshot = nil;
+            self.manualSnapshotRemoveAt = 0;
+            YZLog(@"manual landscape: stale snapshot removed");
+        }
+        if (!self.manualLandscape && !self.manualExiting &&
+            self.manualSnapshot) {
+            [self.manualSnapshot removeFromSuperview];
+            self.manualSnapshot = nil;
+            self.manualSnapshotRemoveAt = 0;
+        }
+        if ((self.manualEntering || self.manualExiting) &&
+            self.manualDeadline > 0 && now > self.manualDeadline) {
+            YZLog(@"manual landscape: watchdog deadline hit "
+                  @"entering=%d exiting=%d",
+                  self.manualEntering, self.manualExiting);
+            [self abortManualLandscapeWithReason:@"watchdog"
+                                    reopenPlayer:YES];
+            return;
+        }
+        if (self.manualLandscape && !self.manualEntering &&
+            !self.manualExiting && !self.manualAnimating) {
+            UIViewController *mvc = self.manualNativeVC;
+            id svc = YZPlayerService();
+            BOOL shown = svc &&
+                [YZBridge nativePlayerShown:svc];
+            BOOL inChain =
+                [self isViewControllerInPresentedChain:mvc];
+            if (!mvc || !inChain || mvc.isBeingDismissed ||
+                !mvc.view.superview) {
+                // Native page closed from inside manual
+                // landscape (its handle) or vanished: restore
+                // its view for reuse, clear state, land on the
+                // underlying tab with the bar back.
+                [self abortManualLandscapeWithReason:
+                    @"native closed inside" reopenPlayer:NO];
+                return;
+            }
+            if (shown) {
+                // Keep停在横屏播放页: host layout passes can
+                // reset the presented view frame/transform;
+                // re-assert swapped bounds + rotation + alpha
+                // while manual landscape is active.
+                CGSize b = window.bounds.size;
+                if (fabs(mvc.view.bounds.size.width - b.height) > 1 ||
+                    fabs(mvc.view.bounds.size.height - b.width) > 1 ||
+                    fabs(mvc.view.center.x - b.width / 2.0) > 1 ||
+                    fabs(mvc.view.center.y - b.height / 2.0) > 1 ||
+                    fabs(mvc.view.transform.b -
+                         sin(self.manualAngle)) > 0.01 ||
+                    mvc.view.alpha < 0.99 ||
+                    !mvc.view.userInteractionEnabled) {
+                    mvc.view.bounds =
+                        CGRectMake(0, 0, b.height, b.width);
+                    mvc.view.center = CGPointMake(b.width / 2.0,
+                                                  b.height / 2.0);
+                    mvc.view.transform =
+                        CGAffineTransformMakeRotation(
+                            self.manualAngle);
+                    mvc.view.alpha = 1;
+                    mvc.view.userInteractionEnabled = YES;
+                }
             }
         }
-    }
-    if (self.manualLandscape && !self.manualNativeVC) {
-        // Native page closed from inside manual landscape
-        // (its handle): state clears, portrait tab is home.
-        // (manualNativeVC set once turned; before that the
-        // enter sequence is still presenting.)
-    } else if (self.manualLandscape &&
-               ![YZBridge nativePlayerShown:YZPlayerService()] &&
-               ![self nativePresentedVC]) {
-        self.manualLandscape = NO;
-        YZLog(@"manual landscape: native closed inside, cleared");
     }
     if ([self isLandscapeWindow:window]) {
         if (!self.wasLandscape) {
@@ -2226,7 +2512,13 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     self.bar.hidden = foreignModal;
     [self startDisplayLink];
-    [self hideNativeChrome];
+    // Do not scan/mutate host bottom views while a manual
+    // landscape page or foreign modal owns the screen; the
+    // mini-player accessory only needs hiding on our pages.
+    if (!foreignModal && !self.manualLandscape &&
+        !self.manualExiting) {
+        [self hideNativeChrome];
+    }
     [self layoutBarInWindow:window];
     [self refreshBar];
     if (self.wasLandscape) {
@@ -2355,6 +2647,16 @@ static NSUInteger YZMusicLibraryContext(void) {
                 [self refreshBar];
             }
         }
+    }
+    // Orphan restore overlay: a full-screen player view stuck
+    // in the window without being presented intercepts every
+    // tap on the tab UI. Outside an active restore/manual exit
+    // it has no business existing.
+    if ([self restoreOverlayPresent] && !self.manualExiting &&
+        !self.manualLandscape && self.portraitRestoreUntil == 0) {
+        YZLog(@"portrait: orphan restore overlay removed");
+        [self hideRestoreOverlay];
+        [self resetPlayerViewForReuse];
     }
     if ([self isPlayerOpen]) [self refreshPlayer];
     [self launchSequenceIfNeeded];
@@ -3010,6 +3312,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)showRestoreOverlayInWindow:(UIWindow *)window {
     [self ensurePlayerVC];
     if ([self isPlayerOpen]) return;
+    [self resetPlayerViewForReuse];
     self.fullLyrics = NO;
     self.lastFullIndex = -2;
     [self startDisplayLink];
@@ -3030,6 +3333,11 @@ static NSUInteger YZMusicLibraryContext(void) {
             [UIWindow class]]) {
         [self.playerVC.view removeFromSuperview];
     }
+    if (![self isPlayerOpen]) {
+        self.playerVC.view.alpha = 1;
+        self.playerVC.view.transform = CGAffineTransformIdentity;
+        self.playerVC.view.userInteractionEnabled = YES;
+    }
 }
 
 - (void)openPlayer {
@@ -3038,8 +3346,9 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 - (void)openPlayerAnimated:(BOOL)animated {
     if ([self isLandscapeWindow:[self hostWindow]]) return;
-    if ([self isPlayerOpen] || self.tabs.presentedViewController) return;
+    if ([self isPlayerOpen] || [self foreignPresentedVC]) return;
     [self ensurePlayerVC];
+    [self resetPlayerViewForReuse];
     [self hideRestoreOverlay];
     self.fullLyrics = NO;
     self.lastFullIndex = -2;
@@ -3063,6 +3372,10 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)dismissPlayerAnimated:(BOOL)animated
                    completion:(void (^)(void))completion {
     if (![self isPlayerOpen]) {
+        // Not presented but possibly stuck as a restore overlay
+        // in the window: removing it is the dismiss.
+        [self hideRestoreOverlay];
+        [self resetPlayerViewForReuse];
         if (completion) completion();
         return;
     }
