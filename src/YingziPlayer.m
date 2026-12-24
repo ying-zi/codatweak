@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.28";
+static NSString *const kVersion = @"YingziPlayer v1.5.29";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1058,6 +1058,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 + (instancetype)shared;
 - (void)install;
 - (void)tick;
+- (void)willTransitionToSize:(CGSize)size;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
 - (void)updateCapsuleRing;
 - (void)layoutCapsuleInfo;
@@ -1551,43 +1552,45 @@ static NSUInteger YZMusicLibraryContext(void) {
     return nil;
 }
 
+/// Render a view to a bitmap. snapshotViewAfterScreenUpdates:
+/// returns a layer-replica whose contentsGravity is ignored, so
+/// aspect-fill never applied and the black cover background
+/// showed as black triangles/corners while the window rotated
+/// (v1.5.27 device video). A real UIImage in an aspect-fill
+/// UIImageView always fills the cover frame, any orientation.
+- (UIImage *)renderedImageOfView:(UIView *)view {
+    if (!view || view.bounds.size.width < 1 ||
+        view.bounds.size.height < 1) return nil;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc]
+            initWithSize:view.bounds.size];
+    return [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) {
+            [view drawViewHierarchyInRect:view.bounds
+                       afterScreenUpdates:NO];
+        }];
+}
+
 - (void)showTransitionCoverInWindow:(UIWindow *)window
-                       snapshotView:(UIView *)view {
+                              image:(UIImage *)image {
     if (self.transitionCover) {
         [window bringSubviewToFront:self.transitionCover];
         return;
     }
+    if (!image) return;
     UIView *cover = [[UIView alloc] initWithFrame:window.bounds];
     cover.backgroundColor = [UIColor blackColor];
     cover.userInteractionEnabled = NO;
     cover.autoresizingMask = UIViewAutoresizingFlexibleWidth |
         UIViewAutoresizingFlexibleHeight;
-    // Snapshot the whole window, not just the player view: the
-    // bottom bar is a separate window subview, and fading onto
-    // a live page whose bar was missing from the snapshot read
-    // as a flash on portrait return (v1.5.26).
-    UIView *snap = [window snapshotViewAfterScreenUpdates:NO];
-    if (!snap && view) {
-        snap = [view snapshotViewAfterScreenUpdates:NO];
-    }
-    if (snap) {
-        // Full-bleed and resizing WITH the window (v1.5.26):
-        // v1.5.25 pinned the snapshot at its captured portrait
-        // size with flexible margins, so once the window bounds
-        // swapped to landscape it sat as a portrait card in the
-        // middle with black on both sides, hard-turning instead
-        // of rotating like a native page. Flexible size +
-        // aspect-fill contents gravity keeps it covering the
-        // whole window through the rotation, cropping instead
-        // of stretching, no black edges.
-        snap.frame = cover.bounds;
-        snap.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-            UIViewAutoresizingFlexibleHeight;
-        snap.contentMode = UIViewContentModeScaleAspectFill;
-        snap.clipsToBounds = YES;
-        snap.layer.contentsGravity = kCAGravityResizeAspectFill;
-        [cover addSubview:snap];
-    }
+    UIImageView *img = [[UIImageView alloc]
+        initWithFrame:cover.bounds];
+    img.image = image;
+    img.contentMode = UIViewContentModeScaleAspectFill;
+    img.clipsToBounds = YES;
+    img.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    [cover addSubview:img];
     [window addSubview:cover];
     self.transitionCover = cover;
     self.transitionCoverRemovalScheduled = NO;
@@ -1596,6 +1599,52 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.transitionCoverRemoveAt =
         [NSDate timeIntervalSinceReferenceDate] + 4.0;
     YZLog(@"transition: cover shown");
+}
+
+- (void)showTransitionCoverInWindow:(UIWindow *)window
+                       snapshotView:(UIView *)view {
+    // Whole window when going landscape (includes our bar);
+    // the caller passes the player view for portrait return.
+    UIView *src = view == self.playerVC.view && self.wasLandscape
+        ? view : window;
+    [self showTransitionCoverInWindow:window
+                                image:[self renderedImageOfView:src]];
+}
+
+/// Called from viewWillTransitionToSize: BEFORE the rotation
+/// animation runs. v1.5.27 only covered once tick saw landscape
+/// bounds, i.e. after the intermediate tab page had already
+/// been exposed through the whole rotation. Covering here
+/// means the frozen player page is what rotates, and the
+/// native page presents underneath it unseen.
+- (void)willTransitionToSize:(CGSize)size {
+    UIWindow *window = [self hostWindow];
+    if (!window || size.width < 1 || size.height < 1) return;
+    BOOL toLandscape = size.width > size.height;
+    if (toLandscape == [self isLandscapeWindow:window]) return;
+    if (toLandscape) {
+        if ([self isPlayerOpen]) {
+            [self showTransitionCoverInWindow:window
+                image:[self renderedImageOfView:window]];
+            YZLog(@"transition: pre-cover portrait->landscape");
+        }
+    } else if (self.landscapePageIsPlayer ||
+               self.landscapeSuspendedPlayer) {
+        // Destination image, not the landscape window: render
+        // our player at the incoming portrait size so the
+        // cover already IS the page it fades onto (fading a
+        // stretched landscape snapshot onto it flashed).
+        [self ensurePlayerVC];
+        CGRect oldFrame = self.playerVC.view.frame;
+        self.playerVC.view.frame =
+            CGRectMake(0, 0, size.width, size.height);
+        [self refreshPlayer];
+        UIImage *dest =
+            [self renderedImageOfView:self.playerVC.view];
+        self.playerVC.view.frame = oldFrame;
+        [self showTransitionCoverInWindow:window image:dest];
+        YZLog(@"transition: pre-cover landscape->portrait");
+    }
 }
 
 - (void)scheduleTransitionCoverRemovalAfter:(NSTimeInterval)delay {
@@ -1619,7 +1668,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.transitionCover = nil;
     self.transitionCoverRemoveAt = 0;
     YZLog(@"transition: cover fading out");
-    [UIView animateWithDuration:0.28 animations:^{
+    [UIView animateWithDuration:0.35 animations:^{
         cover.alpha = 0;
     } completion:^(BOOL finished) {
         [cover removeFromSuperview];
@@ -1635,72 +1684,86 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     if ([self isLandscapeWindow:window]) {
         if (!self.wasLandscape) {
+            // Landscape entry: seed the landscape page from the
+            // portrait page being left (player stays player,
+            // home/library/explore stays that tab).
             self.landscapePageIsPlayer = [self isPlayerOpen];
             self.landscapeTabIndex = self.tabs.selectedIndex;
-            YZLog(@"landscape: entry pageIsPlayer=%d tab=%ld",
-                  self.landscapePageIsPlayer,
-                  (long)self.landscapeTabIndex);
+            id svc0 = YZPlayerService();
+            self.landscapeNativeWasShown = svc0 &&
+                [YZBridge nativePlayerShown:svc0];
+            YZLog(@"landscape: entry pageIsPlayer=%d tab=%ld "
+                  @"nativeShown=%d", self.landscapePageIsPlayer,
+                  (long)self.landscapeTabIndex,
+                  self.landscapeNativeWasShown);
         }
         self.wasLandscape = YES;
-        [self startDisplayLink];
-        // v1.5.28 scope: ONLY (a) portrait custom player shaken
-        // into landscape and (b) tapping the native landscape
-        // bottom player bar are taken over by our landscape
-        // player page. Every other landscape native page is
-        // left untouched. No hand-off to the native player
-        // page, so rotation is one page turning, no
-        // intermediate page / black edges / flash.
-        if ([self isPlayerOpen]) {
-            self.landscapePageIsPlayer = YES;
-            self.landscapeNativeOpenUntil = 0;
-            id svc = YZPlayerService();
-            if (svc && [YZBridge nativePlayerShown:svc]) {
-                YZCloseNativePlayer();
-            }
-            self.bar.hidden = YES;
-            [self refreshPlayer];
-            if (self.transitionCover) {
-                [self scheduleTransitionCoverRemovalAfter:0.3];
-            }
-            return;
-        }
-        // Landscape tab pages: native UI untouched, bar hidden.
+        // Host landscape (Cover Flow + its own chrome bar) lives
+        // in the main window; our full-screen modal player and
+        // window-level bar covered it. Suspend both, remember
+        // the player was open, leave native chrome as-is.
         if (!self.bar.hidden) self.bar.hidden = YES;
-        id svc = YZPlayerService();
-        BOOL nativeShown = svc &&
-            [YZBridge nativePlayerShown:svc];
-        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-        if (nativeShown) {
-            // Native bottom bar tapped in landscape: take over
-            // with our landscape player instead of the native
-            // player page.
-            YZLog(@"landscape: native bar tap, taking over "
-                  @"with custom landscape player");
+        if ([self isPlayerOpen]) {
+            self.landscapeSuspendedPlayer = YES;
+            YZLog(@"landscape: suspending custom player + bar");
+            // Cover first: dismissing exposes the tab page while
+            // the native player slides up over it (v1.5.25).
             [self showTransitionCoverInWindow:window
-                                 snapshotView:nil];
-            YZCloseNativePlayer();
-            UIViewController *presented =
-                self.tabs.presentedViewController ?:
-                window.rootViewController.presentedViewController;
-            if (presented && presented != self.playerVC) {
-                [presented dismissViewControllerAnimated:NO
-                                              completion:nil];
-            }
-            self.landscapeNativeOpenUntil = now + 3.0;
+                                 snapshotView:self.playerVC.view];
+            [self dismissPlayerAnimated:NO completion:nil];
+            // Same page in landscape = native player page.
+            // v1.5.22 only remembered the page and left the
+            // user on the landscape tab; actually open it.
             self.landscapePageIsPlayer = YES;
+            self.landscapeNativeOpenUntil =
+                [NSDate timeIntervalSinceReferenceDate] + 3.0;
+            YZLog(@"landscape: opening native player setter=%d",
+                  YZOpenNativePlayer());
         }
-        if (self.landscapeNativeOpenUntil > now &&
-            !self.tabs.presentedViewController &&
-            !window.rootViewController.presentedViewController) {
+        // Follow navigation inside landscape: native player
+        // opened from the chrome bar = player page; closing it
+        // again = back to the underlying tab page.
+        id svc = YZPlayerService();
+        // Dual signal: the showNowPlaying flag OR a foreign
+        // presented page (the native player cover). Either one
+        // means landscape is on the player page right now.
+        UIViewController *presented =
+            self.tabs.presentedViewController ?:
+            window.rootViewController.presentedViewController;
+        BOOL foreignPresented = presented &&
+            presented != self.playerVC;
+        BOOL nativeShown = (svc &&
+            [YZBridge nativePlayerShown:svc]) || foreignPresented;
+        if (nativeShown) {
             self.landscapeNativeOpenUntil = 0;
-            [self openPlayerAnimated:NO];
-        } else if (self.landscapeNativeOpenUntil > 0 &&
-                   self.landscapeNativeOpenUntil <= now) {
-            self.landscapeNativeOpenUntil = 0;
-            if (self.transitionCover) {
-                [self scheduleTransitionCoverRemovalAfter:0.2];
+            if (foreignPresented) {
+                // Native cover is presenting under our snapshot;
+                // fade once its slide-up has settled.
+                [self scheduleTransitionCoverRemovalAfter:1.1];
             }
+            if (!self.landscapeNativeWasShown) {
+                YZLog(@"landscape: native player opened");
+            }
+            self.landscapePageIsPlayer = YES;
+        } else if (self.landscapeNativeOpenUntil > 0 &&
+                   [NSDate timeIntervalSinceReferenceDate] <
+                       self.landscapeNativeOpenUntil) {
+            // Entered landscape from the custom player but the
+            // native page has not appeared yet: rotation may
+            // have swallowed the first set, re-assert.
+            YZOpenNativePlayer();
+        } else if (self.landscapeNativeWasShown) {
+            // Native player closed inside landscape: page is
+            // the underlying tab again, in real time.
+            YZLog(@"landscape: native player closed");
+            self.landscapePageIsPlayer = NO;
+            self.landscapeSuspendedPlayer = NO;
+            self.landscapeNativeOpenUntil = 0;
         }
+        self.landscapeNativeWasShown = nativeShown;
+        // Keep the tab live too: switching tabs in landscape
+        // must land portrait on that same tab, not the tab
+        // captured at landscape entry.
         if (!self.landscapePageIsPlayer) {
             self.landscapeTabIndex = self.tabs.selectedIndex;
         }
@@ -1750,20 +1813,6 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.landscapeNativeOpenUntil = 0;
         self.portraitRestoreToPlayer =
             self.landscapePageIsPlayer || nativeShown || foreignNow;
-        if ([self isPlayerOpen]) {
-            // Same custom player page turned back to portrait:
-            // it never closed, just relayout in place.
-            self.portraitRestoreUntil = 0;
-            self.landscapeSuspendedPlayer = NO;
-            [self refreshPlayer];
-            if (self.transitionCover) {
-                [self scheduleTransitionCoverRemovalAfter:0.3];
-            }
-            YZLog(@"portrait: custom player stayed open, relayout");
-            if ([self isPlayerOpen]) [self refreshPlayer];
-            [self launchSequenceIfNeeded];
-            return;
-        }
         if (!self.portraitRestoreToPlayer &&
             self.tabs.selectedIndex != self.landscapeTabIndex) {
             self.tabs.selectedIndex = self.landscapeTabIndex;
@@ -2155,27 +2204,20 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat safeBottom = window.safeAreaInsets.bottom;
     // QQ simple proportions: circles 15% of width, capsule 36%,
     // side margins 7%, large gaps, bar lifted above safe area.
-    BOOL landscape = width > height;
-    CGFloat unit = landscape ? height : width;
-    CGFloat diameter = unit * 0.15;
+    CGFloat diameter = width * 0.15;
     // Player: narrow 36% play/pause capsule (QQ proportions).
     // Other pages: widen to 54% for cover + title/artist;
     // gaps to the side circles shrink to ~2.5% like QQ simple.
-    CGFloat capsuleWidth = unit *
+    CGFloat capsuleWidth = width *
         ([self isPlayerOpen] ? 0.36 : 0.54);
-    if (landscape && [self isPlayerOpen]) capsuleWidth = unit * 0.46;
-    CGFloat margin = landscape
-        ? window.safeAreaInsets.left + 24 : width * 0.07;
+    CGFloat margin = width * 0.07;
     CGFloat barY = height - YZBarBottomWhitespace(safeBottom) - diameter;
     self.bar.frame = CGRectMake(0, barY, width, diameter);
     self.barDiameter = diameter;
 
     self.leftButton.frame = CGRectMake(margin, 0, diameter, diameter);
-    CGFloat rightMargin = landscape
-        ? window.safeAreaInsets.right + 24 : margin;
     self.rightButton.frame =
-        CGRectMake(width - rightMargin - diameter, 0,
-                   diameter, diameter);
+        CGRectMake(width - margin - diameter, 0, diameter, diameter);
     for (UIButton *button in @[self.leftButton, self.rightButton]) {
         UIView *disc = [button viewWithTag:7001];
         disc.frame = button.bounds;
@@ -2361,22 +2403,6 @@ static NSUInteger YZMusicLibraryContext(void) {
     [self selectTab:1];
 }
 - (void)handleRightTap { [self selectTab:2]; }
-- (void)handlePrevTap { YZPreviousTrack(); }
-- (void)handleNextTap { YZNextTrack(); }
-- (void)handlePlayPauseTap {
-    YZTogglePlayPause();
-    [self refreshPlayer];
-}
-- (void)handleLyricsPanelTap {
-    self.lastFullIndex = -2;
-    [self refreshPlayer];
-}
-/// Native landscape handle: close player back to landscape tab.
-- (void)handleLandscapeClose {
-    self.landscapePageIsPlayer = NO;
-    self.landscapeTabIndex = self.tabs.selectedIndex;
-    [self dismissPlayerAnimated:YES completion:nil];
-}
 
 - (void)selectTab:(NSInteger)index {
     if ([self isPlayerOpen]) {
@@ -2387,8 +2413,6 @@ static NSUInteger YZMusicLibraryContext(void) {
         // in the completion) revealed the previous tab for a
         // beat, then jumped — a visible flash (device feedback).
         self.tabs.selectedIndex = index;
-        self.landscapePageIsPlayer = NO;
-        self.landscapeTabIndex = index;
         [self.tabs.selectedViewController.view layoutIfNeeded];
         [self.tabs.view layoutIfNeeded];
         [self dismissPlayerAnimated:NO completion:nil];
@@ -2490,6 +2514,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)openPlayerAnimated:(BOOL)animated {
+    if ([self isLandscapeWindow:[self hostWindow]]) return;
     if ([self isPlayerOpen] || self.tabs.presentedViewController) return;
     [self ensurePlayerVC];
     [self hideRestoreOverlay];
@@ -2507,7 +2532,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             }
             if (window && strongSelf.transitionCover) {
                 [window bringSubviewToFront:strongSelf.transitionCover];
-                [strongSelf scheduleTransitionCoverRemovalAfter:0.45];
+                [strongSelf scheduleTransitionCoverRemovalAfter:0.65];
             }
         }];
 }
@@ -2832,71 +2857,6 @@ static NSUInteger YZMusicLibraryContext(void) {
         forControlEvents:UIControlEventTouchUpInside];
     [root addSubview:search];
 
-    // Landscape replica controls (v1.5.28): native split player
-    // transport / volume / utility row + handle. Hidden in
-    // portrait; laid out in refreshPlayer landscape branch.
-    UIView *ls = [[UIView alloc] init];
-    ls.tag = 8120;
-    ls.hidden = YES;
-    [root addSubview:ls];
-    UIView *handle = [[UIView alloc] init];
-    handle.tag = 8100;
-    handle.backgroundColor =
-        [[UIColor whiteColor] colorWithAlphaComponent:0.45];
-    handle.layer.cornerRadius = 2.5;
-    [ls addSubview:handle];
-    UIButton *handleHit = [UIButton buttonWithType:UIButtonTypeSystem];
-    handleHit.tag = 8112;
-    [handleHit addTarget:self action:@selector(handleLandscapeClose)
-        forControlEvents:UIControlEventTouchUpInside];
-    [ls addSubview:handleHit];
-    NSArray<NSString *> *lsIcons = @[@"backward.fill", @"play.fill",
-        @"forward.fill", @"text.bubble", @"list.bullet",
-        @"quote.bubble", @"ellipsis"];
-    SEL lsSelectors[7] = {@selector(handlePrevTap),
-        @selector(handlePlayPauseTap), @selector(handleNextTap),
-        @selector(handleCommentsTap), @selector(handleQueueTap),
-        @selector(handleLyricsPanelTap),
-        @selector(handleFavoriteTap)};
-    for (NSUInteger i = 0; i < 7; i++) {
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.tag = 8101 + (NSInteger)i;
-        UIImageSymbolConfiguration *cfg =
-            [UIImageSymbolConfiguration
-                configurationWithPointSize:(i == 1 ? 34 : 20)
-                weight:UIImageSymbolWeightSemibold];
-        [b setImage:[[UIImage systemImageNamed:lsIcons[i]]
-            imageByApplyingSymbolConfiguration:cfg]
-            forState:UIControlStateNormal];
-        b.tintColor = [UIColor whiteColor];
-        [b addTarget:self action:lsSelectors[i]
-            forControlEvents:UIControlEventTouchUpInside];
-        [ls addSubview:b];
-    }
-    MPVolumeView *volume = [[MPVolumeView alloc] init];
-    volume.tag = 8108;
-    volume.showsRouteButton = NO;
-    [ls addSubview:volume];
-    // AVKit route picker via runtime lookup: no extra link dep.
-    Class routeClass = NSClassFromString(@"MPRoutePickerView");
-    UIView *route = routeClass ? [[routeClass alloc] init]
-                               : [[UIView alloc] init];
-    route.tag = 8109;
-    if ([route respondsToSelector:@selector(setTintColor:)]) {
-        route.tintColor = [UIColor whiteColor];
-    }
-    [ls addSubview:route];
-    for (NSInteger t = 8110; t <= 8111; t++) {
-        UILabel *time = [[UILabel alloc] init];
-        time.tag = t;
-        time.font = [UIFont systemFontOfSize:11];
-        time.textColor =
-            [[UIColor whiteColor] colorWithAlphaComponent:0.6];
-        time.textAlignment = t == 8110
-            ? NSTextAlignmentLeft : NSTextAlignmentRight;
-        [ls addSubview:time];
-    }
-
     // Whole-page container (v1.5.17): every main-page view
     // (background stack, cover, lyrics, title, progress,
     // actions) lives in one container so a swipe transforms
@@ -3168,9 +3128,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat safeTop = root.safeAreaInsets.top;
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
-    BOOL landscape = width > height;
-    CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) -
-        MIN(width, height) * 0.15;
+    CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) - width * 0.15;
     CGFloat progressY = barTop - 18;
     CGFloat titleRowY = progressY - 62;
     CGFloat coverHeight = MAX(300, titleRowY - 150);
@@ -3283,8 +3241,6 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 - (void)handlePlayerSwipe:(UIPanGestureRecognizer *)pan {
     if (self.fullLyrics) return;   // lyrics scroll wins
-    if (pan.view.bounds.size.width >
-        pan.view.bounds.size.height) return;
     UIView *view = pan.view;
     CGFloat height = view.bounds.size.height;
     if (pan.state == UIGestureRecognizerStateBegan) {
@@ -3516,9 +3472,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat safeTop = root.safeAreaInsets.top;
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
-    BOOL landscape = width > height;
-    CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) -
-        MIN(width, height) * 0.15;
+    CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) - width * 0.15;
     [root viewWithTag:7999].frame = root.bounds;
 
     NSDictionary *info = self.nowPlayingInfo;
@@ -3589,44 +3543,22 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     UIView *searchButton = [root viewWithTag:8095];
     searchButton.frame = CGRectMake(width - 16 - 44, safeTop + 4, 44, 44);
-    searchButton.hidden = self.fullLyrics || landscape;
+    searchButton.hidden = self.fullLyrics;
     [root bringSubviewToFront:searchButton];
 
     CGFloat progressY = barTop - 18;
     CGFloat titleRowY = progressY - 62;
-    BOOL fullLyrics = self.fullLyrics || landscape;
+    BOOL fullLyrics = self.fullLyrics;
 
     UIImageView *cover = [root viewWithTag:8010];
     // Immersive: full-width cover over the upper screen; its
     // faded bottom runs behind the top lyric rows.
     CGFloat coverHeight = MAX(300, titleRowY - 150);
-    CGFloat safeLeft = root.safeAreaInsets.left;
-    CGFloat safeRight = root.safeAreaInsets.right;
-    CGFloat coverSide = 0, rightX = 24;
-    if (landscape) {
-        // Landscape player: square cover left, lyrics/title
-        // right, progress + bar along the bottom. Same page,
-        // relaid out — rotation turns one page, no hand-off.
-        coverSide = MIN(height * 0.60, width * 0.40);
-        CGFloat coverX = safeLeft + 36;
-        CGFloat coverY = MAX(16, (titleRowY - coverSide) / 2);
-        cover.frame = CGRectMake(coverX, coverY,
-                                 coverSide, coverSide);
-        cover.contentMode = UIViewContentModeScaleAspectFill;
-        cover.layer.cornerRadius = 16;
-        cover.layer.mask = nil;
-        rightX = coverX + coverSide + 36;
-    } else {
-        YZLayoutImmersiveCover(cover, width, coverHeight, safeTop);
-    }
-    cover.hidden = self.fullLyrics && !landscape;
+    YZLayoutImmersiveCover(cover, width, coverHeight, safeTop);
+    cover.hidden = fullLyrics;
     UIImageView *topExt = [root viewWithTag:8003];
-    if (landscape) {
-        topExt.hidden = YES;
-    } else {
-        YZLayoutTopExtension(topExt, width, safeTop, coverImage);
-        if (fullLyrics) topExt.hidden = YES;
-    }
+    YZLayoutTopExtension(topExt, width, safeTop, coverImage);
+    if (fullLyrics) topExt.hidden = YES;
     if (coverImage && cover.image != coverImage) {
         if (cover.image == nil) {
             // Filling a skeleton: crossfade in place, same
@@ -3645,21 +3577,14 @@ static NSUInteger YZMusicLibraryContext(void) {
         [[UIColor whiteColor] colorWithAlphaComponent:0.12];
     UIImageView *coverNote = [root viewWithTag:8011];
     coverNote.frame = cover.frame;
-    coverNote.hidden = (self.fullLyrics && !landscape) || cover.image != nil;
+    coverNote.hidden = fullLyrics || cover.image != nil;
     YZSetSkeletonPulse(cover, !fullLyrics && cover.image == nil);
     YZSetSkeletonPulse(coverNote, !coverNote.hidden);
 
     UIView *lyricArea = [root viewWithTag:8020];
     CGFloat lyricTop = coverHeight - 70;
-    if (landscape) {
-        lyricTop = MAX(20, titleRowY - 190);
-        lyricArea.frame = CGRectMake(rightX - 24, lyricTop,
-            MAX(0, width - safeRight - 24 - (rightX - 24)),
-            MAX(0, titleRowY - lyricTop - 8));
-    } else {
-        lyricArea.frame = CGRectMake(0, lyricTop, width,
-                                     MAX(0, titleRowY - lyricTop - 8));
-    }
+    lyricArea.frame = CGRectMake(0, lyricTop, width,
+                                 MAX(0, titleRowY - lyricTop - 8));
     lyricArea.hidden = fullLyrics;
     NSArray<NSString *> *lines = [self previewLines];
     CGFloat labelHeight = lyricArea.bounds.size.height / 4.0;
@@ -3686,7 +3611,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     for (NSUInteger i = 0; i < 4; i++) {
         UILabel *label = [lyricArea viewWithTag:8021 + (NSInteger)i];
         label.frame = CGRectMake(24, labelHeight * i,
-            MAX(0, lyricArea.bounds.size.width - 48), labelHeight);
+                                 width - 48, labelHeight);
         NSString *text = i < lines.count ? lines[i] : @"";
         if (i == 2 && text.length == 0) {
             text = [self lyricsConfirmedEmpty] ? @"暂无歌词" : @"";
@@ -3751,25 +3676,18 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIScrollView *full = [root viewWithTag:8030];
     full.hidden = !fullLyrics;
     if (fullLyrics) {
-        full.frame = landscape
-            ? CGRectMake(rightX - 24, 16,
-                  MAX(0, width - safeRight - rightX),
-                  MAX(0, titleRowY - 24))
-            : CGRectMake(0, safeTop + 24, width,
-                  MAX(0, titleRowY - safeTop - 32));
+        full.frame = CGRectMake(0, safeTop + 24, width,
+                                MAX(0, titleRowY - safeTop - 32));
         [self layoutFullLyrics:full];
     }
 
     UILabel *title = [root viewWithTag:8040];
     UILabel *artist = [root viewWithTag:8041];
-    CGFloat titleX = landscape ? rightX : 24;
-    CGFloat titleW = MAX(0, width - safeRight - 24 - 150 - titleX);
-    title.frame = CGRectMake(titleX, titleRowY, titleW, 26);
-    artist.frame = CGRectMake(titleX, titleRowY + 27, titleW, 20);
+    title.frame = CGRectMake(24, titleRowY, width - 48 - 150, 26);
+    artist.frame = CGRectMake(24, titleRowY + 27, width - 48 - 150, 20);
     for (NSUInteger i = 0; i < 3; i++) {
         [root viewWithTag:8060 + (NSInteger)i].frame =
-            CGRectMake(width - safeRight - 24 - 150 + 50 * i,
-                       titleRowY, 44, 44);
+            CGRectMake(width - 24 - 150 + 50 * i, titleRowY, 44, 44);
     }
     [self refreshFavoriteButton];
     // Pending with no known title/artist: skeleton bars instead
@@ -3793,12 +3711,9 @@ static NSUInteger YZMusicLibraryContext(void) {
     YZSetSkeletonPulse(artistBar, !artistBar.hidden);
 
     UIView *track = [root viewWithTag:8050];
-    CGFloat trackX = landscape ? safeLeft + 36 : 24;
-    CGFloat trackW = width - trackX -
-        (landscape ? safeRight + 36 : 24);
-    track.frame = CGRectMake(trackX, progressY - 10, trackW, 24);
+    track.frame = CGRectMake(24, progressY - 10, width - 48, 24);
     UIView *line = [root viewWithTag:8051];
-    line.frame = CGRectMake(0, 10.5, trackW, 3);
+    line.frame = CGRectMake(0, 10.5, width - 48, 3);
     double duration = [info[MPMediaItemPropertyPlaybackDuration]
         doubleValue];
     if (duration <= 0) duration = self.songDuration;
@@ -3810,112 +3725,8 @@ static NSUInteger YZMusicLibraryContext(void) {
             CGRectMake(0, 0, track.bounds.size.width * fraction, 3);
     }
 
-    // Native landscape split replica (v1.5.28), geometry from
-    // host NowPlayingSplitGeometry / phoneRegularLayout:
-    // halves meet at centered handle, left artwork + info row,
-    // right lyrics panel with floating controls stack.
-    UIView *ls = [root viewWithTag:8120];
-    ls.hidden = !landscape;
-    [root viewWithTag:8061].hidden = landscape;
-    [root viewWithTag:8062].hidden = landscape;
-    if (landscape) {
-        ls.frame = root.bounds;
-        [root bringSubviewToFront:ls];
-        CGFloat insetL = safeLeft, insetR = safeRight;
-        CGFloat contentW = width - insetL - insetR;
-        CGFloat top = 8 + 5 + 16;
-        CGFloat contentH = MAX(0, height - top - 8);
-        CGFloat half = MAX(0, (contentW - 44) * 0.5);
-        CGFloat hInset = 20;
-        CGFloat rowH = 70;
-        CGFloat coverSz = MAX(0, MIN(half - hInset * 2,
-                                     contentH - rowH));
-        CGFloat coverX = insetL + (half - coverSz) / 2;
-        cover.frame = CGRectMake(coverX, top, coverSz, coverSz);
-        cover.contentMode = UIViewContentModeScaleAspectFill;
-        cover.layer.cornerRadius = 12;
-        cover.layer.mask = nil;
-        coverNote.frame = cover.frame;
-        CGFloat infoY = top + coverSz + 14;
-        title.frame = CGRectMake(coverX, infoY,
-                                 MAX(0, coverSz - 96), 26);
-        artist.frame = CGRectMake(coverX, infoY + 27,
-                                  MAX(0, coverSz - 96), 20);
-        [root viewWithTag:8060].frame =
-            CGRectMake(coverX + coverSz - 88, infoY, 44, 44);
-        [ls viewWithTag:8107].frame =
-            CGRectMake(coverX + coverSz - 44, infoY, 44, 44);
-        titleBar.frame = title.frame;
-        artistBar.frame = artist.frame;
-        CGFloat rightX2 = insetL + half + 44;
-        CGFloat rightW = MAX(0, contentW - half - 44 - hInset);
-        CGFloat scale = MIN(1, MAX(0.72, contentH * 0.62 / 280));
-        CGFloat controlsH = (52 + 24 + 82 + 36 + 32 + 4 + 50) * scale;
-        CGFloat controlsY = top + contentH - controlsH;
-        full.hidden = NO;
-        full.frame = CGRectMake(rightX2, top, rightW,
-                                MAX(0, controlsY - top));
-        [self layoutFullLyrics:full];
-        lyricArea.hidden = YES;
-        // Progress scrubber row (existing track) + times.
-        CGFloat progY = controlsY;
-        track.frame = CGRectMake(rightX2, progY + 6, rightW, 24);
-        line.frame = CGRectMake(0, 10.5, rightW, 3);
-        if (!self.progressScrubbing) {
-            [root viewWithTag:8052].frame =
-                CGRectMake(0, 0, rightW * fraction, 3);
-        }
-        UILabel *elapsedLabel = [ls viewWithTag:8110];
-        UILabel *remainLabel = [ls viewWithTag:8111];
-        elapsedLabel.frame = CGRectMake(rightX2, progY + 30, 60, 14);
-        remainLabel.frame = CGRectMake(rightX2 + rightW - 60,
-                                       progY + 30, 60, 14);
-        elapsedLabel.text = [NSString stringWithFormat:@"%d:%02d",
-            (int)elapsed / 60, (int)elapsed % 60];
-        double remain = MAX(0, duration - elapsed);
-        remainLabel.text = [NSString stringWithFormat:@"-%d:%02d",
-            (int)remain / 60, (int)remain % 60];
-        // Transport: prev / play / next centered.
-        CGFloat transY = progY + (52 + 24) * scale;
-        CGFloat transH = 82 * scale;
-        CGFloat cx = rightX2 + rightW / 2;
-        [ls viewWithTag:8101].frame =
-            CGRectMake(cx - 110, transY, 64, transH);
-        UIButton *playBtn = [ls viewWithTag:8102];
-        playBtn.frame = CGRectMake(cx - 36, transY, 72, transH);
-        UIImageSymbolConfiguration *playCfg =
-            [UIImageSymbolConfiguration
-                configurationWithPointSize:34
-                weight:UIImageSymbolWeightSemibold];
-        [playBtn setImage:[[UIImage systemImageNamed:
-            [self isPlaying] ? @"pause.fill" : @"play.fill"]
-            imageByApplyingSymbolConfiguration:playCfg]
-            forState:UIControlStateNormal];
-        [ls viewWithTag:8103].frame =
-            CGRectMake(cx + 46, transY, 64, transH);
-        // Volume row.
-        CGFloat volY = transY + transH + 36 * scale;
-        [ls viewWithTag:8108].frame =
-            CGRectMake(rightX2, volY, rightW, 32 * scale);
-        // Utility row: device left, comments/queue/lyrics right.
-        CGFloat utilY = volY + (32 + 4) * scale;
-        CGFloat utilH = 50 * scale;
-        [ls viewWithTag:8109].frame =
-            CGRectMake(rightX2, utilY + 3, 44, 44);
-        [ls viewWithTag:8104].frame = CGRectMake(
-            rightX2 + rightW - 132, utilY, 44, utilH);
-        [ls viewWithTag:8105].frame = CGRectMake(
-            rightX2 + rightW - 88, utilY, 44, utilH);
-        [ls viewWithTag:8106].frame = CGRectMake(
-            rightX2 + rightW - 44, utilY, 44, utilH);
-        // Centered handle.
-        [ls viewWithTag:8100].frame =
-            CGRectMake((width - 44) / 2, 8, 44, 5);
-        [ls viewWithTag:8112].frame =
-            CGRectMake((width - 120) / 2, 0, 120, 32);
-    }
     UIWindow *window = [self hostWindow];
-    if (!landscape && window && self.bar.superview == window) {
+    if (window && self.bar.superview == window) {
         [window bringSubviewToFront:self.bar];
     }
     [self precacheNeighborCovers];
@@ -4387,8 +4198,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIView *root = self.playerVC.view;
     if (!root) return;
     double now = [self playbackTime];
-    if (self.fullLyrics ||
-        root.bounds.size.width > root.bounds.size.height) {
+    if (self.fullLyrics) {
         [self updateFullLyrics:[root viewWithTag:8030]];
     } else {
         UIView *lyricArea = [root viewWithTag:8020];
@@ -4475,6 +4285,32 @@ static void YZTabWillAppear(id self_, SEL _cmd, BOOL animated) {
     }
 }
 
+static void (*gOrigWillTransition)(id, SEL, CGSize, id);
+static void YZWillTransition(id self_, SEL _cmd, CGSize size,
+                             id coordinator) {
+    // Pre-cover before rotation exposes the intermediate page.
+    // Guarded to our tabs/player/root only; orig always called.
+    @try {
+        YZPlugin *plugin = [YZPlugin shared];
+        UIViewController *vc = (UIViewController *)self_;
+        if (vc == plugin.tabs || vc == plugin.playerVC ||
+            vc == vc.view.window.rootViewController) {
+            [plugin willTransitionToSize:size];
+        }
+    } @catch (NSException *e) {
+        YZLog(@"YZWillTransition exception: %@", e);
+    }
+    gOrigWillTransition(self_, _cmd, size, coordinator);
+    @try {
+        if (coordinator) {
+            [coordinator animateAlongsideTransition:nil
+                completion:^(id ctx) {
+                    [[YZPlugin shared] tick];
+                }];
+        }
+    } @catch (NSException *e) {}
+}
+
 static void (*gOrigTabLayout)(id, SEL);
 static void YZTabLayout(id self_, SEL _cmd) {
     gOrigTabLayout(self_, _cmd);
@@ -4534,5 +4370,15 @@ static void YZInit(void) {
     gOrigTabLayout = (void (*)(id, SEL))YZInstallOverride(
         [UITabBarController class], @selector(viewDidLayoutSubviews),
         (IMP)YZTabLayout);
+    // Intentionally on UIViewController (it defines the method;
+    // orig is always called through, body identity-guarded) so
+    // the pre-rotation cover lands whichever VC the host
+    // forwards the transition to first.
+    gOrigWillTransition =
+        (void (*)(id, SEL, CGSize, id))YZInstallOverride(
+            [UIViewController class],
+            @selector(viewWillTransitionToSize:
+                      withTransitionCoordinator:),
+            (IMP)YZWillTransition);
     [[YZPlugin shared] install];
 }
