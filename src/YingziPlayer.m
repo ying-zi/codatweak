@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.57";
+static NSString *const kVersion = @"YingziPlayer v1.5.58";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -1939,8 +1939,8 @@ static NSUInteger YZMusicLibraryContext(void) {
                 s.manualNativeVC = nil;
                 s.manualDeadline = 0;
                 s.manualIgnoreGeometryUntil =
-                    [NSDate timeIntervalSinceReferenceDate] + 1.2;
-                [s ensurePortraitPinForSeconds:1.5];
+                    [NSDate timeIntervalSinceReferenceDate] + 0.5;
+                [s ensurePortraitPinForSeconds:0.7];
                 [s clearManualArtifacts];
                 [s resetPlayerViewForReuse];
                 YZLog(@"manual landscape: recovered to custom player");
@@ -1963,7 +1963,7 @@ static NSUInteger YZMusicLibraryContext(void) {
                 s.manualNativeVC = nil;
                 s.manualDeadline = 0;
                 s.manualIgnoreGeometryUntil =
-                    [NSDate timeIntervalSinceReferenceDate] + 1.2;
+                    [NSDate timeIntervalSinceReferenceDate] + 0.5;
                 [s clearManualArtifacts];
                 [s hideRestoreOverlay];
                 [s resetPlayerViewForReuse];
@@ -1991,7 +1991,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.manualAnimating = NO;
     self.manualNativeSeen = NO;
     self.manualDeadline = 0;
-    [self ensurePortraitPinForSeconds:2.0];
+    [self ensurePortraitPinForSeconds:0.8];
     YZLog(@"manual landscape: abort (%@) reopen=%d",
           reason, reopenPlayer);
     if (reopenPlayer) {
@@ -2177,7 +2177,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         return YES;
     }
     if (self.manualLandscape) {
-        if (now - self.manualEnteredAt < 1.2) return YES;
+        if (now - self.manualEnteredAt < 0.7) return YES;
         [self ensurePortraitPinForSeconds:3.0];
         [self exitManualLandscape];
         return YES;
@@ -2248,7 +2248,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.manualAnimating = NO;
     self.manualNativeSeen = NO;
     self.manualEnteredAt = now;
-    self.manualIgnoreGeometryUntil = now + 1.2;
+    self.manualIgnoreGeometryUntil = now + 0.7;
     self.manualDeadline = now + 4.0;
     self.manualAngle = angle;
     YZLog(@"manual landscape: enter angle=%.2f", angle);
@@ -2337,7 +2337,7 @@ static NSUInteger YZMusicLibraryContext(void) {
                 s.manualEnteredAt =
                     [NSDate timeIntervalSinceReferenceDate];
                 s.manualIgnoreGeometryUntil =
-                    s.manualEnteredAt + 1.2;
+                    s.manualEnteredAt + 0.7;
                 s.manualSnapshotRemoveAt =
                     [NSDate timeIntervalSinceReferenceDate] + 1.5;
                 UIImageView *snap2 = s.manualSnapshot;
@@ -2373,7 +2373,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.manualEntering = NO;
     [self ensurePortraitPinForSeconds:4.0];
     self.manualDeadline = now + 6.0;
-    self.manualIgnoreGeometryUntil = now + 1.2;
+    self.manualIgnoreGeometryUntil = now + 0.9;
     // manualLandscape stays YES until recovery completes, so
     // geometry requests keep being swallowed and tick never
     // treats this as a fresh portrait page mid-exit.
@@ -3102,7 +3102,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             // landing on this route (it rotated the interface
             // once with black corners, v1.5.52 feedback).
             self.manualIgnoreGeometryUntil =
-                [NSDate timeIntervalSinceReferenceDate] + 2.5;
+                [NSDate timeIntervalSinceReferenceDate] + 1.0;
             self.bypassNextGeometry = NO;
             // Pin supported orientations to portrait for the
             // same 2s guard window: the host's late second
@@ -3112,7 +3112,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             // with black corners -- no geometry request ever
             // reaches our swizzle for that rotation, which is
             // why v1.5.53 still showed it.
-            [self pinPortraitOrientationsForSeconds:2.5];
+            [self pinPortraitOrientationsForSeconds:1.0];
             YZLog(@"native return: landed portrait");
         }
         id svc = YZPlayerService();
