@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.29";
+static NSString *const kVersion = @"YingziPlayer v1.5.30";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1023,6 +1023,10 @@ static NSUInteger YZMusicLibraryContext(void) {
 // (a frozen snapshot of the player page) sits on top until the
 // destination page has settled, then fades out (v1.5.25).
 @property (nonatomic, strong) UIView *transitionCover;
+// Last in-window portrait player render, cached on the way to
+// landscape; the return cover reuses it (off-window renders
+// of the player view come out black, v1.5.29 device video).
+@property (nonatomic, strong) UIImage *portraitPlayerImage;
 @property (nonatomic, assign) NSTimeInterval transitionCoverRemoveAt;
 @property (nonatomic, assign) BOOL transitionCoverRemovalScheduled;
 @property (nonatomic, assign) NSTimeInterval transitionTickAt;
@@ -1588,6 +1592,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     img.image = image;
     img.contentMode = UIViewContentModeScaleAspectFill;
     img.clipsToBounds = YES;
+    img.tag = 1;
     img.autoresizingMask = UIViewAutoresizingFlexibleWidth |
         UIViewAutoresizingFlexibleHeight;
     [cover addSubview:img];
@@ -1624,25 +1629,26 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (toLandscape == [self isLandscapeWindow:window]) return;
     if (toLandscape) {
         if ([self isPlayerOpen]) {
-            [self showTransitionCoverInWindow:window
-                image:[self renderedImageOfView:window]];
+            UIImage *img = [self renderedImageOfView:window];
+            if (img) self.portraitPlayerImage = img;
+            [self showTransitionCoverInWindow:window image:img];
             YZLog(@"transition: pre-cover portrait->landscape");
         }
     } else if (self.landscapePageIsPlayer ||
                self.landscapeSuspendedPlayer) {
-        // Destination image, not the landscape window: render
-        // our player at the incoming portrait size so the
-        // cover already IS the page it fades onto (fading a
-        // stretched landscape snapshot onto it flashed).
-        [self ensurePlayerVC];
-        CGRect oldFrame = self.playerVC.view.frame;
-        self.playerVC.view.frame =
-            CGRectMake(0, 0, size.width, size.height);
-        [self refreshPlayer];
-        UIImage *dest =
-            [self renderedImageOfView:self.playerVC.view];
-        self.playerVC.view.frame = oldFrame;
-        [self showTransitionCoverInWindow:window image:dest];
+        // Cached in-window portrait render, NOT an off-window
+        // render of the dismissed player view: drawViewHierarchy
+        // on a view outside any window renders its material
+        // blur layer opaque black, so the whole cover was a
+        // black screen until it faded (v1.5.29 device video).
+        // No cache (native player opened inside landscape):
+        // freeze the landscape window instead; it rotates with
+        // the interface and crossfades onto the portrait page.
+        // Either way the portrait tick refreshes the cover
+        // image from the live restored page (see tick).
+        UIImage *img = self.portraitPlayerImage ?:
+            [self renderedImageOfView:window];
+        [self showTransitionCoverInWindow:window image:img];
         YZLog(@"transition: pre-cover landscape->portrait");
     }
 }
@@ -1830,6 +1836,19 @@ static NSUInteger YZMusicLibraryContext(void) {
                 [self showTransitionCoverInWindow:window
                                      snapshotView:self.playerVC.view];
             } else {
+                // Refresh the frozen cover from the live page
+                // just attached above: the cached image may be
+                // a track behind (song changed in landscape).
+                // Render with the cover hidden so it does not
+                // photograph itself; in-window renders are the
+                // ones that come out correct (v1.5.29 black).
+                self.transitionCover.hidden = YES;
+                UIImage *fresh =
+                    [self renderedImageOfView:window];
+                self.transitionCover.hidden = NO;
+                UIImageView *imgView = (UIImageView *)
+                    [self.transitionCover viewWithTag:1];
+                if (fresh && imgView) imgView.image = fresh;
                 [window bringSubviewToFront:self.transitionCover];
             }
         } else if (self.transitionCover) {
