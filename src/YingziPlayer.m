@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.89";
+static NSString *const kVersion = @"YingziPlayer v1.5.90";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -128,6 +128,26 @@ static NSString *const kVersion = @"YingziPlayer v1.5.89";
 // return cover, in-page buttons, frozen safe-area metrics
 // and idempotent bar layout stay -- they still mask the
 // landing presentation.
+// v1.5.90: host-landscape native player opened from the
+// chrome bar showed our three buttons ON the native page
+// (user screenshot: bar vertical along the right edge) and
+// they rode the shake-back rotation; after landing, shakes
+// stopped responding. Two causes: (1) refreshPlayer ends by
+// bringing the window bar to the front unconditionally, and
+// tick refreshes the solidified underlayer every 0.5s --
+// staging inserted the bar under the native container, the
+// next refresh fronted it over the native page. The bar now
+// carries an explicit under-container state for the whole
+// underlayer/return, and refreshPlayer never fronts it then.
+// (2) A shake swallowed by a transition/ignore window still
+// toggles the host controller's internal orientation, so the
+// next shake can arrive asking for the orientation already
+// on screen and read as dead. Geometry handling now
+// reconciles mask against the actual window: a portrait
+// request while the portrait player is up is a desynced
+// shake-to-landscape, a landscape request while the native
+// landscape player is up is a desynced shake-back. Every
+// shake toggles, whatever the host thinks the state is.
 static void (*gOrigRequestGeometry)(id, SEL, id, id);
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
@@ -1184,6 +1204,10 @@ static NSUInteger YZMusicLibraryContext(void) {
 // Solidified custom-portrait underlayer under the native
 // landscape player (v1.5.88) + tab to return to on dismiss.
 @property (nonatomic, assign) BOOL nativeUnderlayerStaged;
+// Bar is staged under the native presentation container
+// (underlayer / native return crossfade): refreshPlayer
+// must not front it over the native page (v1.5.90).
+@property (nonatomic, assign) BOOL nativeBarUnderContainer;
 @property (nonatomic, assign) NSInteger nativeUnderlayerReturnTab;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
 // Portrait safe-area top from the last portrait layout, and
@@ -2005,18 +2029,41 @@ static NSUInteger YZMusicLibraryContext(void) {
         // manual path, so both routes look identical.
         UIWindow *window = [self hostWindow];
         if (window && [self isLandscapeWindow:window] &&
-            mask && !wantsLandscape &&
+            mask &&
             self.landscapePageIsPlayer &&
             [self nativePresentedVC]) {
-            self.nativeReturnPrefs = preferences;
-            self.nativeReturnErrorHandler = errorHandler;
+            // A landscape mask here is a desynced toggle (an
+            // earlier shake was swallowed mid-transition but
+            // still flipped the host controller): it is still
+            // a shake-back. Only a portrait request can be
+            // replayed after the crossfade; a landscape one
+            // falls back to our own portrait request (the
+            // host already unlocked its forced mask).
+            self.nativeReturnPrefs =
+                wantsLandscape ? nil : preferences;
+            self.nativeReturnErrorHandler =
+                wantsLandscape ? nil : errorHandler;
             [self startNativeLandscapeReturn];
             return YES;
         }
         return NO;
     }
-    // Portrait target while portrait: not a shake-to-landscape.
+    // Portrait target while the portrait player is up: the
+    // host controller is desynced (a swallowed shake flipped
+    // it), so this shake means landscape. Passing it through
+    // was the dead shake after a native-landscape return.
+    // Our own portrait requests never reach here (bypass /
+    // original-function replay), so this is a host shake.
     if (mask && !wantsLandscape) {
+        UIWindow *window = [self hostWindow];
+        if (window && ![self isLandscapeWindow:window]) {
+            CGFloat angle = self.manualAngle != 0
+                ? self.manualAngle : M_PI_2;
+            YZLog(@"manual landscape: desynced portrait "
+                  @"request treated as shake-to-landscape");
+            [self enterManualLandscapeWithAngle:angle];
+            return YES;
+        }
         return NO;
     }
     CGFloat angle = (mask & UIInterfaceOrientationMaskLandscapeLeft)
@@ -2281,6 +2328,9 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.fullLyrics = NO;
     self.lastFullIndex = -2;
     [self startDisplayLink];
+    // Before any refreshPlayer: it must not front the bar
+    // over the native page while it is under its container.
+    self.nativeBarUnderContainer = YES;
     UIView *page = self.playerVC.view;
     page.autoresizingMask = UIViewAutoresizingNone;
     page.bounds = CGRectMake(0, 0, b.height, b.width);
@@ -2355,7 +2405,10 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (container) {
         [window insertSubview:self.bar belowSubview:container];
     } else {
-        [window bringSubviewToFront:self.bar];
+        // No container found: never front the bar over the
+        // native page; the in-page copy carries the return
+        // and the completion unhides/fronts the window bar.
+        self.bar.hidden = YES;
     }
     self.nativeUnderlayerStaged = YES;
     YZLog(@"landscape: custom portrait underlayer staged");
@@ -2367,6 +2420,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)teardownNativeUnderlayerRestoreTab:(BOOL)restoreTab {
     if (!self.nativeUnderlayerStaged) return;
     self.nativeUnderlayerStaged = NO;
+    self.nativeBarUnderContainer = NO;
     [self.playerVC.view removeFromSuperview];
     [self resetPlayerViewForReuse];
     self.bar.transform = CGAffineTransformIdentity;
@@ -2461,6 +2515,8 @@ static NSUInteger YZMusicLibraryContext(void) {
             vc.view.alpha = 0;
             // Native page gone: bar back to the front for the
             // system rotation and formal presentation.
+            s.nativeBarUnderContainer = NO;
+            s.bar.hidden = NO;
             UIWindow *w = [s hostWindow];
             if (w && s.bar.superview == w)
                 [w bringSubviewToFront:s.bar];
@@ -2596,6 +2652,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.bypassNextGeometry = NO;
     self.nativeReturnPrefs = nil;
     self.nativeReturnErrorHandler = nil;
+    self.nativeBarUnderContainer = NO;
     YZLog(@"native return: abort (%@)", reason);
     [self hideRestoreOverlay];
     [self resetPlayerViewForReuse];
@@ -2970,6 +3027,14 @@ static NSUInteger YZMusicLibraryContext(void) {
         [self layoutBarInWindow:window];
         [self refreshBar];
     }
+    if (self.nativeReturnActive &&
+        self.nativeReturnRotationStarted && !self.wasLandscape) {
+        // Rotation landed but the landscape edge was missed:
+        // run the landing branch anyway, or nativeReturnActive
+        // would swallow every later shake forever.
+        self.wasLandscape = YES;
+        YZLog(@"native return: landing edge recovered");
+    }
     if (self.wasLandscape) {
         self.wasLandscape = NO;
         if (self.nativeReturnActive) {
@@ -2986,6 +3051,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             self.bar.transform = CGAffineTransformIdentity;
             self.bar.alpha = 1;
             self.bar.hidden = NO;
+            self.nativeBarUnderContainer = NO;
             self.manualIgnoreGeometryUntil =
                 [NSDate timeIntervalSinceReferenceDate] + 0.25;
             YZLog(@"native return: landed portrait");
@@ -5318,7 +5384,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
 
     UIWindow *window = [self hostWindow];
-    if (window && self.bar.superview == window) {
+    if (window && self.bar.superview == window &&
+        !self.nativeBarUnderContainer) {
         [window bringSubviewToFront:self.bar];
     }
     [self precacheNeighborCovers];
