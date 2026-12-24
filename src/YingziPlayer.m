@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.58";
+static NSString *const kVersion = @"YingziPlayer v1.5.59";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -957,6 +957,15 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) CGFloat capsuleTargetWidth;
 @property (nonatomic, assign) BOOL capsuleAnimating;
 @property (nonatomic, assign) NSInteger capsuleMorphGeneration;
+// Bar stability under rapid shaking (v1.5.59): layout/refresh
+// are called from the 0.5s tick and every orientation event;
+// re-applying identical frames/images/alpha each time made
+// the three buttons flash-refresh, and a morph started from
+// landscape-basis geometry flew the capsule in from the right.
+@property (nonatomic, assign) CGFloat lastBarWindowWidth;
+@property (nonatomic, assign) NSInteger lastBarPlayState;
+@property (nonatomic, assign) CGFloat lastCapsuleInfoAlpha;
+@property (nonatomic, assign) NSTimeInterval lastOrientationRefreshAt;
 @property (nonatomic, strong) UIViewController *playerVC;
 @property (nonatomic, assign) BOOL fullLyrics;
 @property (nonatomic, copy) NSString *songTitle;
@@ -2010,15 +2019,28 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)refreshSupportedOrientations {
+    // Coalesce: pin re-asserts fire on every swallowed
+    // geometry request during rapid shaking; each refresh
+    // forces UIKit orientation re-evaluation and a full
+    // layout pass over the host tree, which re-drew our bar
+    // as a visible flash (user suspicion, verified: this
+    // was the only whole-tree invalidation in the return
+    // path). Once per 0.3s is plenty for UIKit to re-read
+    // the pin; pin set/release still land within that.
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - self.lastOrientationRefreshAt < 0.3) return;
+    self.lastOrientationRefreshAt = now;
     UIWindow *window = [self hostWindow];
-    // Walk presented chain AND children recursively: UIKit
-    // may consult a child (tab/hosting) controller, and
-    // refreshing only the root left the pin unread on the
-    // controller that mattered (v1.5.56).
+    // Root + tabs + presented chain only. The recursive
+    // child walk (v1.5.56) invalidated every hosting
+    // controller in the app on each call; UIKit consults
+    // the root/presented controllers for orientations.
     NSMutableArray<UIViewController *> *stack =
         [NSMutableArray array];
     if (window.rootViewController)
         [stack addObject:window.rootViewController];
+    if (self.tabs && self.tabs != window.rootViewController)
+        [stack addObject:self.tabs];
     while (stack.count) {
         UIViewController *controller = stack.lastObject;
         [stack removeLastObject];
@@ -2026,7 +2048,6 @@ static NSUInteger YZMusicLibraryContext(void) {
             [controller
                 setNeedsUpdateOfSupportedInterfaceOrientations];
         }
-        [stack addObjectsFromArray:controller.childViewControllers];
         if (controller.presentedViewController)
             [stack addObject:controller.presentedViewController];
     }
@@ -3473,6 +3494,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)buildBar {
+    self.lastBarPlayState = -2;
+    self.lastCapsuleInfoAlpha = -1;
     UIView *bar = [[UIView alloc] init];
     bar.backgroundColor = [UIColor clearColor];
 
@@ -3567,11 +3590,23 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// exact same timing.
 - (void)layoutBarInWindow:(UIWindow *)window
               coordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    // The bar is owned by the transition while the interface
+    // is landscape or a native return is in flight (rotated
+    // bounds/center/transform). Laying it out with landscape
+    // width here poisoned capsuleTargetWidth, and the next
+    // portrait layout then animated the capsule from
+    // landscape coordinates -- flying in from the right.
+    if ([self isLandscapeWindow:window] ||
+        self.nativeReturnActive) return;
     if (!self.bar) [self buildBar];
     if (self.bar.superview != window) [window addSubview:self.bar];
-    [window bringSubviewToFront:self.bar];
+    if (window.subviews.lastObject != self.bar)
+        [window bringSubviewToFront:self.bar];
 
     CGFloat width = window.bounds.size.width;
+    BOOL widthBasisChanged = self.lastBarWindowWidth > 0 &&
+        fabs(self.lastBarWindowWidth - width) > 1;
+    self.lastBarWindowWidth = width;
     CGFloat height = window.bounds.size.height;
     CGFloat safeBottom = window.safeAreaInsets.bottom;
     // QQ simple proportions: circles 15% of width, capsule 36%,
@@ -3604,7 +3639,15 @@ static NSUInteger YZMusicLibraryContext(void) {
         CGRectMake(capsuleX, 0, capsuleWidth, diameter);
     BOOL widthChanged =
         fabs(self.capsuleTargetWidth - capsuleWidth) > 1;
-    BOOL firstLayout = self.capsuleTargetWidth == 0;
+    // Width-basis change (rotation landing): snap, never
+    // morph from the other orientation's geometry.
+    BOOL firstLayout = self.capsuleTargetWidth == 0 ||
+        widthBasisChanged;
+    if (widthBasisChanged) {
+        self.capsuleMorphGeneration++;
+        self.capsuleAnimating = NO;
+        [self.capsule.layer removeAllAnimations];
+    }
     self.capsuleTargetWidth = capsuleWidth;
     void (^applyCapsule)(void) = ^{
         self.capsule.frame = capsuleFrame;
@@ -3777,19 +3820,30 @@ static NSUInteger YZMusicLibraryContext(void) {
             [self.capsuleTitleCopy.layer
                 removeAnimationForKey:@"marquee"];
         }
-        UIImageSymbolConfiguration *config =
-            [UIImageSymbolConfiguration configurationWithPointSize:22
-                weight:UIImageSymbolWeightSemibold];
-        [self.capsulePlay setImage:
-            [[UIImage systemImageNamed:
-                [self isPlaying] ? @"pause.fill" : @"play.fill"]
-                imageByApplyingSymbolConfiguration:config]
-            forState:UIControlStateNormal];
+        // Only touch the image when play state flips:
+        // rebuilding the symbol every tick/refresh redrew
+        // the capsule as a flash under rapid shaking.
+        NSInteger playState = [self isPlaying] ? 1 : 0;
+        if (playState != self.lastBarPlayState) {
+            self.lastBarPlayState = playState;
+            UIImageSymbolConfiguration *config =
+                [UIImageSymbolConfiguration
+                    configurationWithPointSize:22
+                    weight:UIImageSymbolWeightSemibold];
+            [self.capsulePlay setImage:
+                [[UIImage systemImageNamed:
+                    playState ? @"pause.fill" : @"play.fill"]
+                    imageByApplyingSymbolConfiguration:config]
+                forState:UIControlStateNormal];
+        }
     } else {
         // Wide capsule: cover + title/artist, tap still opens
         // the player; no play icon competing with the text.
-        [self.capsulePlay setImage:nil
-            forState:UIControlStateNormal];
+        if (self.lastBarPlayState != -1) {
+            self.lastBarPlayState = -1;
+            [self.capsulePlay setImage:nil
+                forState:UIControlStateNormal];
+        }
         NSDictionary *info = self.nowPlayingInfo;
         NSString *title = self.songTitle.length
             ? self.songTitle : info[MPMediaItemPropertyTitle];
@@ -3821,12 +3875,15 @@ static NSUInteger YZMusicLibraryContext(void) {
         return;
     }
     CGFloat infoAlpha = playerOpen ? 0 : 1;
-    if (fabs(self.capsuleInfo.alpha - infoAlpha) > 0.01) {
+    if (fabs(self.lastCapsuleInfoAlpha - infoAlpha) > 0.01) {
+        self.lastCapsuleInfoAlpha = infoAlpha;
         [UIView animateWithDuration:0.2 animations:^{
             self.capsuleInfo.alpha = infoAlpha;
         }];
     }
-    self.capsuleRing.opacity = playerOpen ? 0 : 1;
+    CGFloat ringOpacity = playerOpen ? 0 : 1;
+    if (fabs(self.capsuleRing.opacity - ringOpacity) > 0.01)
+        self.capsuleRing.opacity = ringOpacity;
     if (!playerOpen) [self updateCapsuleRing];
 
     NSInteger selected = self.tabs.selectedIndex;
