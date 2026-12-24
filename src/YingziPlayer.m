@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.36";
+static NSString *const kVersion = @"YingziPlayer v1.5.37";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1019,12 +1019,11 @@ static NSUInteger YZMusicLibraryContext(void) {
 // a deliberate close afterwards is never fought.
 @property (nonatomic, assign) NSTimeInterval landscapeNativeOpenUntil;
 @property (nonatomic, assign) NSTimeInterval portraitRestoreUntil;
-// Full-window snapshot cover masking shake-rotation hand-off:
-// portrait->landscape the native player slides up over the tab
-// page, landscape->portrait the formal presentation re-parents
-// the player view; both flashed the page underneath. The cover
-// (a frozen snapshot of the player page) sits on top until the
-// destination page has settled, then fades out (v1.5.25).
+// Full-window snapshot cover for shake-rotation hand-off,
+// drawer scheme both ways: to landscape the portrait cover
+// slides down revealing the native page rendered underneath;
+// back to portrait the portrait layer drawer-pushes up over
+// the landscape layer, which is released when the push ends.
 @property (nonatomic, strong) UIView *transitionCover;
 // Last in-window portrait player render, cached on the way to
 // landscape; the return cover reuses it (off-window renders
@@ -1033,13 +1032,9 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) NSTimeInterval transitionCoverRemoveAt;
 @property (nonatomic, assign) BOOL transitionCoverRemovalScheduled;
 @property (nonatomic, assign) NSTimeInterval transitionTickAt;
-// Landscape->portrait return (user scheme v1.5.35): outgoing
-// landscape page expands from center + fades, portrait page
-// drawer-pushes up from the bottom like a capsule tap.
+// Landscape->portrait: portrait drawer-push pending.
 @property (nonatomic, assign) BOOL returnDrawerPending;
-// Portrait->landscape (user scheme v1.5.36): native landscape
-// page renders underneath first, then the portrait player
-// cover slides DOWN off it like a dismiss, revealing it.
+// Portrait->landscape: slide-down reveal pending.
 @property (nonatomic, assign) BOOL landscapeRevealPending;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
@@ -1607,14 +1602,9 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
 }
 
-/// Return cover (user scheme v1.5.35): outgoing landscape page
-/// underneath, portrait page layer parked a full screen below
-/// (clipped away) on top of it. At the portrait edge the
-/// landscape layer expands from center + fades while the
-/// portrait layer drawer-pushes up from the bottom, exactly
-/// like tapping the capsule. Earlier schemes (portrait opaque
-/// under a fading landscape layer v1.5.34, mirror zoom
-/// v1.5.32) left landscape residue over the portrait page.
+/// Transition cover. Return direction: landscape layer
+/// underneath, portrait layer parked a full screen below on
+/// top of it, drawer-pushes up at the portrait edge.
 - (void)showTransitionCoverInWindow:(UIWindow *)window
                               image:(UIImage *)image
                       outgoingImage:(UIImage *)outgoing
@@ -1657,16 +1647,13 @@ static NSUInteger YZMusicLibraryContext(void) {
         out.autoresizingMask = UIViewAutoresizingFlexibleWidth |
             UIViewAutoresizingFlexibleHeight;
     }
+    if (out) [cover addSubview:out];
+    [cover addSubview:img];
     if (returnDrawer) {
-        if (out) [cover addSubview:out];
-        [cover addSubview:img];
         CGFloat drop = MAX(window.bounds.size.width,
                            window.bounds.size.height);
         img.transform = CGAffineTransformMakeTranslation(0, drop);
         self.returnDrawerPending = YES;
-    } else {
-        [cover addSubview:img];
-        if (out) [cover addSubview:out];
     }
     [window addSubview:cover];
     self.transitionCover = cover;
@@ -1675,14 +1662,6 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.transitionCoverRemoveAt =
         [NSDate timeIntervalSinceReferenceDate] + 4.0;
     YZLog(@"transition: cover shown");
-    if (out && !returnDrawer) {
-        [UIView animateWithDuration:0.4 delay:0
-            options:UIViewAnimationOptionCurveEaseInOut
-            animations:^{ out.alpha = 0; }
-            completion:^(BOOL finished) {
-                [out removeFromSuperview];
-            }];
-    }
 }
 
 - (void)showTransitionCoverInWindow:(UIWindow *)window
@@ -1739,10 +1718,9 @@ static NSUInteger YZMusicLibraryContext(void) {
         // blur layer opaque black, so the whole cover was a
         // black screen until it faded (v1.5.29 device video).
         // No cache (native player opened inside landscape):
-        // freeze the landscape window instead; it rotates with
-        // the interface and crossfades onto the portrait page.
-        // Either way the portrait tick refreshes the cover
-        // image from the live restored page (see tick).
+        // freeze the landscape window as both layers; the
+        // portrait tick refreshes the drawer layer from the
+        // live restored page before the push (see tick).
         UIImage *outgoing = [self renderedImageOfView:window];
         UIImage *img = self.portraitPlayerImage ?: outgoing;
         [self showTransitionCoverInWindow:window image:img
