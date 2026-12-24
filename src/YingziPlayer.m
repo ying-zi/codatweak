@@ -28,7 +28,22 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.6.6";
+static NSString *const kVersion = @"YingziPlayer v1.6.7";
+// v1.6.7 all-platform native data (user screenshots: native
+// landscape favorite shows 汽水音乐 section with all its
+// playlists, then 酷我音乐「未找到这首歌」; comments show a
+// platform switcher + 热门/最新). Ours read only the active
+// AccountStore, so most playlists never appeared and comments
+// only tried the track ID + netease/qq first-hit search. Now:
+// opening favorite calls native AccountStore.refreshLibrary
+// (active + AggregateMode other platforms), sections come from
+// AggregateMode.libraries + active account, own platform
+// first; saving to another platform searches that platform
+// (AggregateSearch.request, exact-name match among all hits,
+// Track stride from host metadata VWT) for its copy of the
+// song. Comments get the native platform bar (user order, own
+// included); a platform without the song/comments advances to
+// the next, tapping a platform loads only it.
 // v1.6.6 native alignment (user: comments tap crashed, favorite
 // list/behavior differed from native). Read native portrait +
 // landscape NowPlayingView: star toggles playlistTrack over the
@@ -1052,6 +1067,22 @@ static BOOL YZSeekTo(double seconds) {
          fnPointer:(NSUInteger)fnPointer
         completion:(void (^)(void))completion;
 + (NSDictionary *)favoriteInfo:(id)account;
++ (NSString *)currentTrackProvider:(id)service;
++ (NSArray<NSDictionary *> *)favoriteSections:(id)account
+                                    aggregate:(id)aggregate
+                                  ownProvider:(NSString *)ownProvider;
++ (NSArray<NSDictionary *> *)commentProviders:(id)aggregate
+                                  ownProvider:(NSString *)ownProvider;
++ (BOOL)isLikedAny:(id)account aggregate:(id)aggregate
+           trackID:(NSInteger)trackID;
++ (void)refreshLibrary:(id)account fnPointer:(NSUInteger)fnPointer
+            completion:(void (^)(void))completion;
++ (void)searchTracksWithKeyword:(NSString *)keyword
+                       provider:(NSString *)provider
+                      fnPointer:(NSUInteger)fnPointer
+                        context:(NSUInteger)context
+                  trackMetadata:(NSUInteger)trackMetadata
+                     completion:(void (^)(NSArray<NSDictionary *> *))completion;
 + (void)addToPlaylistWithOp:(NSString *)op
                     trackID:(NSInteger)trackID
                       playlistID:(NSInteger)playlistID
@@ -1083,7 +1114,8 @@ static uintptr_t gAccountShared, gAccountMetadata, gToggleLikeSym,
     gSongCommentsSym, gJumpUpcoming, gPlaylistTracksSym,
     gMusicLibraryMetadata, gAggregateRequestSym,
     gAggregateSearchMetadata, gRemoveUpcoming, gCatalogShared,
-    gCreatePlaylistSym;
+    gCreatePlaylistSym, gAggregateShared, gAggregateMetadata,
+    gRefreshLibrarySym, gTrackMetadata;
 static BOOL gSongCommentsViaCatalog;
 static BOOL gNativeResolved;
 static void YZResolveNative(void) {
@@ -1128,16 +1160,26 @@ static void YZResolveNative(void) {
             "_$s8CodaCore13PlayerServiceC", "jumpToUpcoming", "F",
             "jumpToUpcoming");
     }
+    gAggregateShared = YZLookupSymbol(
+        "_$s8CodaCore13AggregateModeC6sharedACvpZ");
+    gAggregateMetadata = YZLookupSymbol(
+        "_$s8CodaCore13AggregateModeCMa");
+    gRefreshLibrarySym = YZLookupSymbol(
+        "_$s8CodaCore12AccountStoreC14refreshLibrary5forceySb_tYaF");
+    gTrackMetadata = YZLookupSymbol("_$s8CodaCore5TrackVMa");
     YZLog(@"native resolve accountShared=%p accountMeta=%p "
           @"toggleLike=%p songComments=%p viaCatalog=%d "
           @"playlistTracks=%p jumpUpcoming=%p removeUpcoming=%p "
-          @"aggregateRequest=%p musicLibraryMeta=%p",
+          @"aggregateRequest=%p musicLibraryMeta=%p "
+          @"aggregateShared=%p refreshLibrary=%p trackMeta=%p",
           (void *)gAccountShared, (void *)gAccountMetadata,
           (void *)gToggleLikeSym, (void *)gSongCommentsSym,
           gSongCommentsViaCatalog,
           (void *)gPlaylistTracksSym, (void *)gJumpUpcoming,
           (void *)gRemoveUpcoming, (void *)gAggregateRequestSym,
-          (void *)gMusicLibraryMetadata);
+          (void *)gMusicLibraryMetadata,
+          (void *)gAggregateShared, (void *)gRefreshLibrarySym,
+          (void *)gTrackMetadata);
 }
 static id YZAccountStore(void) {
     YZResolveNative();
@@ -1151,6 +1193,27 @@ static id YZAccountStore(void) {
     if (!expected) return nil;
     if (*(void **)p != expected && *(void **)(p + 8) != expected) return nil;
     return store;
+}
+
+static id YZAggregateMode(void) {
+    YZResolveNative();
+    if (!gAggregateShared || !gAggregateMetadata) return nil;
+    id store = (__bridge id)(*(void **)gAggregateShared);
+    if (!store) return nil;
+    uintptr_t p = (uintptr_t)store;
+    if ((p & 0xF) != 0 || p < 0x100000000ULL) return nil;
+    typedef void *(*MetadataFn)(long);
+    void *expected = ((MetadataFn)gAggregateMetadata)(0);
+    if (!expected) return nil;
+    if (*(void **)p != expected && *(void **)(p + 8) != expected)
+        return nil;
+    return store;
+}
+static NSUInteger YZTrackMetadataPointer(void) {
+    YZResolveNative();
+    if (!gTrackMetadata) return 0;
+    typedef void *(*MetadataFn)(long);
+    return (NSUInteger)((MetadataFn)gTrackMetadata)(0);
 }
 
 /// MusicLibrary enum metatype, passed as the static-method closure
@@ -1305,6 +1368,13 @@ static NSUInteger YZAggregateSearchContext(void) {
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *commentsRows;
 @property (nonatomic, copy) NSString *panelError;
 @property (nonatomic, assign) BOOL panelSaving;
+@property (nonatomic, copy) NSString *commentsProvider;
+@property (nonatomic, strong) NSArray<NSDictionary *> *commentsProviders;
+@property (nonatomic, strong) NSMutableSet<NSString *> *commentsTried;
+@property (nonatomic, assign) BOOL commentsManual;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *panelMatches;
+@property (nonatomic, strong) NSMutableSet<NSString *> *panelMatchMissing;
+@property (nonatomic, assign) BOOL favoriteRefreshing;
 @property (nonatomic, assign) BOOL panelCreating;
 @property (nonatomic, copy) NSString *songTitle;
 @property (nonatomic, copy) NSString *songArtist;
@@ -6077,6 +6147,115 @@ static NSUInteger YZAggregateSearchContext(void) {
     [self togglePanel:self.panelMode == 1 ? self.panelReturnMode : 0];
 }
 
+
+- (NSString *)ownProvider {
+    id svc = YZPlayerService();
+    return svc ? [YZBridge currentTrackProvider:svc] : @"netease";
+}
+- (NSString *)providerDisplayName:(NSString *)provider {
+    NSDictionary *names = @{@"netease": @"网易云音乐",
+        @"qq": @"QQ音乐", @"kugou": @"酷狗音乐",
+        @"qishui": @"汽水音乐", @"bodian": @"波点音乐",
+        @"kuwo": @"酷我音乐"};
+    return names[provider] ?: provider ?: @"";
+}
+static NSString *YZNormalizeTitle(NSString *title) {
+    NSMutableString *out = [NSMutableString string];
+    NSString *lower = [title lowercaseString] ?: @"";
+    NSCharacterSet *keep =
+        [NSCharacterSet alphanumericCharacterSet];
+    for (NSUInteger i = 0; i < lower.length; i++) {
+        unichar c = [lower characterAtIndex:i];
+        if ([keep characterIsMember:c] || c > 0x2E7F)
+            [out appendFormat:@"%C", c];
+    }
+    return out;
+}
+/// The song's ID on `provider`: own platform is the track
+/// itself; another platform is found by native
+/// AggregateSearch.request and matched by exact normalized
+/// title among ALL hits (native SongCommentSources /
+/// AddToPlaylistContent target search; first-hit guessing
+/// saved/read the wrong song). Cached per panel track.
+- (void)resolveTargetForProvider:(NSString *)provider
+                      completion:(void (^)(NSInteger, NSString *))completion {
+    NSInteger trackID = [self currentTrackID];
+    if (!provider.length || [provider isEqualToString:[self ownProvider]]) {
+        completion(trackID, nil);
+        return;
+    }
+    NSNumber *cached = self.panelMatches[provider];
+    if (cached) { completion(cached.integerValue, nil); return; }
+    if ([self.panelMatchMissing containsObject:provider]) {
+        completion(0, [NSString stringWithFormat:@"未在%@找到这首歌",
+            [self providerDisplayName:provider]]);
+        return;
+    }
+    YZResolveNative();
+    if (!gAggregateRequestSym) {
+        completion(0, @"当前音乐平台暂不支持此功能");
+        return;
+    }
+    NSString *keyword = [NSString stringWithFormat:@"%@ %@",
+        self.songTitle ?: @"", self.songArtist ?: @""];
+    NSInteger panelTrack = self.panelTrackID;
+    YZLog(@"target search provider=%@ keyword=%@", provider, keyword);
+    [YZBridge searchTracksWithKeyword:keyword provider:provider
+        fnPointer:(NSUInteger)gAggregateRequestSym
+        context:YZAggregateSearchContext()
+        trackMetadata:YZTrackMetadataPointer()
+        completion:^(NSArray<NSDictionary *> *hits) {
+        if (self.panelTrackID != panelTrack) return;
+        NSString *want = YZNormalizeTitle(self.songTitle ?: @"");
+        NSInteger found = 0;
+        NSString *foundName = nil;
+        for (NSDictionary *hit in hits) {
+            if (hit[@"error"]) continue;
+            NSString *name = hit[@"name"] ?: @"";
+            if ([YZNormalizeTitle(name) isEqualToString:want] &&
+                want.length) {
+                found = [hit[@"id"] integerValue];
+                foundName = name;
+                break;
+            }
+        }
+        if (!found) {
+            // Containment fallback only when one side is a
+            // near-complete version of the other (suffix tags).
+            for (NSDictionary *hit in hits) {
+                if (hit[@"error"]) continue;
+                NSString *name = hit[@"name"] ?: @"";
+                NSString *norm = YZNormalizeTitle(name);
+                if (want.length >= 4 && norm.length >= 4 &&
+                    ([norm containsString:want] ||
+                     [want containsString:norm]) &&
+                    MIN(norm.length, want.length) * 10 >=
+                        MAX(norm.length, want.length) * 7) {
+                    found = [hit[@"id"] integerValue];
+                    foundName = name;
+                    break;
+                }
+            }
+        }
+        YZLog(@"target search provider=%@ hits=%lu found=%ld name=%@",
+              provider, (unsigned long)hits.count, (long)found,
+              foundName);
+        if (found) {
+            if (!self.panelMatches)
+                self.panelMatches = [NSMutableDictionary dictionary];
+            self.panelMatches[provider] = @(found);
+            completion(found, nil);
+        } else {
+            if (!self.panelMatchMissing)
+                self.panelMatchMissing = [NSMutableSet set];
+            [self.panelMatchMissing addObject:provider];
+            completion(0, [NSString stringWithFormat:
+                @"未在%@找到这首歌",
+                [self providerDisplayName:provider]]);
+        }
+    }];
+}
+
 - (void)togglePanel:(NSInteger)mode {
     YZResolveNative();
     NSInteger target = mode;
@@ -6090,12 +6269,40 @@ static NSUInteger YZAggregateSearchContext(void) {
         self.commentsHasMore = NO;
         self.commentsSourceID = 0;
         self.commentsRows = [NSMutableArray array];
+        self.commentsProvider = [self ownProvider];
+        self.commentsProviders = [YZBridge
+            commentProviders:YZAggregateMode()
+            ownProvider:self.commentsProvider];
+        self.commentsTried = [NSMutableSet set];
+        self.commentsManual = NO;
+    }
+    if (target == 1) {
+        // Native refreshLibrary fills every platform section.
+        id account = YZAccountStore();
+        if (account && gRefreshLibrarySym &&
+            !self.favoriteRefreshing) {
+            self.favoriteRefreshing = YES;
+            NSInteger panelTrack = [self currentTrackID];
+            [YZBridge refreshLibrary:account
+                fnPointer:(NSUInteger)gRefreshLibrarySym
+                completion:^{
+                self.favoriteRefreshing = NO;
+                YZLog(@"favorite refreshLibrary done");
+                if (self.panelMode == 1 &&
+                    self.panelTrackID == panelTrack)
+                    [self buildPanelContent];
+            }];
+        }
     }
     if (target) self.fullLyrics = NO;
     UIView *panel = [self ensurePanel];
     YZLog(@"panel toggle mode=%ld track=%ld", (long)target,
           (long)[self currentTrackID]);
     if (target) {
+        if (self.panelTrackID != [self currentTrackID]) {
+            self.panelMatches = [NSMutableDictionary dictionary];
+            self.panelMatchMissing = [NSMutableSet set];
+        }
         self.panelTrackID = [self currentTrackID];
         [self buildPanelContent];
         panel.hidden = NO;
@@ -6248,6 +6455,21 @@ static NSUInteger YZAggregateSearchContext(void) {
     NSInteger trackID = [self currentTrackID];
     if (trackID != 0 && trackID != self.panelTrackID) {
         self.panelTrackID = trackID;
+        self.panelMatches = [NSMutableDictionary dictionary];
+        self.panelMatchMissing = [NSMutableSet set];
+        if (self.panelMode == 2) {
+            self.commentsOffset = 0;
+            self.commentsBefore = 0;
+            self.commentsHasMore = NO;
+            self.commentsSourceID = 0;
+            self.commentsRows = [NSMutableArray array];
+            self.commentsProvider = [self ownProvider];
+            self.commentsProviders = [YZBridge
+                commentProviders:YZAggregateMode()
+                ownProvider:self.commentsProvider];
+            self.commentsTried = [NSMutableSet set];
+            self.commentsManual = NO;
+        }
         [self buildPanelContent];
     }
     CGFloat safeTop = root.safeAreaInsets.top;
@@ -6360,19 +6582,31 @@ static NSUInteger YZAggregateSearchContext(void) {
     CGFloat inset = 24;
     CGFloat y = 4;
     NSString *query = self.panelQuery ?: @"";
-    NSDictionary *info = account ? [YZBridge favoriteInfo:account] : @{};
-    BOOL loggedIn = [info[@"loggedIn"] boolValue];
-    BOOL liked = account && [YZBridge isLiked:account trackID:trackID];
-    NSDictionary *likedRow = info[@"liked"];
-    NSString *likedName = likedRow[@"name"] ?: @"我喜欢的音乐";
-    NSArray<NSDictionary *> *playlists = info[@"playlists"] ?: @[];
-    YZLog(@"favorite panel track=%ld liked=%d loggedIn=%d "
-          @"provider=%@ created=%lu",
-          (long)trackID, liked, loggedIn, info[@"provider"],
-          (unsigned long)playlists.count);
+    NSString *own = [self ownProvider];
+    NSArray<NSDictionary *> *sections = account
+        ? [YZBridge favoriteSections:account
+                           aggregate:YZAggregateMode()
+                         ownProvider:own] : @[];
+    NSUInteger totalLists = 0;
+    for (NSDictionary *section in sections)
+        totalLists += [section[@"playlists"] count];
+    YZLog(@"favorite panel track=%ld own=%@ sections=%lu lists=%lu "
+          @"refreshing=%d", (long)trackID, own,
+          (unsigned long)sections.count, (unsigned long)totalLists,
+          self.favoriteRefreshing);
+    for (NSDictionary *section in sections)
+        YZLog(@"favorite section provider=%@ lists=%lu liked=%@",
+              section[@"provider"],
+              (unsigned long)[section[@"playlists"] count],
+              section[@"liked"] ? @"yes" : @"no");
     if (self.panelCreating) {
-        UILabel *cap = [self panelLabel:@"新建歌单" size:13
-            weight:UIFontWeightSemibold alpha:0.6];
+        NSString *activeName = @"";
+        NSDictionary *info = account
+            ? [YZBridge favoriteInfo:account] : @{};
+        activeName = [self providerDisplayName:info[@"provider"]];
+        UILabel *cap = [self panelLabel:
+            [NSString stringWithFormat:@"在%@新建歌单", activeName]
+            size:13 weight:UIFontWeightSemibold alpha:0.6];
         cap.frame = CGRectMake(inset, y, width - inset * 2, 18);
         [scroll addSubview:cap];
         y += 22;
@@ -6412,8 +6646,10 @@ static NSUInteger YZAggregateSearchContext(void) {
         y += 8;
         [name becomeFirstResponder];
     }
-    if (!loggedIn && !likedRow && playlists.count == 0) {
-        UILabel *empty = [self panelLabel:@"登录音乐平台后即可收藏歌曲"
+    if (sections.count == 0) {
+        UILabel *empty = [self panelLabel:
+            self.favoriteRefreshing ? @"正在加载歌单…"
+                : @"登录音乐平台后即可收藏歌曲"
             size:15 weight:UIFontWeightRegular alpha:0.6];
         empty.frame = CGRectMake(inset, 40, width - inset * 2, 24);
         empty.textAlignment = NSTextAlignmentCenter;
@@ -6421,52 +6657,100 @@ static NSUInteger YZAggregateSearchContext(void) {
         scroll.contentSize = CGSizeMake(width, 120);
         return;
     }
-    if (!query.length ||
-        [likedName rangeOfString:query
-            options:NSCaseInsensitiveSearch].location != NSNotFound) {
-        NSString *detail = likedRow
-            ? [NSString stringWithFormat:@"%@ 首%@",
-                likedRow[@"count"] ?: @0,
-                liked ? @" · 已包含这首歌" : @""]
-            : (liked ? @"红心歌曲 · 已包含这首歌" : @"红心歌曲");
-        UIButton *row = [self panelRowY:y width:width
-            name:likedName detail:detail
-            pic:likedRow[@"pic"] heart:!likedRow checked:liked];
-        [row addTarget:self action:@selector(handleLikedRowTap)
-            forControlEvents:UIControlEventTouchUpInside];
-        [scroll addSubview:row];
-        y += 64;
-    }
-    NSUInteger shown = 0;
-    for (NSDictionary *playlist in playlists) {
-        NSString *name = playlist[@"name"] ?: @"";
-        if (query.length &&
-            [name rangeOfString:query
-                options:NSCaseInsensitiveSearch].location == NSNotFound)
+    BOOL showsHeaders = sections.count > 1 ||
+        ![sections.firstObject[@"provider"] isEqualToString:own];
+    for (NSDictionary *section in sections) {
+        NSString *provider = section[@"provider"] ?: @"";
+        NSDictionary *likedRow = section[@"liked"];
+        NSString *likedName = likedRow[@"name"] ?: @"我喜欢的音乐";
+        NSArray<NSDictionary *> *playlists =
+            section[@"playlists"] ?: @[];
+        NSMutableArray<NSDictionary *> *shownLists =
+            [NSMutableArray array];
+        for (NSDictionary *playlist in playlists) {
+            NSString *name = playlist[@"name"] ?: @"";
+            if (!query.length ||
+                [name rangeOfString:query
+                    options:NSCaseInsensitiveSearch].location !=
+                    NSNotFound)
+                [shownLists addObject:playlist];
+        }
+        BOOL showsLiked = !query.length ||
+            [likedName rangeOfString:query
+                options:NSCaseInsensitiveSearch].location !=
+                NSNotFound;
+        if (query.length && !showsLiked && shownLists.count == 0)
             continue;
-        shown++;
-        UIButton *row = [self panelRowY:y width:width name:name
-            detail:[NSString stringWithFormat:@"%@ 首",
-                playlist[@"count"] ?: @0]
-            pic:playlist[@"pic"] heart:NO checked:NO];
-        objc_setAssociatedObject(row, "yzPlaylistID", playlist[@"id"],
-            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(row, "yzPlaylistName", name,
-            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [row addTarget:self action:@selector(handlePlaylistRowTap:)
-            forControlEvents:UIControlEventTouchUpInside];
-        [scroll addSubview:row];
-        y += 64;
+        if (showsHeaders) {
+            NSString *status = @"";
+            if (![provider isEqualToString:own]) {
+                status = [self.panelMatchMissing containsObject:provider]
+                    ? @"未找到这首歌"
+                    : self.panelMatches[provider]
+                        ? @"已匹配到同一首歌" : @"";
+            }
+            UILabel *header = [self panelLabel:
+                status.length
+                    ? [NSString stringWithFormat:@"%@  %@",
+                        section[@"name"] ?: provider, status]
+                    : (section[@"name"] ?: provider)
+                size:14 weight:UIFontWeightSemibold alpha:0.85];
+            header.frame = CGRectMake(inset, y + 10,
+                                      width - inset * 2, 20);
+            [scroll addSubview:header];
+            y += 38;
+        }
+        if (showsLiked) {
+            NSNumber *target = [provider isEqualToString:own]
+                ? @(trackID) : self.panelMatches[provider];
+            BOOL liked = target && account &&
+                [YZBridge isLikedAny:account
+                           aggregate:YZAggregateMode()
+                             trackID:target.integerValue];
+            NSString *detail = likedRow
+                ? [NSString stringWithFormat:@"%@ 首%@",
+                    likedRow[@"count"] ?: @0,
+                    liked ? @" · 已包含这首歌" : @""]
+                : (liked ? @"红心歌曲 · 已包含这首歌" : @"红心歌曲");
+            UIButton *row = [self panelRowY:y width:width
+                name:likedName detail:detail
+                pic:likedRow[@"pic"] heart:!likedRow checked:liked];
+            objc_setAssociatedObject(row, "yzProvider", provider,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [row addTarget:self action:@selector(handleLikedRowTap:)
+                forControlEvents:UIControlEventTouchUpInside];
+            [scroll addSubview:row];
+            y += 64;
+        }
+        for (NSDictionary *playlist in shownLists) {
+            UIButton *row = [self panelRowY:y width:width
+                name:playlist[@"name"] ?: @""
+                detail:[NSString stringWithFormat:@"%@ 首",
+                    playlist[@"count"] ?: @0]
+                pic:playlist[@"pic"] heart:NO checked:NO];
+            objc_setAssociatedObject(row, "yzPlaylistID",
+                playlist[@"id"], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(row, "yzPlaylistName",
+                playlist[@"name"] ?: @"",
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(row, "yzProvider", provider,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [row addTarget:self action:@selector(handlePlaylistRowTap:)
+                forControlEvents:UIControlEventTouchUpInside];
+            [scroll addSubview:row];
+            y += 64;
+        }
+        if (!query.length && playlists.count == 0 &&
+            !showsHeaders && !self.panelCreating) {
+            UILabel *empty = [self panelLabel:@"还没有创建歌单"
+                size:15 weight:UIFontWeightRegular alpha:0.6];
+            empty.frame = CGRectMake(inset, y + 36,
+                                     width - inset * 2, 24);
+            empty.textAlignment = NSTextAlignmentCenter;
+            [scroll addSubview:empty];
+            y += 100;
+        }
     }
-    if (!query.length && playlists.count == 0 && !self.panelCreating) {
-        UILabel *empty = [self panelLabel:@"还没有创建歌单"
-            size:15 weight:UIFontWeightRegular alpha:0.6];
-        empty.frame = CGRectMake(inset, y + 36, width - inset * 2, 24);
-        empty.textAlignment = NSTextAlignmentCenter;
-        [scroll addSubview:empty];
-        y += 100;
-    }
-    (void)shown;
     scroll.contentSize = CGSizeMake(width, y + 20);
 }
 
@@ -6497,7 +6781,6 @@ static NSUInteger YZAggregateSearchContext(void) {
         return;
     }
     self.panelSaving = YES;
-    NSInteger trackID = [self currentTrackID];
     [YZBridge createPlaylistWithName:title
         fnPointer:(NSUInteger)gCreatePlaylistSym
         context:YZMusicLibraryContext()
@@ -6511,7 +6794,21 @@ static NSUInteger YZAggregateSearchContext(void) {
             [self layoutPanel];
             return;
         }
-        [self saveTrack:trackID toPlaylist:playlistID name:title];
+        id account = YZAccountStore();
+        NSDictionary *info = account
+            ? [YZBridge favoriteInfo:account] : @{};
+        NSString *active = info[@"provider"] ?: [self ownProvider];
+        [self resolveTargetForProvider:active
+            completion:^(NSInteger targetID, NSString *error) {
+            if (!targetID) {
+                self.panelSaving = NO;
+                self.panelError = error;
+                [self layoutPanel];
+                return;
+            }
+            [self saveTrack:targetID toPlaylist:playlistID
+                       name:title];
+        }];
     }];
 }
 
@@ -6623,54 +6920,81 @@ static NSUInteger YZAggregateSearchContext(void) {
     return YES;
 }
 
-- (void)handleLikedRowTap {
+- (void)handleLikedRowTap:(UIButton *)row {
     if (self.panelSaving) return;
     YZResolveNative();
     id account = YZAccountStore();
-    NSInteger trackID = [self currentTrackID];
-    BOOL wasLiked = account && [YZBridge isLiked:account trackID:trackID];
-    YZLog(@"liked row tap track=%ld was=%d sym=%p",
-          (long)trackID, wasLiked, (void *)gToggleLikeSym);
-    if (!account || trackID == 0 || !gToggleLikeSym) {
+    NSString *provider =
+        objc_getAssociatedObject(row, "yzProvider") ?: [self ownProvider];
+    if (!account || !gToggleLikeSym) {
         self.panelError = @"收藏不可用";
         [self layoutPanel];
         return;
     }
     self.panelSaving = YES;
-    [YZBridge toggleLike:account trackID:trackID
-               fnPointer:(NSUInteger)gToggleLikeSym
-              completion:^{
-        self.panelSaving = NO;
-        BOOL nowLiked = [YZBridge isLiked:account trackID:trackID];
-        YZLog(@"toggleLike done track=%ld liked=%d",
-              (long)trackID, nowLiked);
-        self.likedTrackID = trackID;
-        self.likedOptimistic = nowLiked;
-        [self refreshFavoriteButton];
-        // Native closes only on a real change.
-        if (nowLiked != wasLiked) [self handlePanelCloseTap];
-        else if (self.panelMode == 1) [self buildPanelContent];
+    [self resolveTargetForProvider:provider
+        completion:^(NSInteger trackID, NSString *error) {
+        if (!trackID) {
+            self.panelSaving = NO;
+            self.panelError = error;
+            [self layoutPanel];
+            if (self.panelMode == 1) [self buildPanelContent];
+            return;
+        }
+        BOOL wasLiked = [YZBridge isLikedAny:account
+                                   aggregate:YZAggregateMode()
+                                     trackID:trackID];
+        YZLog(@"liked row tap provider=%@ track=%ld was=%d",
+              provider, (long)trackID, wasLiked);
+        [YZBridge toggleLike:account trackID:trackID
+                   fnPointer:(NSUInteger)gToggleLikeSym
+                  completion:^{
+            self.panelSaving = NO;
+            BOOL nowLiked = [YZBridge isLikedAny:account
+                                       aggregate:YZAggregateMode()
+                                         trackID:trackID];
+            YZLog(@"toggleLike done track=%ld liked=%d",
+                  (long)trackID, nowLiked);
+            if ([provider isEqualToString:[self ownProvider]]) {
+                self.likedTrackID = trackID;
+                self.likedOptimistic = nowLiked;
+                [self refreshFavoriteButton];
+            }
+            if (nowLiked != wasLiked) [self handlePanelCloseTap];
+            else if (self.panelMode == 1) [self buildPanelContent];
+        }];
     }];
 }
 
 - (void)handlePlaylistRowTap:(UIButton *)row {
     if (self.panelSaving) return;
     YZResolveNative();
-    NSInteger trackID = [self currentTrackID];
     NSInteger playlistID =
         [objc_getAssociatedObject(row, "yzPlaylistID") integerValue];
     NSString *name = objc_getAssociatedObject(row, "yzPlaylistName");
-    YZLog(@"playlist row tap track=%ld playlist=%ld sym=%p",
-          (long)trackID, (long)playlistID,
-          (void *)gPlaylistTracksSym);
+    NSString *provider =
+        objc_getAssociatedObject(row, "yzProvider") ?: [self ownProvider];
+    YZLog(@"playlist row tap provider=%@ playlist=%ld sym=%p",
+          provider, (long)playlistID, (void *)gPlaylistTracksSym);
     self.panelSaving = YES;
-    [self saveTrack:trackID toPlaylist:playlistID name:name];
+    [self resolveTargetForProvider:provider
+        completion:^(NSInteger trackID, NSString *error) {
+        if (!trackID) {
+            self.panelSaving = NO;
+            self.panelError = error;
+            [self layoutPanel];
+            if (self.panelMode == 1) [self buildPanelContent];
+            return;
+        }
+        [self saveTrack:trackID toPlaylist:playlistID name:name];
+    }];
 }
 
 - (void)handleCommentSort:(UISegmentedControl *)sort {
     BOOL latest = sort.selectedSegmentIndex == 1;
     if (latest == self.commentsLatest) return;  // native select()
     self.commentsLatest = latest;
+    self.commentsManual = YES;
     self.commentsOffset = 0;
     self.commentsBefore = 0;
     self.commentsHasMore = NO;
@@ -6678,6 +7002,7 @@ static NSUInteger YZAggregateSearchContext(void) {
     if (self.panelMode == 2) [self buildPanelContent];
 }
 - (void)handleCommentsReload {
+    self.commentsManual = YES;
     self.commentsOffset = 0;
     self.commentsBefore = 0;
     self.commentsHasMore = NO;
@@ -6687,8 +7012,65 @@ static NSUInteger YZAggregateSearchContext(void) {
 - (void)handleCommentsLoadMore {
     if (!self.commentsHasMore || self.panelMode != 2) return;
     UIScrollView *scroll = [self.panelView viewWithTag:8230];
-    [self loadCommentsTrackID:self.commentsSourceID scroll:scroll
-                   panelTrack:self.panelTrackID allowFallback:NO];
+    if (!scroll) return;
+    [self loadCommentsTrackID:self.commentsSourceID
+                     provider:self.commentsProvider
+                  autoAdvance:NO scroll:scroll
+                   panelTrack:self.panelTrackID];
+}
+
+- (CGFloat)addCommentProviderChips:(UIScrollView *)scroll
+                             width:(CGFloat)width {
+    if (self.commentsProviders.count <= 1) return 0;
+    CGFloat x = 24;
+    CGFloat y = 2;
+    for (NSDictionary *info in self.commentsProviders) {
+        NSString *provider = info[@"provider"] ?: @"";
+        NSString *name = info[@"name"] ?: provider;
+        BOOL selected = [provider isEqualToString:self.commentsProvider];
+        BOOL missing = [self.panelMatchMissing containsObject:provider];
+        UIButton *chip = [UIButton buttonWithType:UIButtonTypeSystem];
+        CGFloat chipWidth = MAX(52,
+            [name sizeWithAttributes:@{NSFontAttributeName:
+                [UIFont systemFontOfSize:13
+                    weight:UIFontWeightSemibold]}].width + 24);
+        if (x + chipWidth > width - 24) { x = 24; y += 44; }
+        chip.frame = CGRectMake(x, y, chipWidth, 36);
+        [chip setTitle:name forState:UIControlStateNormal];
+        chip.titleLabel.font = [UIFont systemFontOfSize:13
+            weight:UIFontWeightSemibold];
+        [chip setTitleColor:[[UIColor whiteColor]
+            colorWithAlphaComponent:selected ? 1 : missing ? 0.25 : 0.55]
+            forState:UIControlStateNormal];
+        chip.backgroundColor = selected
+            ? [[UIColor whiteColor] colorWithAlphaComponent:0.18]
+            : [UIColor clearColor];
+        chip.layer.cornerRadius = 18;
+        chip.layer.cornerCurve = kCACornerCurveContinuous;
+        chip.enabled = !missing || selected;
+        objc_setAssociatedObject(chip, "yzProvider", provider,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [chip addTarget:self action:@selector(handleCommentProviderTap:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [scroll addSubview:chip];
+        x += chipWidth + 8;
+    }
+    return y + 44;
+}
+
+- (void)handleCommentProviderTap:(UIButton *)chip {
+    NSString *provider = objc_getAssociatedObject(chip, "yzProvider");
+    if (!provider.length ||
+        [provider isEqualToString:self.commentsProvider]) return;
+    self.commentsProvider = provider;
+    self.commentsManual = YES;
+    self.commentsOffset = 0;
+    self.commentsBefore = 0;
+    self.commentsHasMore = NO;
+    self.commentsSourceID = 0;
+    self.commentsRows = [NSMutableArray array];
+    self.panelError = nil;
+    [self buildPanelContent];
 }
 
 - (void)buildCommentsPanel:(UIScrollView *)scroll {
@@ -6696,46 +7078,101 @@ static NSUInteger YZAggregateSearchContext(void) {
     NSInteger trackID = [self currentTrackID];
     CGFloat width = self.playerVC.view.bounds.size.width;
     CGFloat inset = 24;
+    if (!self.commentsProvider.length) {
+        self.commentsProvider = [self ownProvider];
+        self.commentsProviders = [YZBridge
+            commentProviders:YZAggregateMode()
+            ownProvider:self.commentsProvider];
+    }
+    CGFloat chipsHeight = [self addCommentProviderChips:scroll
+                                                  width:width];
     UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
         initWithActivityIndicatorStyle:
             UIActivityIndicatorViewStyleMedium];
     spinner.color = [UIColor whiteColor];
-    spinner.center = CGPointMake(width / 2, 70);
+    spinner.center = CGPointMake(width / 2, chipsHeight + 70);
     [spinner startAnimating];
     [scroll addSubview:spinner];
     UILabel *loading = [self panelLabel:@"" size:15
         weight:UIFontWeightRegular alpha:0.6];
-    loading.frame = CGRectMake(inset, 40, width - inset * 2, 48);
+    loading.frame = CGRectMake(inset, chipsHeight + 40,
+                               width - inset * 2, 48);
     loading.numberOfLines = 0;
     loading.textAlignment = NSTextAlignmentCenter;
     [scroll addSubview:loading];
-    scroll.contentSize = CGSizeMake(width, 140);
-    YZLog(@"comments panel track=%ld latest=%d sym=%p viaCatalog=%d",
-          (long)trackID, self.commentsLatest,
-          (void *)gSongCommentsSym, gSongCommentsViaCatalog);
+    scroll.contentSize = CGSizeMake(width, chipsHeight + 140);
+    YZLog(@"comments panel track=%ld own=%@ provider=%@ "
+          @"providers=%lu latest=%d sym=%p",
+          (long)trackID, [self ownProvider], self.commentsProvider,
+          (unsigned long)self.commentsProviders.count,
+          self.commentsLatest, (void *)gSongCommentsSym);
     if (trackID == 0 || !gSongCommentsSym ||
         !YZMusicLibraryContext()) {
         [spinner stopAnimating];
         loading.text = @"当前音乐平台暂不支持此功能";
-        YZLog(@"comments unavailable track=%ld sym=%p ctx=%lu",
-              (long)trackID, (void *)gSongCommentsSym,
-              (unsigned long)YZMusicLibraryContext());
         return;
     }
-    [self loadCommentsTrackID:trackID scroll:scroll
-                   panelTrack:trackID allowFallback:YES];
+    [self loadCommentsProvider:self.commentsProvider
+                   autoAdvance:!self.commentsManual
+                        scroll:scroll panelTrack:trackID];
 }
 
-/// Native chain: SongCommentsStore(track:) reads the track's own
-/// platform first; when that platform has no comments (plugin
-/// track, unsupported -- or an empty page), SongCommentSources
-/// locates the same song on a comment-capable platform. Mirror
-/// it: direct call, then same-song search (AggregateSearch.
-/// request) on NetEase, then QQ, reading comments by that ID.
+/// Native SongCommentsStore: own platform first, platform bar
+/// switches; a platform with no song/no comments advances to
+/// the next candidate (SongCommentSources order) until one
+/// answers, unless the user picked the platform by hand.
+- (void)loadCommentsProvider:(NSString *)provider
+                 autoAdvance:(BOOL)autoAdvance
+                      scroll:(UIScrollView *)scroll
+                  panelTrack:(NSInteger)panelTrack {
+    if (!self.commentsTried)
+        self.commentsTried = [NSMutableSet set];
+    [self.commentsTried addObject:provider ?: @""];
+    CGFloat width = self.playerVC.view.bounds.size.width;
+    __weak UIScrollView *weakScroll = scroll;
+    [self resolveTargetForProvider:provider
+        completion:^(NSInteger targetID, NSString *error) {
+        if (self.panelMode != 2 ||
+            self.panelTrackID != panelTrack) return;
+        UIScrollView *scroll2 = weakScroll;
+        if (!scroll2) return;
+        if (!targetID) {
+            if (autoAdvance &&
+                [self advanceCommentsProviderFrom:provider
+                                           scroll:scroll2
+                                       panelTrack:panelTrack])
+                return;
+            [self renderCommentsRows:@[] error:error
+                              scroll:scroll2 width:width];
+            return;
+        }
+        [self loadCommentsTrackID:targetID provider:provider
+                      autoAdvance:autoAdvance scroll:scroll2
+                       panelTrack:panelTrack];
+    }];
+}
+
+- (BOOL)advanceCommentsProviderFrom:(NSString *)provider
+                             scroll:(UIScrollView *)scroll
+                         panelTrack:(NSInteger)panelTrack {
+    for (NSDictionary *info in self.commentsProviders) {
+        NSString *next = info[@"provider"] ?: @"";
+        if (!next.length ||
+            [self.commentsTried containsObject:next]) continue;
+        YZLog(@"comments advance %@ -> %@", provider, next);
+        self.commentsProvider = next;
+        [self loadCommentsProvider:next autoAdvance:YES
+                            scroll:scroll panelTrack:panelTrack];
+        return YES;
+    }
+    return NO;
+}
+
 - (void)loadCommentsTrackID:(NSInteger)trackID
+                   provider:(NSString *)provider
+                autoAdvance:(BOOL)autoAdvance
                      scroll:(UIScrollView *)scroll
-                 panelTrack:(NSInteger)panelTrack
-              allowFallback:(BOOL)allowFallback {
+                 panelTrack:(NSInteger)panelTrack {
     CGFloat width = self.playerVC.view.bounds.size.width;
     __weak UIScrollView *weakScroll = scroll;
     [YZBridge loadCommentsWithTrackID:trackID
@@ -6746,25 +7183,22 @@ static NSUInteger YZAggregateSearchContext(void) {
         context:YZSongCommentsContext()
         completion:^(NSArray<NSDictionary *> *rows, NSString *error,
                      BOOL hasMore, NSInteger incoming, double lastTime) {
-        YZLog(@"comments loaded track=%ld rows=%lu error=%@ "
-              @"hasMore=%d incoming=%ld",
-              (long)trackID, (unsigned long)rows.count, error,
-              hasMore, (long)incoming);
+        YZLog(@"comments loaded provider=%@ track=%ld rows=%lu "
+              @"error=%@ hasMore=%d incoming=%ld",
+              provider, (long)trackID, (unsigned long)rows.count,
+              error, hasMore, (long)incoming);
         if (self.panelMode != 2 ||
             self.panelTrackID != panelTrack) return;
         UIScrollView *scroll = weakScroll;
         if (!scroll) return;
-        if ((error || rows.count == 0) && allowFallback &&
-            self.commentsOffset == 0 && gAggregateRequestSym) {
-            [self searchCommentsFallbackProviders:@[@"netease", @"qq"]
-                index:0 trackID:trackID panelTrack:panelTrack
-                scroll:scroll width:width error:error];
+        if ((error || rows.count == 0) && autoAdvance &&
+            self.commentsOffset == 0 &&
+            [self advanceCommentsProviderFrom:provider
+                                       scroll:scroll
+                                   panelTrack:panelTrack])
             return;
-        }
         if (!error) {
             self.commentsSourceID = trackID;
-            // Native append(): dedupe by id, offset += incoming,
-            // before only past 5000.
             NSMutableSet *seen = [NSMutableSet set];
             for (NSDictionary *old in self.commentsRows)
                 [seen addObject:old[@"id"] ?: @0];
@@ -6778,57 +7212,6 @@ static NSUInteger YZAggregateSearchContext(void) {
         }
         [self renderCommentsRows:self.commentsRows error:error
                           scroll:scroll width:width];
-    }];
-}
-
-- (void)searchCommentsFallbackProviders:(NSArray<NSString *> *)providers
-                                  index:(NSUInteger)index
-                                trackID:(NSInteger)trackID
-                             panelTrack:(NSInteger)panelTrack
-                                 scroll:(UIScrollView *)scroll
-                                  width:(CGFloat)width
-                                  error:(NSString *)error {
-    if (index >= providers.count) {
-        [self renderCommentsRows:@[] error:error
-                          scroll:scroll width:width];
-        return;
-    }
-    NSString *provider = providers[index];
-    NSString *keyword = [NSString stringWithFormat:@"%@ %@",
-        self.songTitle ?: @"", self.songArtist ?: @""];
-    YZLog(@"comments fallback search provider=%@ keyword=%@",
-          provider, keyword);
-    __weak UIScrollView *weakScroll = scroll;
-    [YZBridge searchFirstTrackWithKeyword:keyword
-        provider:provider
-        fnPointer:(NSUInteger)gAggregateRequestSym
-        context:YZAggregateSearchContext()
-        completion:^(NSDictionary *hit) {
-        NSInteger foundID = [hit[@"id"] integerValue];
-        YZLog(@"comments fallback hit provider=%@ id=%ld name=%@ "
-              @"error=%@", provider, (long)foundID, hit[@"name"],
-              hit[@"error"]);
-        if (self.panelMode != 2 ||
-            self.panelTrackID != panelTrack) return;
-        UIScrollView *scroll2 = weakScroll;
-        if (!scroll2) return;
-        NSString *foundName = hit[@"name"] ?: @"";
-        NSString *title = self.songTitle ?: @"";
-        BOOL nameMatches = title.length && foundName.length &&
-            ([foundName rangeOfString:title
-                options:NSCaseInsensitiveSearch].location != NSNotFound ||
-             [title rangeOfString:foundName
-                options:NSCaseInsensitiveSearch].location != NSNotFound);
-        if (foundID != 0 && foundID != trackID && nameMatches) {
-            [self loadCommentsTrackID:foundID scroll:scroll2
-                           panelTrack:panelTrack
-                        allowFallback:NO];
-        } else {
-            [self searchCommentsFallbackProviders:providers
-                index:index + 1 trackID:trackID
-                panelTrack:panelTrack scroll:scroll2
-                width:width error:error];
-        }
     }];
 }
 
