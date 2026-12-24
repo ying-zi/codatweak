@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.63";
+static NSString *const kVersion = @"YingziPlayer v1.5.64";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -2017,7 +2017,26 @@ static NSUInteger YZMusicLibraryContext(void) {
             if (nativeShown) {
                 self.landscapePageIsPlayer = YES;
                 if (nativeVC &&
-                    [self startNativeLandscapeReturn]) return YES;
+                    [self prepareDirectNativeReturn]) {
+                    // Direct jump (v1.5.64, user diagnosis):
+                    // do NOT swallow the host's portrait
+                    // request and re-request later -- that
+                    // two-stage route showed an intermediate
+                    // crossfade page in landscape, then a
+                    // second system rotation, while the host
+                    // shake controller still held landscape
+                    // state (forcedMask/geometryObservation
+                    // aimed by ITS request). Passing the
+                    // original request through lets the host
+                    // rotate once and pin portrait itself on
+                    // arrival, so host and plugin state land
+                    // in sync. Our overlay is already staged
+                    // upright; willTransitionToSize counter-
+                    // animates it during that one rotation.
+                    YZLog(@"native return: direct, host "
+                          @"portrait request passes");
+                    return NO;
+                }
                 YZLog(@"native return: live native page but no "
                       @"presented VC (mask=%lu), host fallback",
                       (unsigned long)mask);
@@ -2285,21 +2304,12 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 
-/// Native-landscape return, unified with the manual path
-/// (v1.5.52, user feedback): home/library/explore -> shake to
-/// host landscape -> tap chrome bar -> native landscape
-/// player -> shake back used to rotate the WHOLE interface
-/// with the native page sideways, unlike the player-page
-/// route's crossfade. Now intercept that shake too: crossfade
-/// in landscape coordinates exactly like exitManualLandscape
-/// (native page rotates out + fades, custom player + bar fade
-/// in, already upright for the portrait-held phone), close
-/// the native page hidden, then request portrait geometry
-/// ourselves; willTransitionToSize counter-animates the
-/// overlay transform to identity alongside the system
-/// rotation so the page stays visually still, and the normal
-/// portrait-edge restore presents it formally.
-- (BOOL)startNativeLandscapeReturn {
+/// Native-landscape return, direct (v1.5.64): stage the
+/// custom page upright under the native page, then let the
+/// host portrait request pass so ONE system rotation lands
+/// portrait and the host pins its own state. No intermediate
+/// crossfade page, no plugin re-request.
+- (BOOL)prepareDirectNativeReturn {
     UIWindow *window = [self hostWindow];
     UIViewController *vc = [self nativePresentedVC];
     if (!window || !vc || self.nativeReturnActive ||
@@ -2316,13 +2326,13 @@ static NSUInteger YZMusicLibraryContext(void) {
     // is rotated -90 to sit upright.
     CGFloat angle = (io == UIInterfaceOrientationLandscapeLeft)
         ? M_PI_2 : -M_PI_2;
-    NSInteger generation = ++self.nativeReturnGeneration;
+    ++self.nativeReturnGeneration;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     self.nativeReturnActive = YES;
     self.nativeReturnRotationStarted = NO;
-    self.nativeReturnDeadline = now + 6.0;
+    self.nativeReturnDeadline = now + 4.0;
     self.manualIgnoreGeometryUntil = now + 1.2;
-    YZLog(@"native return: start io=%ld angle=%.2f",
+    YZLog(@"native return: direct stage io=%ld angle=%.2f",
           (long)io, angle);
     // Custom player as restore overlay, portrait-sized and
     // rotated upright under the native page, fading in.
@@ -2366,105 +2376,24 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.bar.alpha = 0;
     self.bar.hidden = NO;
     [window bringSubviewToFront:self.bar];
-    __weak typeof(self) weakSelf = self;
-    // Duration follows the native pages' own rotation
-    // (~0.3s frame-measured from the user's recording:
-    // library page starts turning ~0.6s, settled ~0.9s),
-    // not the manual path's 0.55 crossfade; the system
-    // rotation that follows is the same native ~0.3s.
+    // One stage only: the host's own portrait rotation
+    // (starting the moment this handler returns) turns the
+    // window while the native page fades out and our staged
+    // page + bar fade in, counter-rotated by
+    // willTransitionToSize so they stay visually still.
+    // The native page stays presented through the rotation
+    // (host presentation state untouched); the portrait-edge
+    // tick closes it hidden underneath our overlay and
+    // presents the same page formally, no intermediate tab.
     [UIView animateWithDuration:0.30 delay:0
-        options:UIViewAnimationOptionCurveEaseInOut
+        options:UIViewAnimationOptionCurveEaseInOut |
+            UIViewAnimationOptionBeginFromCurrentState
         animations:^{
-            vc.view.transform =
-                CGAffineTransformMakeRotation(angle);
             vc.view.alpha = 0;
             page.alpha = 1;
             self.bar.alpha = 1;
-        } completion:^(BOOL finished) {
-            __strong typeof(weakSelf) s = weakSelf;
-            if (!s || s.nativeReturnGeneration != generation)
-                return;
-            // Close native hidden, same as manual exit: no
-            // visible sheet slide-down over our page.
-            vc.view.hidden = YES;
-            vc.view.alpha = 0;
-            YZCloseNativePlayer();
-            [vc dismissViewControllerAnimated:NO completion:nil];
-            vc.view.transform = CGAffineTransformIdentity;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.8 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                if (!vc.view.window) {
-                    vc.view.alpha = 1;
-                    vc.view.hidden = NO;
-                }
-            });
-            [s requestPortraitGeometryWithGeneration:generation
-                                               attempt:0];
-        }];
+        } completion:nil];
     return YES;
-}
-
-- (void)requestPortraitGeometryWithGeneration:(NSInteger)generation
-                                      attempt:(NSInteger)attempt {
-    __weak typeof(self) weakSelf = self;
-    UIWindow *window = [self hostWindow];
-    UIWindowScene *scene = window.windowScene;
-    Class prefsClass = NSClassFromString(
-        @"UIWindowSceneGeometryPreferencesIOS");
-    if (!scene || !prefsClass) {
-        [self abortNativeReturnWithGeneration:generation
-                                       reason:@"no scene/prefs"];
-        return;
-    }
-    id prefs = [[prefsClass alloc]
-        initWithInterfaceOrientations:
-            UIInterfaceOrientationMaskPortrait];
-    // Pin BEFORE requesting portrait (v1.5.56): pinning only
-    // on landing left a gap -- tick detects landing up to
-    // 0.5s late, and the host's second shake detection
-    // (cooldown 1.2s from the first) releases its forced
-    // mask and lets the system autorotate with black
-    // corners before/around the old pin. Pinning from the
-    // request covers crossfade+rotation+landing+guard.
-    [self pinPortraitOrientationsForSeconds:3.5];
-    self.bypassNextGeometry = YES;
-    // The bypass must not linger: if our request never comes
-    // back through the swizzle, clear it so a later host
-    // request cannot spend it (black-corner rotation above).
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(0.4 * NSEC_PER_SEC)),
-        dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) s2 = weakSelf;
-        if (s2 && s2.nativeReturnGeneration == generation)
-            s2.bypassNextGeometry = NO;
-    });
-    YZLog(@"native return: requesting portrait attempt=%ld",
-          (long)attempt);
-    [scene requestGeometryUpdateWithPreferences:prefs
-        errorHandler:^(NSError *error) {
-            __strong typeof(weakSelf) s = weakSelf;
-            if (!s || s.nativeReturnGeneration != generation)
-                return;
-            s.bypassNextGeometry = NO;
-            YZLog(@"native return: portrait request error %@",
-                  error);
-            if (attempt < 2) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                    (int64_t)(0.5 * NSEC_PER_SEC)),
-                    dispatch_get_main_queue(), ^{
-                    if (s.nativeReturnGeneration == generation &&
-                        s.nativeReturnActive &&
-                        [s isLandscapeWindow:[s hostWindow]]) {
-                        [s requestPortraitGeometryWithGeneration:
-                            generation attempt:attempt + 1];
-                    }
-                });
-            } else {
-                [s abortNativeReturnWithGeneration:generation
-                    reason:@"portrait request failed"];
-            }
-        }];
 }
 
 /// Give up the unified return and hand control back: overlay
@@ -2498,7 +2427,9 @@ static NSUInteger YZMusicLibraryContext(void) {
     [self resetPlayerViewForReuse];
     self.bar.transform = CGAffineTransformIdentity;
     self.bar.alpha = 1;
-    self.landscapePageIsPlayer = YES;
+    self.landscapePageIsPlayer = NO;
+    self.landscapeSuspendedPlayer = NO;
+    self.landscapeNativeWasShown = NO;
     [self tick];
 }
 
