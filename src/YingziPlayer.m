@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.31";
+static NSString *const kVersion = @"YingziPlayer v1.5.32";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -937,7 +937,10 @@ static NSUInteger YZMusicLibraryContext(void) {
 // On the player it shrinks back to the single play/pause icon.
 @property (nonatomic, strong) UIView *capsuleInfo;
 @property (nonatomic, strong) UIImageView *capsuleCover;
+@property (nonatomic, strong) UIView *capsuleTitleClip;
 @property (nonatomic, strong) UILabel *capsuleTitle;
+@property (nonatomic, strong) UILabel *capsuleTitleCopy;
+@property (nonatomic, copy) NSString *capsuleMarqueeKey;
 @property (nonatomic, strong) UILabel *capsuleArtist;
 @property (nonatomic, strong) CAShapeLayer *capsuleRing;
 @property (nonatomic, strong) id capsuleArtwork;
@@ -2268,13 +2271,25 @@ static NSUInteger YZMusicLibraryContext(void) {
     cover.backgroundColor = [UIColor colorWithWhite:0.65 alpha:1];
     [info addSubview:cover];
     self.capsuleCover = cover;
+    UIView *titleClip = [[UIView alloc] init];
+    titleClip.clipsToBounds = YES;
+    titleClip.userInteractionEnabled = NO;
+    [info addSubview:titleClip];
+    self.capsuleTitleClip = titleClip;
     UILabel *title = [[UILabel alloc] init];
     title.font = [UIFont systemFontOfSize:15
         weight:UIFontWeightSemibold];
     title.textColor = [UIColor colorWithWhite:0.12 alpha:0.95];
-    title.lineBreakMode = NSLineBreakByTruncatingTail;
-    [info addSubview:title];
+    title.lineBreakMode = NSLineBreakByClipping;
+    [titleClip addSubview:title];
     self.capsuleTitle = title;
+    UILabel *titleCopy = [[UILabel alloc] init];
+    titleCopy.font = title.font;
+    titleCopy.textColor = title.textColor;
+    titleCopy.lineBreakMode = NSLineBreakByClipping;
+    titleCopy.hidden = YES;
+    [titleClip addSubview:titleCopy];
+    self.capsuleTitleCopy = titleCopy;
     UILabel *artist = [[UILabel alloc] init];
     artist.font = [UIFont systemFontOfSize:12
         weight:UIFontWeightRegular];
@@ -2375,8 +2390,9 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat textX = 6 + coverSide + 10;
     CGFloat textWidth = MAX(0, b.size.width - textX - 14);
     CGFloat midY = b.size.height / 2;
-    self.capsuleTitle.frame =
+    self.capsuleTitleClip.frame =
         CGRectMake(textX, midY - 21, textWidth, 20);
+    [self updateCapsuleMarquee];
     self.capsuleArtist.frame =
         CGRectMake(textX, midY + 1, textWidth, 16);
     // Ring path: capsule perimeter starting top-centre,
@@ -2402,6 +2418,55 @@ static NSUInteger YZMusicLibraryContext(void) {
     [path closePath];
     self.capsuleRing.path = path.CGPath;
     self.capsuleRing.frame = b;
+}
+
+/// Long capsule title: horizontal marquee instead of tail
+/// truncation. Two copies of the label inside a clip view
+/// translate left by (text width + gap) and loop seamlessly;
+/// short titles sit still. Keyed by title+clip width so the
+/// 0.5s refresh / layout passes never restart a running loop.
+- (void)updateCapsuleMarquee {
+    if (!self.capsuleTitleClip) return;
+    CGFloat clipW = self.capsuleTitleClip.bounds.size.width;
+    NSString *title = self.capsuleTitle.text ?: @"";
+    if (clipW < 40) return;
+    NSString *key = [NSString stringWithFormat:@"%@|%.0f",
+                     title, clipW];
+    if ([key isEqualToString:self.capsuleMarqueeKey]) return;
+    self.capsuleMarqueeKey = key;
+    [self.capsuleTitle.layer removeAnimationForKey:@"marquee"];
+    [self.capsuleTitleCopy.layer removeAnimationForKey:@"marquee"];
+    self.capsuleTitle.transform = CGAffineTransformIdentity;
+    self.capsuleTitleCopy.transform = CGAffineTransformIdentity;
+    CGFloat textW = ceil([title sizeWithAttributes:
+        @{NSFontAttributeName: self.capsuleTitle.font}].width);
+    CGFloat h = self.capsuleTitleClip.bounds.size.height;
+    if (textW <= clipW) {
+        self.capsuleTitle.frame = CGRectMake(0, 0, clipW, h);
+        self.capsuleTitleCopy.hidden = YES;
+        return;
+    }
+    CGFloat gap = 40;
+    self.capsuleTitle.frame = CGRectMake(0, 0, textW, h);
+    self.capsuleTitleCopy.text = title;
+    self.capsuleTitleCopy.hidden = NO;
+    self.capsuleTitleCopy.frame =
+        CGRectMake(textW + gap, 0, textW, h);
+    CGFloat dist = textW + gap;
+    CABasicAnimation *anim =
+        [CABasicAnimation animationWithKeyPath:
+            @"transform.translation.x"];
+    anim.fromValue = @0;
+    anim.toValue = @(-dist);
+    anim.duration = dist / 32.0; // ~32pt/s, readable pace
+    anim.repeatCount = HUGE_VALF;
+    anim.beginTime = CACurrentMediaTime() + 1.2;
+    anim.fillMode = kCAFillModeBackwards;
+    anim.timingFunction = [CAMediaTimingFunction
+        functionWithName:kCAMediaTimingFunctionLinear];
+    [self.capsuleTitle.layer addAnimation:anim forKey:@"marquee"];
+    [self.capsuleTitleCopy.layer addAnimation:[anim copy]
+                                       forKey:@"marquee"];
 }
 
 /// Progress fraction -> ring stroke. Cheap enough per frame.
@@ -2433,6 +2498,13 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)refreshBar {
     BOOL playerOpen = [self isPlayerOpen];
     if (playerOpen) {
+        if (self.capsuleMarqueeKey) {
+            self.capsuleMarqueeKey = nil;
+            [self.capsuleTitle.layer
+                removeAnimationForKey:@"marquee"];
+            [self.capsuleTitleCopy.layer
+                removeAnimationForKey:@"marquee"];
+        }
         UIImageSymbolConfiguration *config =
             [UIImageSymbolConfiguration configurationWithPointSize:22
                 weight:UIImageSymbolWeightSemibold];
@@ -2457,6 +2529,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (![self.capsuleArtist.text isEqualToString:artist ?: @""]) {
             self.capsuleArtist.text = artist ?: @"";
         }
+        [self updateCapsuleMarquee];
         id artwork = info[MPMediaItemPropertyArtwork];
         if (artwork && artwork != self.capsuleArtwork) {
             self.capsuleArtwork = artwork;
