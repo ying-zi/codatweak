@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.85";
+static NSString *const kVersion = @"YingziPlayer v1.5.86";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -73,6 +73,20 @@ static NSString *const kVersion = @"YingziPlayer v1.5.85";
 // metrics (captured from the last portrait layout) for its
 // whole duration: the page is in its final landed form from
 // the first frame and nothing moves when rotation starts.
+// v1.5.86: first native-landscape return only, the three
+// buttons still refreshed/flashed a few frames (user
+// recording 9a, bottom crop: buttons pop fully opaque over
+// the still-opaque native page one frame before its
+// crossfade starts). The bar was brought to the FRONT of
+// the window at pre-stage; on this route it had been hidden
+// in wide tab form, so that fronting is a hard pop. Later
+// round trips are the manual path and do not flash. The
+// staged bar now sits UNDER the native presentation
+// container (above our page, like the page itself), so the
+// buttons are revealed by the native page fading out over
+// them, in step with the page -- no pop, no refresh frame.
+// It is brought back to the front in the crossfade
+// completion, once the native page is hidden.
 static NSUInteger gSupportedOverrideMask;
 static void YZEnsureSupportedOverrideInstalled(void);
 static void YZSetSupportedOverride(NSUInteger mask);
@@ -2498,7 +2512,16 @@ static NSUInteger YZMusicLibraryContext(void) {
     // show through the glass disc). Sync both icons now, in
     // the same runloop, before the bar is shown.
     [self syncCapsulePlayIcons];
-    [window bringSubviewToFront:self.bar];
+    // Under the native container, above our page (v1.5.86):
+    // fronting the bar here popped the three buttons fully
+    // opaque over the native page a frame before its
+    // crossfade -- the first-return refresh flash. Revealed
+    // by the fade, they arrive with the page instead.
+    if (container) {
+        [window insertSubview:self.bar belowSubview:container];
+    } else {
+        [window bringSubviewToFront:self.bar];
+    }
     __weak typeof(self) weakSelf = self;
     // Duration follows the native pages' own rotation
     // (~0.3s frame-measured from the user's recording:
@@ -2520,6 +2543,11 @@ static NSUInteger YZMusicLibraryContext(void) {
             // visible sheet slide-down over our page.
             vc.view.hidden = YES;
             vc.view.alpha = 0;
+            // Native page gone: bar back to the front for the
+            // system rotation and formal presentation.
+            UIWindow *w = [s hostWindow];
+            if (w && s.bar.superview == w)
+                [w bringSubviewToFront:s.bar];
             YZCloseNativePlayer();
             [vc dismissViewControllerAnimated:NO completion:nil];
             vc.view.transform = CGAffineTransformIdentity;
