@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.42";
+static NSString *const kVersion = @"YingziPlayer v1.5.43";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1694,18 +1694,21 @@ static NSUInteger YZMusicLibraryContext(void) {
     cover.backgroundColor = [UIColor blackColor];
     cover.userInteractionEnabled = NO;
     cover.clipsToBounds = YES;
-    CGPoint center = CGPointMake(side / 2.0, side / 2.0);
+    // Blurred sheet ONLY (v1.5.43, video 0d frame-by-frame):
+    // the crisp portrait foreground was the斜切/double layer --
+    // its readable edges rotating against the landscape page
+    // underneath. A full-square blurred sheet has no edges to
+    // read: rotation is invisible, then it slides down like a
+    // frosted drawer revealing the native landscape page.
     UIImageView *ext = [[UIImageView alloc] initWithFrame:frame];
-    ext.image = stillImage;
+    ext.image = YZBlurredBackgroundImage(stillImage) ?: stillImage;
     ext.contentMode = UIViewContentModeScaleAspectFill;
     ext.clipsToBounds = YES;
+    ext.tag = 2;
     [cover addSubview:ext];
     UIView *dim = [[UIView alloc] initWithFrame:frame];
-    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.25];
     [cover addSubview:dim];
-    UIImageView *still = [self transitionLayerWithImage:stillImage
-        size:portrait center:center tag:2];
-    [cover addSubview:still];
     // Center on the CURRENT window bounds; the coordinator
     // animation below moves it to the target bounds center.
     cover.center = CGPointMake(CGRectGetMidX(window.bounds),
@@ -1926,11 +1929,11 @@ static NSUInteger YZMusicLibraryContext(void) {
             [YZBridge nativePlayerShown:svc]) || foreignPresented;
         if (nativeShown) {
             self.landscapeNativeOpenUntil = 0;
-            if (foreignPresented) {
-                // Native landscape page rendered underneath:
-                // portrait cover slides down off it (v1.5.36).
-                [self startLandscapeRevealInWindow:window];
-            }
+            // Any native-shown signal starts the reveal
+            // (v1.5.43): waiting only for a presented VC left
+            // the cover sitting sideways over landscape when
+            // the native page is a SwiftUI overlay.
+            [self startLandscapeRevealInWindow:window];
             if (!self.landscapeNativeWasShown) {
                 YZLog(@"landscape: native player opened");
             }
