@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.80";
+static NSString *const kVersion = @"YingziPlayer v1.5.81";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -958,6 +958,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, strong) UIButton *rightButton;
 @property (nonatomic, strong) UIView *capsule;
 @property (nonatomic, strong) UIButton *capsulePlay;
+@property (nonatomic, copy) NSString *capsulePlaySymbol;
 // Away from the player the capsule widens QQ-simple style:
 // cover disc + title/artist, progress ring around its border.
 // On the player it shrinks back to the single play/pause icon.
@@ -3420,7 +3421,12 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)layoutBarInWindow:(UIWindow *)window {
     if (!self.bar) [self buildBar];
     if (self.bar.superview != window) [window addSubview:self.bar];
-    [window bringSubviewToFront:self.bar];
+    // Only re-order when something actually covers the bar:
+    // bringSubviewToFront on every 0.5s tick re-composites the
+    // glass discs and reads as a one-frame refresh flash,
+    // most visible right after landing back in portrait.
+    if (window.subviews.lastObject != self.bar)
+        [window bringSubviewToFront:self.bar];
 
     CGFloat width = window.bounds.size.width;
     CGFloat height = window.bounds.size.height;
@@ -3435,20 +3441,33 @@ static NSUInteger YZMusicLibraryContext(void) {
         ([self barInPlayerForm] ? 0.36 : 0.54);
     CGFloat margin = width * 0.07;
     CGFloat barY = height - YZBarBottomWhitespace(safeBottom) - diameter;
-    self.bar.frame = CGRectMake(0, barY, width, diameter);
+    CGRect barFrame = CGRectMake(0, barY, width, diameter);
+    if (!CGRectEqualToRect(self.bar.frame, barFrame))
+        self.bar.frame = barFrame;
     self.barDiameter = diameter;
 
-    self.leftButton.frame = CGRectMake(margin, 0, diameter, diameter);
-    self.rightButton.frame =
+    CGRect leftFrame = CGRectMake(margin, 0, diameter, diameter);
+    if (!CGRectEqualToRect(self.leftButton.frame, leftFrame))
+        self.leftButton.frame = leftFrame;
+    CGRect rightFrame =
         CGRectMake(width - margin - diameter, 0, diameter, diameter);
+    if (!CGRectEqualToRect(self.rightButton.frame, rightFrame))
+        self.rightButton.frame = rightFrame;
     for (UIButton *button in @[self.leftButton, self.rightButton]) {
         UIView *disc = [button viewWithTag:7001];
-        disc.frame = button.bounds;
-        [button viewWithTag:7002].frame = button.bounds;
-        [self layoutGlassDisc:disc radius:diameter / 2];
-        [button viewWithTag:7002].layer.cornerRadius = diameter / 2;
-        [button sendSubviewToBack:disc];
-        if (button.imageView) [button bringSubviewToFront:button.imageView];
+        UIView *ring = [button viewWithTag:7002];
+        if (!CGRectEqualToRect(disc.frame, button.bounds) ||
+            !CGRectEqualToRect(ring.frame, button.bounds)) {
+            disc.frame = button.bounds;
+            ring.frame = button.bounds;
+            [self layoutGlassDisc:disc radius:diameter / 2];
+            ring.layer.cornerRadius = diameter / 2;
+        }
+        if (button.subviews.firstObject != disc)
+            [button sendSubviewToBack:disc];
+        if (button.imageView &&
+            button.subviews.lastObject != button.imageView)
+            [button bringSubviewToFront:button.imageView];
     }
     CGFloat capsuleX = (width - capsuleWidth) / 2;
     CGRect capsuleFrame =
@@ -3480,7 +3499,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     } else if (!CGRectEqualToRect(self.capsule.frame, capsuleFrame)) {
         applyCapsule();
     }
-    [self.capsule bringSubviewToFront:self.capsulePlay];
+    if (self.capsule.subviews.lastObject != self.capsulePlay)
+        [self.capsule bringSubviewToFront:self.capsulePlay];
 }
 
 
@@ -3611,19 +3631,30 @@ static NSUInteger YZMusicLibraryContext(void) {
             [self.capsuleTitleCopy.layer
                 removeAnimationForKey:@"marquee"];
         }
-        UIImageSymbolConfiguration *config =
-            [UIImageSymbolConfiguration configurationWithPointSize:22
-                weight:UIImageSymbolWeightSemibold];
-        [self.capsulePlay setImage:
-            [[UIImage systemImageNamed:
-                [self isPlaying] ? @"pause.fill" : @"play.fill"]
-                imageByApplyingSymbolConfiguration:config]
-            forState:UIControlStateNormal];
+        // Only touch the button image when the symbol actually
+        // changes: re-setting the same image every tick forced
+        // a redraw of the capsule (the return refresh flash).
+        NSString *symbol =
+            [self isPlaying] ? @"pause.fill" : @"play.fill";
+        if (![symbol isEqualToString:self.capsulePlaySymbol]) {
+            self.capsulePlaySymbol = symbol;
+            UIImageSymbolConfiguration *config =
+                [UIImageSymbolConfiguration
+                    configurationWithPointSize:22
+                    weight:UIImageSymbolWeightSemibold];
+            [self.capsulePlay setImage:
+                [[UIImage systemImageNamed:symbol]
+                    imageByApplyingSymbolConfiguration:config]
+                forState:UIControlStateNormal];
+        }
     } else {
         // Wide capsule: cover + title/artist, tap still opens
         // the player; no play icon competing with the text.
-        [self.capsulePlay setImage:nil
-            forState:UIControlStateNormal];
+        if (self.capsulePlaySymbol) {
+            self.capsulePlaySymbol = nil;
+            [self.capsulePlay setImage:nil
+                forState:UIControlStateNormal];
+        }
         NSDictionary *info = self.nowPlayingInfo;
         NSString *title = self.songTitle.length
             ? self.songTitle : info[MPMediaItemPropertyTitle];
@@ -3646,12 +3677,14 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     if (self.capsuleAnimating) {
         NSInteger selected = self.tabs.selectedIndex;
-        self.leftButton.alpha = 1;
-        self.rightButton.alpha = 1;
-        [self.leftButton viewWithTag:7002].alpha =
-            (!playerOpen && selected == 0) ? 0.35 : 0;
-        [self.rightButton viewWithTag:7002].alpha =
-            (!playerOpen && selected == 2) ? 0.35 : 0;
+        if (self.leftButton.alpha != 1) self.leftButton.alpha = 1;
+        if (self.rightButton.alpha != 1) self.rightButton.alpha = 1;
+        CGFloat la = (!playerOpen && selected == 0) ? 0.35 : 0;
+        CGFloat ra = (!playerOpen && selected == 2) ? 0.35 : 0;
+        if ([self.leftButton viewWithTag:7002].alpha != la)
+            [self.leftButton viewWithTag:7002].alpha = la;
+        if ([self.rightButton viewWithTag:7002].alpha != ra)
+            [self.rightButton viewWithTag:7002].alpha = ra;
         return;
     }
     CGFloat infoAlpha = playerOpen ? 0 : 1;
@@ -3660,7 +3693,9 @@ static NSUInteger YZMusicLibraryContext(void) {
             self.capsuleInfo.alpha = infoAlpha;
         }];
     }
-    self.capsuleRing.opacity = playerOpen ? 0 : 1;
+    float ringOpacity = playerOpen ? 0 : 1;
+    if (self.capsuleRing.opacity != ringOpacity)
+        self.capsuleRing.opacity = ringOpacity;
     if (!playerOpen) [self updateCapsuleRing];
 
     NSInteger selected = self.tabs.selectedIndex;
@@ -3669,10 +3704,14 @@ static NSUInteger YZMusicLibraryContext(void) {
     // Disc opacity never changes with selection (whole-button
     // alpha made the unselected side wash out); selection shows
     // only via the ring stroke below.
-    self.leftButton.alpha = 1;
-    self.rightButton.alpha = 1;
-    [self.leftButton viewWithTag:7002].alpha = leftSelected ? 0.35 : 0;
-    [self.rightButton viewWithTag:7002].alpha = rightSelected ? 0.35 : 0;
+    if (self.leftButton.alpha != 1) self.leftButton.alpha = 1;
+    if (self.rightButton.alpha != 1) self.rightButton.alpha = 1;
+    CGFloat la = leftSelected ? 0.35 : 0;
+    CGFloat ra = rightSelected ? 0.35 : 0;
+    if ([self.leftButton viewWithTag:7002].alpha != la)
+        [self.leftButton viewWithTag:7002].alpha = la;
+    if ([self.rightButton viewWithTag:7002].alpha != ra)
+        [self.rightButton viewWithTag:7002].alpha = ra;
 }
 
 - (void)handleLeftTap  { [self selectTab:0]; }
@@ -3828,6 +3867,20 @@ static NSUInteger YZMusicLibraryContext(void) {
                 [strongSelf scheduleTransitionCoverRemovalAfter:0.65];
             }
         }];
+    // Presentation inserts its container above the window-level
+    // bar synchronously, but the completion above runs a frame
+    // later: on the unanimated portrait-return presentation the
+    // bar was covered for that frame, then popped back -- the
+    // instant three-button refresh flash after shake-back.
+    // Re-front it in the same runloop, before any render.
+    UIWindow *window = [self hostWindow];
+    if (window && self.bar.superview == window &&
+        window.subviews.lastObject != self.bar) {
+        [window bringSubviewToFront:self.bar];
+        if (self.transitionCover &&
+            self.transitionCover.superview == window)
+            [window bringSubviewToFront:self.transitionCover];
+    }
 }
 
 - (void)dismissPlayerAnimated:(BOOL)animated
