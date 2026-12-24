@@ -1,0 +1,63 @@
+name: Build YingziPlayer dylib
+
+on:
+  push:
+    branches: [custom]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26 if present
+        run: |
+          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XCODE26" ]; then sudo xcode-select -s "$XCODE26/Contents/Developer"; fi
+          xcodebuild -version
+
+      - name: Build dylib (arm64, min iOS 16.0)
+        run: |
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -fobjc-arc -O2 -Wall -c src/YingziPlayer.m -o YingziPlayer.o
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 \
+            -sdk "$SDK" -O -parse-as-library -c src/YingziBridge.swift \
+            -o YingziBridge.o
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -dynamiclib -o YingziPlayer.dylib YingziPlayer.o YingziBridge.o \
+            -Xlinker -install_name -Xlinker @executable_path/Frameworks/YingziPlayer.dylib \
+            -Xlinker -undefined -Xlinker dynamic_lookup \
+            -framework UIKit -framework Foundation \
+            -framework MediaPlayer -framework QuartzCore -framework CoreGraphics
+          file YingziPlayer.dylib
+          otool -L YingziPlayer.dylib
+          strings YingziPlayer.dylib | grep -F 'YingziPlayer v1.5.44'
+          # Load-failure guard (v1.1 dlopen died on flat-namespace
+          # _OBJC_CLASS_$_YZBridge): the bridge class symbol must be
+          # DEFINED in this dylib, and no undefined symbol may be
+          # left for flat-namespace resolution.
+          nm YingziPlayer.dylib | grep -E ' [TtDdSs] _OBJC_CLASS_\$_YZBridge$'
+          if nm -u YingziPlayer.dylib | grep -E 'YZBridge|toggleLike'; then
+            echo 'FAIL: undefined bridge/host symbol left for dyld'; exit 1
+          fi
+          if command -v dyld_info >/dev/null; then
+            dyld_info -bind YingziPlayer.dylib | tee /tmp/binds.txt
+            if grep -i 'flat' /tmp/binds.txt; then
+              echo 'FAIL: flat-namespace bind present'; exit 1
+            fi
+          fi
+          echo 'symbol checks passed'
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YingziPlayer-dylib
+          path: YingziPlayer.dylib
+          retention-days: 14
