@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.60";
+static NSString *const kVersion = @"YingziPlayer v1.5.61";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -716,13 +716,6 @@ static uintptr_t YZLookupSymbol(const char *wanted) {
 
 static uintptr_t YZLookupSymbolShapeLogged(const char *, const char *,
                                            const char *, const char *);
-/// Symbol lookup by prefix + contains + suffix (for methods whose
-/// mangled name embeds argument labels we only partially know).
-static uintptr_t YZLookupSymbolShape(const char *prefix,
-                                     const char *contains,
-                                     const char *suffix) {
-    return YZLookupSymbolShapeLogged(prefix, contains, suffix, NULL);
-}
 static uintptr_t YZLookupSymbolShapeLogged(const char *prefix,
                                      const char *contains,
                                      const char *suffix,
@@ -971,9 +964,6 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, copy) NSString *songTitle;
 @property (nonatomic, copy) NSString *songArtist;
 @property (nonatomic, assign) double songDuration;
-@property (nonatomic, copy) NSString *currentLyric;
-@property (nonatomic, copy) NSString *lyricKey;
-@property (nonatomic, strong) NSMutableDictionary *lyricCache;
 @property (nonatomic, strong) NSArray<NSDictionary *> *hostLyrics;
 @property (nonatomic, assign) NSInteger hostLyricsTrackID;
 // First time the current track was seen with empty lyrics;
@@ -1051,10 +1041,6 @@ static NSUInteger YZMusicLibraryContext(void) {
 // completion flashed the still-presented native portrait
 // page, v1.5.39 video frame ~3.75s).
 @property (nonatomic, assign) BOOL returnDrawerLanded;
-// Last in-window portrait player render, cached on the way to
-// landscape; the return cover reuses it (off-window renders
-// of the player view come out black, v1.5.29 device video).
-@property (nonatomic, strong) UIImage *portraitPlayerImage;
 @property (nonatomic, assign) NSTimeInterval transitionCoverRemoveAt;
 @property (nonatomic, assign) BOOL transitionCoverRemovalScheduled;
 @property (nonatomic, assign) NSTimeInterval transitionTickAt;
@@ -1083,7 +1069,6 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL manualNativeGeometrySaved;
 @property (nonatomic, assign) CGRect manualNativeOrigBounds;
 @property (nonatomic, assign) CGPoint manualNativeOrigCenter;
-@property (nonatomic, assign) CGAffineTransform manualNativeOrigTransform;
 @property (nonatomic, assign) CGFloat manualNativeOrigAlpha;
 @property (nonatomic, assign) UIViewAutoresizing manualNativeOrigAutoresizing;
 // Native-landscape return unification (v1.5.52): shake back
@@ -1093,7 +1078,6 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL nativeReturnActive;
 @property (nonatomic, assign) BOOL nativeReturnRotationStarted;
 @property (nonatomic, assign) BOOL bypassNextGeometry;
-@property (nonatomic, assign) CGFloat nativeReturnAngle;
 @property (nonatomic, assign) NSInteger nativeReturnGeneration;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
 @property (nonatomic, assign) NSTimeInterval portraitPinUntil;
@@ -1133,8 +1117,6 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (BOOL)handleInterceptedGeometry:(id)preferences;
 - (void)pinPortraitOrientationsForSeconds:(NSTimeInterval)seconds;
 - (void)refreshSupportedOrientations;
-- (void)correctTransitionCoverRotation;
-- (void)layoutTransitionCoverInWindow:(UIWindow *)window;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
 - (void)updateCapsuleRing;
 - (void)layoutCapsuleInfo;
@@ -1160,8 +1142,6 @@ static NSUInteger YZMusicLibraryContext(void) {
     NSString *artist = info[MPMediaItemPropertyArtist];
     double duration =
         [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
-    double elapsed =
-        [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
     if (title.length && artist.length &&
         ![title isEqualToString:self.songTitle]) {
         // Could be a new song or a lyric line. A new song also
@@ -1169,47 +1149,13 @@ static NSUInteger YZMusicLibraryContext(void) {
         BOOL sameSong = [artist isEqualToString:self.songArtist ?: @""]
             && fabs(duration - self.songDuration) < 1.0
             && self.songTitle.length > 0;
-        if (sameSong) {
-            [self recordLyric:title atElapsed:elapsed];
-            return;
-        }
+        // Lock-screen lyric write: not a new song; keep
+        // songTitle intact. Lyrics come from the host bridge.
+        if (sameSong) return;
     }
     if (title.length) self.songTitle = title;
     if (artist.length) self.songArtist = artist;
     if (duration > 0) self.songDuration = duration;
-}
-
-- (void)recordLyric:(NSString *)line atElapsed:(double)elapsed {
-    if (!line.length || !self.songTitle.length) return;
-    NSString *key = [NSString stringWithFormat:@"%@|%@|%.0f",
-        self.songTitle, self.songArtist ?: @"", self.songDuration];
-    self.lyricKey = key;
-    self.currentLyric = line;
-    if (!self.lyricCache) {
-        NSDictionary *stored = [[NSUserDefaults standardUserDefaults]
-            dictionaryForKey:@"YingziPlayerLyrics"];
-        self.lyricCache = stored ? [stored mutableCopy]
-                                 : [NSMutableDictionary dictionary];
-    }
-    NSMutableArray *lines = [self.lyricCache[key] mutableCopy]
-        ?: [NSMutableArray array];
-    for (NSDictionary *entry in lines) {
-        if ([entry[@"s"] isEqualToString:line] &&
-            fabs([entry[@"t"] doubleValue] - elapsed) < 2.0) return;
-    }
-    [lines addObject:@{@"t": @(elapsed), @"s": line}];
-    [lines sortUsingComparator:^NSComparisonResult(NSDictionary *a,
-                                                   NSDictionary *b) {
-        return [a[@"t"] compare:b[@"t"]];
-    }];
-    while (lines.count > 240) [lines removeObjectAtIndex:0];
-    self.lyricCache[key] = [lines copy];
-    while (self.lyricCache.count > 30) {
-        [self.lyricCache removeObjectForKey:
-            self.lyricCache.allKeys.firstObject];
-    }
-    [[NSUserDefaults standardUserDefaults] setObject:self.lyricCache
-                                              forKey:@"YingziPlayerLyrics"];
 }
 
 /// Credit/notice lines are not sung. The host parser drops most
@@ -1433,33 +1379,6 @@ static NSUInteger YZMusicLibraryContext(void) {
     return idx;
 }
 
-- (NSArray<NSString *> *)allLyricLines {
-    [self refreshHostLyrics];
-    if (self.hostLyrics.count > 0) {
-        NSMutableArray<NSString *> *texts = [NSMutableArray array];
-        for (NSDictionary *line in self.hostLyrics) {
-            [texts addObject:line[@"s"]];
-        }
-        return texts;
-    }
-    if (!self.lyricCache) {
-        NSDictionary *stored = [[NSUserDefaults standardUserDefaults]
-            dictionaryForKey:@"YingziPlayerLyrics"];
-        self.lyricCache = stored ? [stored mutableCopy]
-                                 : [NSMutableDictionary dictionary];
-    }
-    NSMutableArray<NSString *> *texts = [NSMutableArray array];
-    for (NSDictionary *entry in self.lyricCache[self.lyricKey ?: @""]) {
-        if ([entry[@"s"] isKindOfClass:[NSString class]]) {
-            [texts addObject:entry[@"s"]];
-        }
-    }
-    if (texts.count == 0 && self.currentLyric.length) {
-        [texts addObject:self.currentLyric];
-    }
-    return texts;
-}
-
 /// [prev, current, next, next2] for the four-line preview:
 /// the highlighted row is fixed at row 2 (index 1). Before the
 /// first line starts singing, only the bottom two rows show
@@ -1546,8 +1465,6 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.transitionTickAt = now;
         [self tick];
     }
-    if (window) [self layoutTransitionCoverInWindow:window];
-    [self correctTransitionCoverRotation];
     if (self.returnDrawerLanded && [self isPlayerOpen] &&
         self.portraitRestoreUntil == 0 &&
         self.transitionCoverRemoveAt > now + 0.3) {
@@ -1656,51 +1573,6 @@ static NSUInteger YZMusicLibraryContext(void) {
         }];
 }
 
-/// Keep the cover exactly filling the window every frame.
-/// Autoresizing alone left the image layer at its landscape
-/// height after the bounds swapped back to portrait: image
-/// pinned to the top, black lower half, duplicated title
-/// (v1.5.30 device video, frame-by-frame). Bounds+center (not
-/// frame) so an in-flight zoom transform is preserved.
-/// Drawer-only rotation hand-off (v1.5.38, full rewrite).
-/// Every previous scheme put a snapshot in the rotating
-/// window and resized it to the swapped bounds: aspect-fill
-/// zoomed the portrait image into the landscape frame --
-/// the center-diffusion / double-layer斜切 the user kept
-/// seeing frame-by-frame. All of that is deleted: no
-/// resizing, no aspect-fill, no scale, no fade, no mirror.
-///
-/// One scheme only, the same drawer language as tapping the
-/// capsule: the snapshot layer keeps its exact visual size
-/// and counter-rotates with the interface rotation (inverse
-/// of the coordinator targetTransform, animated alongside),
-/// so the page the user was looking at stays visually still
-/// while the host rotates and relayouts underneath it.
-/// Then it leaves like a drawer: to landscape the portrait
-/// page slides down off the rendered native page; back to
-/// portrait the portrait page drawer-pushes up over the
-/// landscape page, which is released when the push ends.
-- (void)layoutTransitionCoverInWindow:(UIWindow *)window {
-    // Intentionally empty: the cover must never be resized
-    // to the window bounds. That resize was the old scheme.
-    (void)window;
-}
-
-- (UIImageView *)transitionLayerWithImage:(UIImage *)image
-                                     size:(CGSize)size
-                                   center:(CGPoint)center
-                                      tag:(NSInteger)tag {
-    UIImageView *layer = [[UIImageView alloc]
-        initWithFrame:CGRectMake(0, 0, size.width, size.height)];
-    layer.image = image;
-    // Exact visual size: scaleToFill is 1:1, never a zoom.
-    layer.contentMode = UIViewContentModeScaleToFill;
-    layer.clipsToBounds = YES;
-    layer.tag = tag;
-    layer.center = center;
-    return layer;
-}
-
 - (void)removeTransitionCoverNow {
     [self.transitionCover removeFromSuperview];
     self.transitionCover = nil;
@@ -1803,21 +1675,6 @@ static NSUInteger YZMusicLibraryContext(void) {
           drawerImage != nil);
 }
 
-/// Per-frame exact counter-rotation: read the cover
-/// window's presentation-layer rotation (the system's own
-/// in-flight rotation) and apply its inverse to the cover,
-/// recentered on the superview. The snapshot page stays
-/// visually still while the host rotates underneath; then
-/// the drawer slide/push runs in portrait coordinates.
-- (void)correctTransitionCoverRotation {
-    // Intentionally empty (v1.5.42): the coordinator
-    // animateAlongsideTransition in showDrawerCover is the
-    // only rotation driver. The old per-frame version read
-    // the cover WINDOW layer angle (always 0 -- the scene
-    // rotates the root view, not the window) and reset the
-    // cover transform to identity every frame, which is what
-    // left the page offset half-screen in v1.5.40.
-}
 
 
 /// Manual landscape (v1.5.44, user scheme): intercept the
@@ -2371,8 +2228,6 @@ static NSUInteger YZMusicLibraryContext(void) {
                 // the app invisibly and ate every tap).
                 s.manualNativeOrigBounds = vc.view.bounds;
                 s.manualNativeOrigCenter = vc.view.center;
-                s.manualNativeOrigTransform =
-                    CGAffineTransformIdentity;
                 s.manualNativeOrigAlpha = vc.view.alpha;
                 s.manualNativeOrigAutoresizing =
                     vc.view.autoresizingMask;
@@ -2562,7 +2417,6 @@ static NSUInteger YZMusicLibraryContext(void) {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     self.nativeReturnActive = YES;
     self.nativeReturnRotationStarted = NO;
-    self.nativeReturnAngle = angle;
     self.nativeReturnDeadline = now + 6.0;
     self.manualIgnoreGeometryUntil = now + 1.2;
     YZLog(@"native return: start io=%ld angle=%.2f",
@@ -2757,7 +2611,6 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (![self isPlayerOpen]) return;
         UIImage *img = [self renderedImageOfView:window];
         if (!img) return;
-        self.portraitPlayerImage = img;
         [self showDrawerCoverInWindow:window stillImage:img
                           drawerImage:nil targetSize:size
                           coordinator:coordinator];

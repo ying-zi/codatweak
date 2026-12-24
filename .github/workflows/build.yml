@@ -36,9 +36,14 @@ jobs:
             -Xlinker -undefined -Xlinker dynamic_lookup \
             -framework UIKit -framework Foundation \
             -framework MediaPlayer -framework QuartzCore -framework CoreGraphics
+          # Strip local symbols: the unstripped symbol table was
+          # ~130KB of __LINKEDIT, a third of the dylib. Global
+          # symbols (YZBridge class) survive strip -x.
+          strip -x YingziPlayer.dylib
+          ls -l YingziPlayer.dylib
           file YingziPlayer.dylib
           otool -L YingziPlayer.dylib
-          strings YingziPlayer.dylib | grep -F 'YingziPlayer v1.5.60'
+          strings YingziPlayer.dylib | grep -F 'YingziPlayer v1.5.61'
           # Load-failure guard (v1.1 dlopen died on flat-namespace
           # _OBJC_CLASS_$_YZBridge): the bridge class symbol must be
           # DEFINED in this dylib, and no undefined symbol may be
