@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.43";
+static NSString *const kVersion = @"YingziPlayer v1.5.44";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1042,6 +1042,9 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL returnDrawerPending;
 // Portrait->landscape: slide-down reveal pending.
 @property (nonatomic, assign) BOOL landscapeRevealPending;
+@property (nonatomic, assign) BOOL manualLandscape;
+@property (nonatomic, assign) CGFloat manualAngle;
+@property (nonatomic, weak) UIViewController *manualNativeVC;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1075,6 +1078,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)install;
 - (void)tick;
 - (void)willTransitionToSize:(CGSize)size coordinator:(id)coordinator;
+- (BOOL)handleInterceptedGeometry:(id)preferences;
 - (void)correctTransitionCoverRotation;
 - (void)layoutTransitionCoverInWindow:(UIWindow *)window;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
@@ -1694,7 +1698,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     cover.backgroundColor = [UIColor blackColor];
     cover.userInteractionEnabled = NO;
     cover.clipsToBounds = YES;
-    // Blurred sheet ONLY (v1.5.43, video 0d frame-by-frame):
+    // Blurred sheet ONLY (v1.5.44, video 0d frame-by-frame):
     // the crisp portrait foreground was the斜切/double layer --
     // its readable edges rotating against the landscape page
     // underneath. A full-square blurred sheet has no edges to
@@ -1759,6 +1763,128 @@ static NSUInteger YZMusicLibraryContext(void) {
     // rotates the root view, not the window) and reset the
     // cover transform to identity every frame, which is what
     // left the page offset half-screen in v1.5.40.
+}
+
+
+/// Manual landscape (v1.5.44, user scheme): intercept the
+/// host shake at its geometry request so the INTERFACE never
+/// rotates while in the player. We handle the switch: the
+/// native player page itself is rotated 90 degrees with
+/// swapped bounds -- its layout is pure geometry
+/// (width>height && width>=600 = landscape two-column), so
+/// this is the true native landscape page, just turned by
+/// us. No tab intermediate, no cover斜切, no double layer.
+/// Shake again: rotate it back, close it, drawer-open ours.
+- (BOOL)handleInterceptedGeometry:(id)preferences {
+    if (self.manualLandscape) {
+        [self exitManualLandscape];
+        return YES;
+    }
+    if (![self isPlayerOpen]) return NO;
+    NSUInteger mask = 0;
+    @try {
+        mask = [[preferences valueForKey:@"interfaceOrientations"]
+            unsignedIntegerValue];
+    } @catch (NSException *e) {}
+    // Portrait target while portrait: not a shake-to-landscape.
+    if (mask && !(mask & (UIInterfaceOrientationMaskLandscapeLeft |
+                          UIInterfaceOrientationMaskLandscapeRight))) {
+        return NO;
+    }
+    CGFloat angle = (mask & UIInterfaceOrientationMaskLandscapeLeft)
+        ? -M_PI_2 : M_PI_2;
+    [self enterManualLandscapeWithAngle:angle];
+    return YES;
+}
+
+- (UIViewController *)nativePresentedVC {
+    UIWindow *window = [self hostWindow];
+    UIViewController *presented =
+        self.tabs.presentedViewController ?:
+        window.rootViewController.presentedViewController;
+    return (presented && presented != self.playerVC)
+        ? presented : nil;
+}
+
+- (void)enterManualLandscapeWithAngle:(CGFloat)angle {
+    UIWindow *window = [self hostWindow];
+    if (!window || self.manualLandscape) return;
+    self.manualLandscape = YES;
+    self.manualAngle = angle;
+    YZLog(@"manual landscape: enter angle=%.2f", angle);
+    // Blurred sheet over the hand-off gap (dismiss ours,
+    // present native), removed once native is turned.
+    UIImage *img = [self renderedImageOfView:window];
+    [self showDrawerCoverInWindow:window stillImage:img
+                      drawerImage:nil
+                       targetSize:window.bounds.size
+                      coordinator:nil];
+    self.landscapeRevealPending = NO;
+    __weak typeof(self) weakSelf = self;
+    [self dismissPlayerAnimated:NO completion:^{
+        YZOpenNativePlayer();
+        // Wait for the native cover to present, then turn it.
+        for (int i = 1; i <= 20; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(i * 0.1 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) s = weakSelf;
+                if (!s.manualLandscape || s.manualNativeVC) return;
+                UIViewController *vc = [s nativePresentedVC];
+                if (!vc) return;
+                s.manualNativeVC = vc;
+                UIWindow *w = [s hostWindow];
+                CGSize b = w.bounds.size;
+                vc.view.bounds = CGRectMake(0, 0, b.height, b.width);
+                vc.view.center = CGPointMake(b.width / 2.0,
+                                             b.height / 2.0);
+                [vc.view layoutIfNeeded];
+                [UIView animateWithDuration:0.45
+                    delay:0 options:UIViewAnimationOptionCurveEaseInOut
+                    animations:^{
+                        vc.view.transform =
+                            CGAffineTransformMakeRotation(s.manualAngle);
+                    } completion:^(BOOL finished) {
+                        [s removeTransitionCoverNow];
+                    }];
+                YZLog(@"manual landscape: native page turned");
+            });
+        }
+    }];
+}
+
+- (void)exitManualLandscape {
+    if (!self.manualLandscape) return;
+    self.manualLandscape = NO;
+    YZLog(@"manual landscape: exit");
+    UIViewController *vc = self.manualNativeVC;
+    self.manualNativeVC = nil;
+    __weak typeof(self) weakSelf = self;
+    void (^finish)(void) = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        YZCloseNativePlayer();
+        if (vc) {
+            vc.view.transform = CGAffineTransformIdentity;
+            UIWindow *w = [s hostWindow];
+            if (w) vc.view.frame = w.bounds;
+        }
+        // Drawer-open ours, same language as the capsule.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.15 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            [s openPlayerAnimated:YES];
+            [s tick];
+        });
+    };
+    if (vc && vc.view.superview) {
+        [UIView animateWithDuration:0.45 delay:0
+            options:UIViewAnimationOptionCurveEaseInOut
+            animations:^{
+                vc.view.transform = CGAffineTransformIdentity;
+            } completion:^(BOOL finished) { finish(); }];
+    } else {
+        finish();
+    }
 }
 
 - (void)willTransitionToSize:(CGSize)size
@@ -1873,6 +1999,17 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.tabs = [self findTabsIn:window.rootViewController];
         if (!self.tabs) return;
     }
+    if (self.manualLandscape && !self.manualNativeVC) {
+        // Native page closed from inside manual landscape
+        // (its handle): state clears, portrait tab is home.
+        // (manualNativeVC set once turned; before that the
+        // enter sequence is still presenting.)
+    } else if (self.manualLandscape &&
+               ![YZBridge nativePlayerShown:YZPlayerService()] &&
+               ![self nativePresentedVC]) {
+        self.manualLandscape = NO;
+        YZLog(@"manual landscape: native closed inside, cleared");
+    }
     if ([self isLandscapeWindow:window]) {
         if (!self.wasLandscape) {
             // Landscape entry: seed the landscape page from the
@@ -1930,7 +2067,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (nativeShown) {
             self.landscapeNativeOpenUntil = 0;
             // Any native-shown signal starts the reveal
-            // (v1.5.43): waiting only for a presented VC left
+            // (v1.5.44): waiting only for a presented VC left
             // the cover sitting sideways over landscape when
             // the native page is a SwiftUI overlay.
             [self startLandscapeRevealInWindow:window];
@@ -4623,7 +4760,27 @@ static IMP YZInstallOverride(Class cls, SEL sel, IMP imp) {
     return orig;
 }
 
+
+/// Intercept the host shake-to-rotate at its geometry
+/// request (v1.5.44): in the player, swallow it and handle
+/// the switch ourselves (manual landscape); everywhere else
+/// the host rotates as before.
+static void (*gOrigRequestGeometry)(id, SEL, id, id);
+static void YZRequestGeometry(id self_, SEL _cmd, id prefs,
+                              id errorHandler) {
+    BOOL handled = NO;
+    @try {
+        handled = [[YZPlugin shared]
+            handleInterceptedGeometry:prefs];
+    } @catch (NSException *e) {
+        YZLog(@"YZRequestGeometry exception: %@", e);
+    }
+    if (!handled) gOrigRequestGeometry(self_, _cmd, prefs,
+                                       errorHandler);
+}
+
 #pragma mark - Entry
+
 
 __attribute__((constructor))
 static void YZInit(void) {
@@ -4663,5 +4820,12 @@ static void YZInit(void) {
             @selector(viewWillTransitionToSize:
                       withTransitionCoordinator:),
             (IMP)YZWillTransition);
+
+    gOrigRequestGeometry =
+        (void (*)(id, SEL, id, id))YZInstallOverride(
+            [UIWindowScene class],
+            @selector(requestGeometryUpdateWithPreferences:
+                      errorHandler:),
+            (IMP)YZRequestGeometry);
     [[YZPlugin shared] install];
 }
