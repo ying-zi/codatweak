@@ -28,7 +28,18 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.6.2";
+static NSString *const kVersion = @"YingziPlayer v1.6.3";
+// v1.6.3 in-page panels (host native NowPlayingView read-through):
+// star/comments/queue no longer present half sheets. Native:
+// star (TrackInfoRow) toggles playlistTrack -> AddToPlaylistColumn
+// (收藏到歌单 + search + liked/playlist rows, tap closes); bottom
+// utility text.bubble/list.bullet toggle iPadPanel comments/queue
+// <-> lyrics, quote.bubble back to lyrics; content panel replaces
+// artwork/lyrics under a 72pt small-cover header, only the utility
+// bar stays at the bottom, pages crossfade 0.24s. Mirrored here:
+// panel inside the player page over the same blurred backdrop,
+// header + panel title + scroll + utility row, bottom three-button
+// bar untouched; same host data/functions as before.
 // v1.6.2 backup settings entry: another plugin could grab
 // or cover the top-left settings entry, so a two-finger
 // long press anywhere in the host window opens our settings
@@ -953,6 +964,7 @@ static BOOL YZSeekTo(double seconds) {
                          context:(NSUInteger)context
                       completion:(void (^)(BOOL, NSString *))completion;
 + (void)loadCommentsWithTrackID:(NSInteger)trackID
+                         latest:(BOOL)latest
                       fnPointer:(NSUInteger)fnPointer
                         context:(NSUInteger)context
                      completion:(void (^)(NSArray<NSDictionary *> *,
@@ -1082,7 +1094,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 #pragma mark - Lyric capture
 
-@interface YZPlugin : NSObject <UIGestureRecognizerDelegate>
+@interface YZPlugin : NSObject <UIGestureRecognizerDelegate, UITextFieldDelegate>
 @property (nonatomic, weak) UITabBarController *tabs;
 @property (nonatomic, strong) UIView *bar;
 @property (nonatomic, assign) CGFloat barDiameter;
@@ -1120,6 +1132,12 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, strong) UIButton *playerCapsulePlay;
 @property (nonatomic, copy) NSString *playerCapsulePlaySymbol;
 @property (nonatomic, assign) BOOL fullLyrics;
+// In-page panel: 0 none, 1 favorite, 2 comments, 3 queue.
+@property (nonatomic, assign) NSInteger panelMode;
+@property (nonatomic, strong) UIView *panelView;
+@property (nonatomic, assign) NSInteger panelTrackID;
+@property (nonatomic, assign) BOOL commentsLatest;
+@property (nonatomic, copy) NSString *panelQuery;
 @property (nonatomic, copy) NSString *songTitle;
 @property (nonatomic, copy) NSString *songArtist;
 @property (nonatomic, assign) double songDuration;
@@ -5289,7 +5307,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)handlePlayerSwipe:(UIPanGestureRecognizer *)pan {
-    if (self.fullLyrics) return;   // lyrics scroll wins
+    if (self.fullLyrics || self.panelMode) return;   // panel/lyrics scroll wins
     UIView *view = pan.view;
     CGFloat height = view.bounds.size.height;
     if (pan.state == UIGestureRecognizerStateBegan) {
@@ -5825,6 +5843,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         [window bringSubviewToFront:self.bar];
     }
     [self precacheNeighborCovers];
+    [self layoutPanel];
 }
 
 #pragma mark Favorite / comments / queue (host native)
@@ -5857,89 +5876,483 @@ static NSUInteger YZMusicLibraryContext(void) {
     button.tintColor = [UIColor whiteColor];
 }
 
-- (void)handleFavoriteTap {
-    // Native behavior: star opens the add-to-playlist panel
-    // (「我喜欢」 included), it does not toggle like directly.
+// Native panel switching (NowPlayingView): one content page at a
+// time under the small-cover header, utility bar only at bottom,
+// 0.24s crossfade. Panel lives in the player root OUTSIDE the
+// swipe page container (7999) so track-swipe transforms and the
+// page-copy bar never move it; bottom window bar stays on top.
+
+- (void)handleFavoriteTap { [self togglePanel:1]; }
+- (void)handleCommentsTap { [self togglePanel:2]; }
+- (void)handleQueueTap { [self togglePanel:3]; }
+- (void)handlePanelLyricsTap { [self togglePanel:0]; }
+- (void)handlePanelCloseTap { [self togglePanel:0]; }
+
+- (void)togglePanel:(NSInteger)mode {
     YZResolveNative();
+    NSInteger target = (mode != 0 && self.panelMode == mode) ? 0 : mode;
+    self.panelMode = target;
+    self.panelQuery = @"";
+    if (target) self.fullLyrics = NO;
+    UIView *panel = [self ensurePanel];
+    YZLog(@"panel toggle mode=%ld track=%ld", (long)target,
+          (long)[self currentTrackID]);
+    if (target) {
+        self.panelTrackID = [self currentTrackID];
+        [self buildPanelContent];
+        panel.hidden = NO;
+        panel.alpha = 0;
+        [self layoutPanel];
+        [UIView animateWithDuration:0.24 animations:^{
+            panel.alpha = 1;
+        }];
+    } else {
+        [UIView animateWithDuration:0.24 animations:^{
+            panel.alpha = 0;
+        } completion:^(BOOL finished) {
+            if (!self.panelMode) panel.hidden = YES;
+        }];
+    }
+    [self refreshPlayer];
+}
+
+- (UIView *)ensurePanel {
+    if (self.panelView) return self.panelView;
+    UIView *root = self.playerVC.view;
+    UIView *panel = [[UIView alloc] initWithFrame:root.bounds];
+    panel.tag = 8200;
+    panel.hidden = YES;
+    panel.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect effectWithStyle:
+            UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    blur.tag = 8201;
+    blur.userInteractionEnabled = NO;
+    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    [panel addSubview:blur];
+    UIView *shade = [[UIView alloc] init];
+    shade.tag = 8202;
+    shade.backgroundColor = [[UIColor blackColor]
+        colorWithAlphaComponent:0.30];
+    shade.userInteractionEnabled = NO;
+    shade.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    [panel addSubview:shade];
+    // Header: 72pt small cover + title/artist + star (native
+    // singleColumnTrackHeader), star toggles the favorite panel.
+    UIImageView *cover = [[UIImageView alloc] init];
+    cover.tag = 8210;
+    cover.contentMode = UIViewContentModeScaleAspectFill;
+    cover.clipsToBounds = YES;
+    cover.layer.cornerRadius = 12;
+    cover.layer.cornerCurve = kCACornerCurveContinuous;
+    cover.backgroundColor = [[UIColor whiteColor]
+        colorWithAlphaComponent:0.12];
+    [panel addSubview:cover];
+    UILabel *title = [[UILabel alloc] init];
+    title.tag = 8211;
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont systemFontOfSize:20
+        weight:UIFontWeightSemibold];
+    title.numberOfLines = 1;
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
+    [panel addSubview:title];
+    UILabel *artist = [[UILabel alloc] init];
+    artist.tag = 8212;
+    artist.textColor = [[UIColor whiteColor]
+        colorWithAlphaComponent:0.62];
+    artist.font = [UIFont systemFontOfSize:17];
+    artist.numberOfLines = 1;
+    artist.lineBreakMode = NSLineBreakByTruncatingTail;
+    [panel addSubview:artist];
+    UIButton *star = [UIButton buttonWithType:UIButtonTypeSystem];
+    star.tag = 8213;
+    [star addTarget:self action:@selector(handleFavoriteTap)
+        forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:star];
+    UILabel *panelTitle = [[UILabel alloc] init];
+    panelTitle.tag = 8220;
+    panelTitle.textColor = [UIColor whiteColor];
+    panelTitle.font = [UIFont systemFontOfSize:20
+        weight:UIFontWeightBold];
+    [panel addSubview:panelTitle];
+    UILabel *panelSub = [[UILabel alloc] init];
+    panelSub.tag = 8221;
+    panelSub.textColor = [[UIColor whiteColor]
+        colorWithAlphaComponent:0.55];
+    panelSub.font = [UIFont systemFontOfSize:13
+        weight:UIFontWeightMedium];
+    [panel addSubview:panelSub];
+    UISegmentedControl *sort = [[UISegmentedControl alloc]
+        initWithItems:@[@"热门", @"最新"]];
+    sort.tag = 8222;
+    sort.selectedSegmentIndex = 0;
+    [sort addTarget:self action:@selector(handleCommentSort:)
+        forControlEvents:UIControlEventValueChanged];
+    [panel addSubview:sort];
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.tag = 8223;
+    UIImageSymbolConfiguration *closeCfg =
+        [UIImageSymbolConfiguration configurationWithPointSize:16
+            weight:UIImageSymbolWeightSemibold];
+    [close setImage:[[UIImage systemImageNamed:@"xmark"]
+        imageByApplyingSymbolConfiguration:closeCfg]
+        forState:UIControlStateNormal];
+    close.tintColor = [UIColor whiteColor];
+    close.backgroundColor = [[UIColor whiteColor]
+        colorWithAlphaComponent:0.08];
+    close.layer.cornerRadius = 18;
+    [close addTarget:self action:@selector(handlePanelCloseTap)
+        forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:close];
+    UITextField *search = [[UITextField alloc] init];
+    search.tag = 8224;
+    search.placeholder = @"搜索歌单";
+    search.textColor = [UIColor whiteColor];
+    search.tintColor = [UIColor whiteColor];
+    search.backgroundColor = [[UIColor blackColor]
+        colorWithAlphaComponent:0.18];
+    search.layer.cornerRadius = 22;
+    search.leftView = [[UIView alloc]
+        initWithFrame:CGRectMake(0, 0, 16, 1)];
+    search.leftViewMode = UITextFieldViewModeAlways;
+    search.returnKeyType = UIReturnKeySearch;
+    search.delegate = self;
+    [search addTarget:self action:@selector(handlePanelSearch:)
+        forControlEvents:UIControlEventEditingChanged];
+    [panel addSubview:search];
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.tag = 8230;
+    scroll.showsVerticalScrollIndicator = NO;
+    scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+    [panel addSubview:scroll];
+    // Utility row (native portraitUtilityBar right side):
+    // comments / queue / lyrics, selected = white glyph on
+    // white 0.16 rounded rect, unselected white 0.65.
+    NSArray<NSString *> *icons =
+        @[@"text.bubble", @"list.bullet", @"quote.bubble"];
+    SEL sels[3] = {@selector(handleCommentsTap),
+        @selector(handleQueueTap), @selector(handlePanelLyricsTap)};
+    for (NSUInteger i = 0; i < 3; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tag = 8240 + (NSInteger)i;
+        UIImageSymbolConfiguration *cfg =
+            [UIImageSymbolConfiguration configurationWithPointSize:20
+                weight:UIImageSymbolWeightMedium];
+        [b setImage:[[UIImage systemImageNamed:icons[i]]
+            imageByApplyingSymbolConfiguration:cfg]
+            forState:UIControlStateNormal];
+        b.layer.cornerRadius = 10;
+        [b addTarget:self action:sels[i]
+            forControlEvents:UIControlEventTouchUpInside];
+        [panel addSubview:b];
+    }
+    [root addSubview:panel];
+    self.panelView = panel;
+    return panel;
+}
+
+- (void)layoutPanel {
+    if (!self.panelView || !self.panelMode) return;
+    UIView *root = self.playerVC.view;
+    UIView *panel = self.panelView;
+    CGFloat width = root.bounds.size.width;
+    CGFloat height = root.bounds.size.height;
+    if (width <= 0) return;
+    // Track changed under an open panel: native follows the new
+    // track (playlistTrack / comments store recreated).
+    NSInteger trackID = [self currentTrackID];
+    if (trackID != 0 && trackID != self.panelTrackID) {
+        self.panelTrackID = trackID;
+        [self buildPanelContent];
+    }
+    panel.frame = root.bounds;
+    [panel viewWithTag:8201].frame = panel.bounds;
+    [panel viewWithTag:8202].frame = panel.bounds;
+    CGFloat safeTop = root.safeAreaInsets.top;
+    CGFloat safeBottom = root.window
+        ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
+    CGFloat inset = 24;
+    CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) -
+        width * 0.15;
+    CGFloat headerY = safeTop + 34;
+    UIImageView *cover = [panel viewWithTag:8210];
+    cover.frame = CGRectMake(inset, headerY, 72, 72);
+    UIImage *coverImage =
+        ((UIImageView *)[root viewWithTag:8010]).image;
+    if (coverImage && cover.image != coverImage)
+        cover.image = coverImage;
+    [panel viewWithTag:8211].frame = CGRectMake(
+        inset + 84, headerY + 12, width - inset * 2 - 84 - 50, 26);
+    ((UILabel *)[panel viewWithTag:8211]).text = self.songTitle;
+    [panel viewWithTag:8212].frame = CGRectMake(
+        inset + 84, headerY + 40, width - inset * 2 - 84 - 50, 22);
+    ((UILabel *)[panel viewWithTag:8212]).text = self.songArtist;
+    UIButton *star = [panel viewWithTag:8213];
+    star.frame = CGRectMake(width - inset - 44, headerY + 14, 44, 44);
+    BOOL liked = self.panelMode == 1 || self.likedOptimistic;
+    UIImageSymbolConfiguration *starCfg =
+        [UIImageSymbolConfiguration configurationWithPointSize:22
+            weight:UIImageSymbolWeightRegular];
+    [star setImage:[[UIImage systemImageNamed:
+        liked ? @"star.fill" : @"star"]
+        imageByApplyingSymbolConfiguration:starCfg]
+        forState:UIControlStateNormal];
+    star.tintColor = [UIColor whiteColor];
+    star.backgroundColor = self.panelMode == 1
+        ? [[UIColor whiteColor] colorWithAlphaComponent:0.16]
+        : [UIColor clearColor];
+    star.layer.cornerRadius = 10;
+    CGFloat titleY = headerY + 72 + 18;
+    UILabel *panelTitle = [panel viewWithTag:8220];
+    panelTitle.frame = CGRectMake(inset, titleY, 180, 28);
+    panelTitle.text = self.panelMode == 1 ? @"收藏到歌单"
+        : self.panelMode == 2 ? @"歌曲评论" : @"待播清单";
+    UILabel *panelSub = [panel viewWithTag:8221];
+    panelSub.frame = CGRectMake(inset, titleY + 28, 180, 18);
+    panelSub.hidden = self.panelMode != 3;
+    UISegmentedControl *sort = [panel viewWithTag:8222];
+    sort.frame = CGRectMake(width - inset - 164, titleY, 164, 32);
+    sort.hidden = self.panelMode != 2;
+    sort.selectedSegmentIndex = self.commentsLatest ? 1 : 0;
+    UIButton *close = [panel viewWithTag:8223];
+    close.frame = CGRectMake(width - inset - 36, titleY - 2, 36, 36);
+    close.hidden = self.panelMode != 1;
+    UITextField *search = [panel viewWithTag:8224];
+    CGFloat scrollTop = titleY + 44;
+    search.hidden = self.panelMode != 1;
+    if (self.panelMode == 1) {
+        search.frame = CGRectMake(inset, scrollTop,
+                                  width - inset * 2, 44);
+        scrollTop += 56;
+    }
+    if (self.panelMode == 3) scrollTop = titleY + 52;
+    CGFloat utilityY = barTop - 56;
+    UIScrollView *scroll = [panel viewWithTag:8230];
+    scroll.frame = CGRectMake(0, scrollTop, width,
+                              MAX(0, utilityY - scrollTop - 8));
+    for (NSUInteger i = 0; i < 3; i++) {
+        UIButton *b = [panel viewWithTag:8240 + (NSInteger)i];
+        b.frame = CGRectMake(width - inset - 44 * 3 - 8 * 2 +
+                             (44 + 8) * i, utilityY, 44, 44);
+        BOOL selected = (i == 0 && self.panelMode == 2) ||
+                        (i == 1 && self.panelMode == 3);
+        b.tintColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:selected ? 1 : 0.65];
+        b.backgroundColor = selected
+            ? [[UIColor whiteColor] colorWithAlphaComponent:0.16]
+            : [UIColor clearColor];
+    }
+    [root bringSubviewToFront:panel];
+    UIView *searchButton = [root viewWithTag:8095];
+    searchButton.hidden = YES;
+}
+
+- (void)panelLoadImage:(NSString *)url into:(UIImageView *)view {
+    if (!url.length) return;
+    NSString *key = url;
+    objc_setAssociatedObject(view, "yzImgURL", key,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIImage *cached = self.coverCache[key];
+    if (cached) { view.image = cached; return; }
+    __weak UIImageView *weakView = view;
+    [[[NSURLSession sharedSession]
+        dataTaskWithURL:[NSURL URLWithString:url]
+        completionHandler:^(NSData *data, NSURLResponse *resp,
+                            NSError *err) {
+        if (!data) return;
+        UIImage *image = [UIImage imageWithData:data];
+        if (!image) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.coverCache)
+                self.coverCache = [NSMutableDictionary dictionary];
+            self.coverCache[key] = image;
+            UIImageView *v = weakView;
+            if (v && [objc_getAssociatedObject(v, "yzImgURL")
+                          isEqual:key])
+                v.image = image;
+        });
+    }] resume];
+}
+
+- (UILabel *)panelLabel:(NSString *)text size:(CGFloat)size
+                 weight:(UIFontWeight)weight alpha:(CGFloat)alpha {
+    UILabel *label = [[UILabel alloc] init];
+    label.text = text;
+    label.font = [UIFont systemFontOfSize:size weight:weight];
+    label.textColor = [[UIColor whiteColor]
+        colorWithAlphaComponent:alpha];
+    label.numberOfLines = 1;
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    return label;
+}
+
+- (void)buildPanelContent {
+    UIView *panel = [self ensurePanel];
+    UIScrollView *scroll = [panel viewWithTag:8230];
+    for (UIView *sub in [scroll.subviews copy])
+        [sub removeFromSuperview];
+    scroll.contentOffset = CGPointZero;
+    if (self.panelMode == 1) [self buildFavoritePanel:scroll];
+    else if (self.panelMode == 2) [self buildCommentsPanel:scroll];
+    else if (self.panelMode == 3) [self buildQueuePanel:scroll];
+    [self layoutPanel];
+}
+
+- (void)buildFavoritePanel:(UIScrollView *)scroll {
     id account = YZAccountStore();
     NSInteger trackID = [self currentTrackID];
-    UIViewController *sheet = [self sheetWithTitle:@"收藏"];
-    UIScrollView *scroll = [self scrollInSheet:sheet];
-    CGFloat width = scroll.bounds.size.width;
-    CGFloat y = 8;
+    CGFloat width = self.playerVC.view.bounds.size.width;
+    CGFloat inset = 24;
+    CGFloat y = 4;
+    NSString *query = self.panelQuery ?: @"";
     BOOL liked = account && [YZBridge isLiked:account trackID:trackID];
-    UIButton *likedRow = [UIButton buttonWithType:UIButtonTypeSystem];
-    likedRow.frame = CGRectMake(0, y, width, 52);
-    likedRow.contentHorizontalAlignment =
-        UIControlContentHorizontalAlignmentLeft;
-    [likedRow setTitle:liked ? @"   ♥ 我喜欢的音乐（已收藏）"
-                             : @"   ♥ 我喜欢的音乐"
-        forState:UIControlStateNormal];
-    [likedRow setTitleColor:[UIColor labelColor]
-        forState:UIControlStateNormal];
-    [likedRow addTarget:self action:@selector(handleLikedRowTap)
-        forControlEvents:UIControlEventTouchUpInside];
-    [scroll addSubview:likedRow];
-    y += 52;
+    if (!query.length ||
+        [@"我喜欢的音乐" containsString:query]) {
+        UIButton *row = [self panelRowY:y width:width
+            name:@"我喜欢的音乐"
+            detail:liked ? @"红心歌曲 · 已包含这首歌" : @"红心歌曲"
+            pic:nil heart:YES checked:liked];
+        [row addTarget:self action:@selector(handleLikedRowTap)
+            forControlEvents:UIControlEventTouchUpInside];
+        [scroll addSubview:row];
+        y += 64;
+    }
     NSArray<NSDictionary *> *playlists =
         account ? [YZBridge playlistRows:account] : @[];
-    YZLog(@"favorite tap track=%ld account=%@ liked=%d playlists=%lu "
-          @"toggleLikeSym=%p playlistTracksSym=%p",
-          (long)trackID, account ? @"ok" : @"NIL", liked,
-          (unsigned long)playlists.count,
-          (void *)gToggleLikeSym, (void *)gPlaylistTracksSym);
+    YZLog(@"favorite panel track=%ld liked=%d playlists=%lu",
+          (long)trackID, liked, (unsigned long)playlists.count);
     for (NSDictionary *playlist in playlists) {
-        UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
-        row.frame = CGRectMake(0, y, width, 52);
-        row.contentHorizontalAlignment =
-            UIControlContentHorizontalAlignmentLeft;
-        row.titleLabel.numberOfLines = 1;
-        row.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        [row setTitle:[NSString stringWithFormat:@"   %@（%@ 首）",
-            playlist[@"name"] ?: @"", playlist[@"count"] ?: @0]
-            forState:UIControlStateNormal];
-        [row setTitleColor:[UIColor labelColor]
-            forState:UIControlStateNormal];
+        NSString *name = playlist[@"name"] ?: @"";
+        if (query.length &&
+            [name rangeOfString:query
+                options:NSCaseInsensitiveSearch].location == NSNotFound)
+            continue;
+        UIButton *row = [self panelRowY:y width:width name:name
+            detail:[NSString stringWithFormat:@"%@ 首",
+                playlist[@"count"] ?: @0]
+            pic:playlist[@"pic"] heart:NO checked:NO];
         objc_setAssociatedObject(row, "yzPlaylistID", playlist[@"id"],
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [row addTarget:self action:@selector(handlePlaylistRowTap:)
             forControlEvents:UIControlEventTouchUpInside];
         [scroll addSubview:row];
-        y += 52;
+        y += 64;
+    }
+    if (y == 4) {
+        UILabel *empty = [self panelLabel:@"还没有创建歌单"
+            size:15 weight:UIFontWeightRegular alpha:0.6];
+        empty.frame = CGRectMake(inset, 40, width - inset * 2, 24);
+        empty.textAlignment = NSTextAlignmentCenter;
+        [scroll addSubview:empty];
+        y = 100;
     }
     scroll.contentSize = CGSizeMake(width, y + 20);
-    [self.playerVC presentViewController:sheet animated:YES completion:nil];
+}
+
+- (UIButton *)panelRowY:(CGFloat)y width:(CGFloat)width
+                   name:(NSString *)name detail:(NSString *)detail
+                    pic:(NSString *)pic heart:(BOOL)heart
+                checked:(BOOL)checked {
+    CGFloat inset = 24;
+    UIButton *row = [UIButton buttonWithType:UIButtonTypeCustom];
+    row.frame = CGRectMake(0, y, width, 64);
+    UIImageView *art = [[UIImageView alloc]
+        initWithFrame:CGRectMake(inset, 8, 48, 48)];
+    art.contentMode = UIViewContentModeScaleAspectFill;
+    art.clipsToBounds = YES;
+    art.layer.cornerRadius = 9;
+    art.layer.cornerCurve = kCACornerCurveContinuous;
+    art.backgroundColor = heart
+        ? [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1]
+        : [[UIColor whiteColor] colorWithAlphaComponent:0.12];
+    art.userInteractionEnabled = NO;
+    if (heart) {
+        UIImageView *icon = [[UIImageView alloc]
+            initWithFrame:art.bounds];
+        UIImageSymbolConfiguration *cfg =
+            [UIImageSymbolConfiguration configurationWithPointSize:22
+                weight:UIFontWeightRegular];
+        icon.image = [[UIImage systemImageNamed:@"heart.fill"]
+            imageByApplyingSymbolConfiguration:cfg];
+        icon.tintColor = [UIColor whiteColor];
+        icon.contentMode = UIViewContentModeCenter;
+        [art addSubview:icon];
+    } else {
+        [self panelLoadImage:pic into:art];
+    }
+    [row addSubview:art];
+    UILabel *nameLabel = [self panelLabel:name size:16
+        weight:UIFontWeightSemibold alpha:1];
+    nameLabel.frame = CGRectMake(inset + 62, 12,
+                                 width - inset * 2 - 62 - 50, 22);
+    [row addSubview:nameLabel];
+    UILabel *detailLabel = [self panelLabel:detail size:13
+        weight:UIFontWeightRegular alpha:0.6];
+    detailLabel.frame = CGRectMake(inset + 62, 36,
+                                   width - inset * 2 - 62 - 50, 18);
+    [row addSubview:detailLabel];
+    if (checked) {
+        UIImageView *check = [[UIImageView alloc] initWithFrame:
+            CGRectMake(width - inset - 44, 10, 44, 44)];
+        UIImageSymbolConfiguration *cfg =
+            [UIImageSymbolConfiguration configurationWithPointSize:25
+                weight:UIFontWeightRegular];
+        check.image = [[UIImage systemImageNamed:
+            @"checkmark.circle.fill"]
+            imageByApplyingSymbolConfiguration:cfg];
+        check.tintColor = [UIColor colorWithRed:0.925 green:0.286
+                                           blue:0.286 alpha:1];
+        check.contentMode = UIViewContentModeCenter;
+        [row addSubview:check];
+    }
+    UIView *sep = [[UIView alloc] initWithFrame:
+        CGRectMake(inset, 63.5, width - inset * 2, 0.5)];
+    sep.backgroundColor = [[UIColor whiteColor]
+        colorWithAlphaComponent:0.08];
+    sep.userInteractionEnabled = NO;
+    [row addSubview:sep];
+    return row;
+}
+
+- (void)handlePanelSearch:(UITextField *)field {
+    self.panelQuery = field.text ?: @"";
+    if (self.panelMode == 1) {
+        UIScrollView *scroll = [self.panelView viewWithTag:8230];
+        for (UIView *sub in [scroll.subviews copy])
+            [sub removeFromSuperview];
+        [self buildFavoritePanel:scroll];
+    }
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    return YES;
 }
 
 - (void)handleLikedRowTap {
     YZResolveNative();
     id account = YZAccountStore();
     NSInteger trackID = [self currentTrackID];
-    YZLog(@"liked row tap track=%ld account=%@ sym=%p",
-          (long)trackID, account ? @"ok" : @"NIL",
+    YZLog(@"liked row tap track=%ld sym=%p", (long)trackID,
           (void *)gToggleLikeSym);
-    [self.playerVC dismissViewControllerAnimated:YES completion:^{
-        if (account && trackID != 0 && gToggleLikeSym) {
-            self.likedTrackID = trackID;
-            self.likedOptimistic = !self.likedOptimistic;
-            [YZBridge toggleLike:account trackID:trackID
-                       fnPointer:(NSUInteger)gToggleLikeSym];
-            [self refreshFavoriteButton];
-            // Re-read host state after the async toggle lands; if
-            // the host did not change, the log shows the chain broke
-            // inside toggleLike, not in our presentation.
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(1.5 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                BOOL nowLiked = [YZBridge isLiked:account
-                    trackID:trackID];
-                YZLog(@"toggleLike recheck track=%ld liked=%d",
-                      (long)trackID, nowLiked);
-                self.likedOptimistic = nowLiked;
-                [self refreshFavoriteButton];
-            });
-        }
-    }];
+    if (!account || trackID == 0 || !gToggleLikeSym) return;
+    self.likedTrackID = trackID;
+    self.likedOptimistic = !self.likedOptimistic;
+    [YZBridge toggleLike:account trackID:trackID
+               fnPointer:(NSUInteger)gToggleLikeSym];
+    [self refreshFavoriteButton];
+    [self togglePanel:0];   // native closes on toggle
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        BOOL nowLiked = [YZBridge isLiked:account trackID:trackID];
+        YZLog(@"toggleLike recheck track=%ld liked=%d",
+              (long)trackID, nowLiked);
+        self.likedOptimistic = nowLiked;
+        [self refreshFavoriteButton];
+    });
 }
 
 - (void)handlePlaylistRowTap:(UIButton *)row {
@@ -5947,168 +6360,184 @@ static NSUInteger YZMusicLibraryContext(void) {
     NSInteger trackID = [self currentTrackID];
     NSInteger playlistID =
         [objc_getAssociatedObject(row, "yzPlaylistID") integerValue];
-    YZLog(@"playlist row tap track=%ld playlist=%ld sym=%p ctx=%lx",
+    YZLog(@"playlist row tap track=%ld playlist=%ld sym=%p",
           (long)trackID, (long)playlistID,
-          (void *)gPlaylistTracksSym,
-          (unsigned long)YZMusicLibraryContext());
-    [self.playerVC dismissViewControllerAnimated:YES completion:^{
-        if (gPlaylistTracksSym) {
-            [YZBridge addToPlaylistWithTrackID:trackID
-                playlistID:playlistID
-                fnPointer:(NSUInteger)gPlaylistTracksSym
-                context:YZMusicLibraryContext()
-                completion:^(BOOL ok, NSString *error) {
-                    YZLog(@"addToPlaylist ok=%d error=%@", ok, error);
-                }];
-        }
-    }];
-}
-
-- (UIViewController *)sheetWithTitle:(NSString *)title {
-    UIViewController *vc = [[UIViewController alloc] init];
-    vc.view.backgroundColor = [UIColor systemBackgroundColor];
-    vc.title = title;
-    UINavigationController *nav =
-        [[UINavigationController alloc] initWithRootViewController:vc];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    if (@available(iOS 15.0, *)) {
-        nav.sheetPresentationController.detents = @[
-            [UISheetPresentationControllerDetent mediumDetent],
-            [UISheetPresentationControllerDetent largeDetent]];
-        nav.sheetPresentationController.prefersGrabberVisible = YES;
+          (void *)gPlaylistTracksSym);
+    if (gPlaylistTracksSym) {
+        [YZBridge addToPlaylistWithTrackID:trackID
+            playlistID:playlistID
+            fnPointer:(NSUInteger)gPlaylistTracksSym
+            context:YZMusicLibraryContext()
+            completion:^(BOOL ok, NSString *error) {
+                YZLog(@"addToPlaylist ok=%d error=%@", ok, error);
+            }];
     }
-    vc.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-        target:self action:@selector(dismissSheet:)];
-    return nav;
+    [self togglePanel:0];   // native closes on save
 }
 
-- (void)dismissSheet:(id)sender {
-    [self.playerVC dismissViewControllerAnimated:YES completion:nil];
+- (void)handleCommentSort:(UISegmentedControl *)sort {
+    self.commentsLatest = sort.selectedSegmentIndex == 1;
+    if (self.panelMode == 2) [self buildPanelContent];
 }
 
-- (UIScrollView *)scrollInSheet:(UIViewController *)nav {
-    UIViewController *vc =
-        ((UINavigationController *)nav).topViewController;
-    UIScrollView *scroll = [[UIScrollView alloc]
-        initWithFrame:vc.view.bounds];
-    scroll.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [vc.view addSubview:scroll];
-    return scroll;
-}
-
-- (void)handleCommentsTap {
-    YZResolveNative();
+- (void)buildCommentsPanel:(UIScrollView *)scroll {
     NSInteger trackID = [self currentTrackID];
-    UIViewController *sheet = [self sheetWithTitle:@"评论"];
-    UIScrollView *scroll = [self scrollInSheet:sheet];
-    UILabel *loading = [[UILabel alloc] initWithFrame:
-        CGRectMake(20, 20, 300, 24)];
-    loading.text = @"加载中…";
-    loading.textColor = [UIColor secondaryLabelColor];
+    CGFloat width = self.playerVC.view.bounds.size.width;
+    CGFloat inset = 24;
+    UILabel *loading = [self panelLabel:@"加载中…" size:15
+        weight:UIFontWeightRegular alpha:0.6];
+    loading.frame = CGRectMake(inset, 40, width - inset * 2, 24);
+    loading.textAlignment = NSTextAlignmentCenter;
     [scroll addSubview:loading];
-    [self.playerVC presentViewController:sheet animated:YES completion:nil];
-    YZLog(@"comments tap track=%ld sym=%p ctx=%lx",
-          (long)trackID, (void *)gSongCommentsSym,
-          (unsigned long)YZMusicLibraryContext());
+    scroll.contentSize = CGSizeMake(width, 120);
+    YZLog(@"comments panel track=%ld latest=%d sym=%p",
+          (long)trackID, self.commentsLatest,
+          (void *)gSongCommentsSym);
     if (trackID == 0 || !gSongCommentsSym) {
-        loading.text = [NSString stringWithFormat:
-            @"评论不可用（track=%ld 符号%@）", (long)trackID,
-            gSongCommentsSym ? @"已解析" : @"未解析"];
+        loading.text = @"评论不可用";
         return;
     }
     __weak UIScrollView *weakScroll = scroll;
+    NSInteger panelTrack = trackID;
     [YZBridge loadCommentsWithTrackID:trackID
+        latest:self.commentsLatest
         fnPointer:(NSUInteger)gSongCommentsSym
         context:YZMusicLibraryContext()
         completion:^(NSArray<NSDictionary *> *rows, NSString *error) {
         YZLog(@"comments loaded rows=%lu error=%@",
               (unsigned long)rows.count, error);
+        if (self.panelMode != 2 ||
+            self.panelTrackID != panelTrack) return;
         UIScrollView *scroll = weakScroll;
         if (!scroll) return;
-        for (UIView *sub in [scroll.subviews copy]) {
+        for (UIView *sub in [scroll.subviews copy])
             [sub removeFromSuperview];
-        }
-        CGFloat width = scroll.bounds.size.width;
-        CGFloat y = 16;
+        CGFloat y = 12;
         if (rows.count == 0) {
-            UILabel *empty = [[UILabel alloc] initWithFrame:
-                CGRectMake(20, y, width - 40, 48)];
+            UILabel *empty = [self panelLabel:
+                error ? [NSString stringWithFormat:
+                    @"评论加载失败：%@", error]
+                      : @"还没有评论，来说说你的感受吧"
+                size:15 weight:UIFontWeightRegular alpha:0.6];
+            empty.frame = CGRectMake(inset, 40,
+                                     width - inset * 2, 48);
             empty.numberOfLines = 0;
-            empty.text = error
-                ? [NSString stringWithFormat:@"评论加载失败：%@", error]
-                : @"暂无评论";
-            empty.textColor = [UIColor secondaryLabelColor];
+            empty.textAlignment = NSTextAlignmentCenter;
             [scroll addSubview:empty];
-            y += 40;
+            y = 110;
         }
+        NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+        fmt.dateStyle = NSDateFormatterMediumStyle;
+        fmt.timeStyle = NSDateFormatterNoStyle;
         for (NSDictionary *row in rows) {
-            UILabel *name = [[UILabel alloc] initWithFrame:
-                CGRectMake(20, y, width - 40, 20)];
-            name.text = [NSString stringWithFormat:@"%@  ♥ %@",
-                row[@"name"] ?: @"", row[@"likes"] ?: @0];
-            name.font = [UIFont systemFontOfSize:13
-                weight:UIFontWeightSemibold];
-            name.textColor = [UIColor secondaryLabelColor];
+            UIImageView *avatar = [[UIImageView alloc]
+                initWithFrame:CGRectMake(inset, y, 34, 34)];
+            avatar.contentMode = UIViewContentModeScaleAspectFill;
+            avatar.clipsToBounds = YES;
+            avatar.layer.cornerRadius = 17;
+            avatar.backgroundColor = [[UIColor whiteColor]
+                colorWithAlphaComponent:0.12];
+            [self panelLoadImage:row[@"avatar"] into:avatar];
+            [scroll addSubview:avatar];
+            UILabel *name = [self panelLabel:row[@"name"] ?: @""
+                size:13 weight:UIFontWeightSemibold alpha:0.7];
+            name.frame = CGRectMake(inset + 46, y,
+                                    width - inset * 2 - 46 - 70, 18);
             [scroll addSubview:name];
-            y += 22;
+            double time = [row[@"time"] doubleValue];
+            UILabel *date = [self panelLabel:time > 0
+                ? [fmt stringFromDate:
+                    [NSDate dateWithTimeIntervalSince1970:time / 1000]]
+                : @"" size:11 weight:UIFontWeightRegular alpha:0.4];
+            date.frame = CGRectMake(inset + 46, y + 18,
+                                    width - inset * 2 - 46 - 70, 15);
+            [scroll addSubview:date];
+            UILabel *likes = [self panelLabel:
+                [NSString stringWithFormat:@"%@ %@",
+                    row[@"likes"] ?: @0,
+                    [row[@"liked"] boolValue] ? @"👍" : @"♡"]
+                size:12 weight:UIFontWeightRegular
+                alpha:[row[@"liked"] boolValue] ? 1 : 0.5];
+            likes.frame = CGRectMake(width - inset - 70, y, 70, 20);
+            likes.textAlignment = NSTextAlignmentRight;
+            [scroll addSubview:likes];
+            y += 40;
             UILabel *content = [[UILabel alloc] init];
             content.text = row[@"content"] ?: @"";
             content.font = [UIFont systemFontOfSize:15];
+            content.textColor = [[UIColor whiteColor]
+                colorWithAlphaComponent:0.9];
             content.numberOfLines = 0;
             CGSize size = [content sizeThatFits:
-                CGSizeMake(width - 40, CGFLOAT_MAX)];
-            content.frame = CGRectMake(20, y, width - 40, size.height);
+                CGSizeMake(width - inset * 2 - 46, CGFLOAT_MAX)];
+            content.frame = CGRectMake(inset + 46, y,
+                width - inset * 2 - 46, size.height);
             [scroll addSubview:content];
-            y += size.height + 18;
+            y += size.height + 8;
+            for (NSString *reply in row[@"replies"] ?: @[]) {
+                UILabel *replyLabel = [[UILabel alloc] init];
+                replyLabel.text = reply;
+                replyLabel.font = [UIFont systemFontOfSize:13];
+                replyLabel.textColor = [[UIColor whiteColor]
+                    colorWithAlphaComponent:0.55];
+                replyLabel.numberOfLines = 0;
+                CGSize rsize = [replyLabel sizeThatFits:
+                    CGSizeMake(width - inset * 2 - 46 - 24,
+                               CGFLOAT_MAX)];
+                replyLabel.frame = CGRectMake(inset + 46 + 12, y + 8,
+                    width - inset * 2 - 46 - 24, rsize.height);
+                UIView *replyBg = [[UIView alloc] initWithFrame:
+                    CGRectMake(inset + 46, y,
+                        width - inset * 2 - 46, rsize.height + 16)];
+                replyBg.backgroundColor = [[UIColor whiteColor]
+                    colorWithAlphaComponent:0.06];
+                replyBg.layer.cornerRadius = 8;
+                [scroll addSubview:replyBg];
+                [scroll addSubview:replyLabel];
+                y += rsize.height + 24;
+            }
+            y += 16;
         }
         scroll.contentSize = CGSizeMake(width, y + 20);
     }];
 }
 
-- (void)handleQueueTap {
-    YZResolveNative();
+- (void)buildQueuePanel:(UIScrollView *)scroll {
     id svc = YZPlayerService();
     NSArray<NSDictionary *> *rows =
         svc ? [YZBridge upcomingRows:svc] : @[];
-    YZLog(@"queue tap svc=%@ rows=%lu jumpSym=%p currentTrack=%ld",
-          svc ? @"ok" : @"NIL", (unsigned long)rows.count,
-          (void *)gJumpUpcoming, (long)[self currentTrackID]);
-    UIViewController *sheet = [self sheetWithTitle:@"播放列表"];
-    UIScrollView *scroll = [self scrollInSheet:sheet];
-    CGFloat width = scroll.bounds.size.width;
-    CGFloat y = 8;
+    CGFloat width = self.playerVC.view.bounds.size.width;
+    CGFloat inset = 24;
+    UILabel *sub = [self.panelView viewWithTag:8221];
+    sub.text = [NSString stringWithFormat:@"%lu 首歌曲",
+        (unsigned long)rows.count];
+    YZLog(@"queue panel rows=%lu jumpSym=%p",
+          (unsigned long)rows.count, (void *)gJumpUpcoming);
+    CGFloat y = 4;
     if (rows.count == 0) {
-        UILabel *empty = [[UILabel alloc] initWithFrame:
-            CGRectMake(20, 20, width - 40, 24)];
-        empty.text = @"队列为空";
-        empty.textColor = [UIColor secondaryLabelColor];
+        UILabel *empty = [self panelLabel:
+            [self currentTrackID] == 0
+                ? @"播放队列是空的" : @"没有待播歌曲"
+            size:15 weight:UIFontWeightRegular alpha:0.55];
+        empty.frame = CGRectMake(inset, 40, width - inset * 2, 24);
+        empty.textAlignment = NSTextAlignmentCenter;
         [scroll addSubview:empty];
-        y += 48;
+        y = 100;
     }
     for (NSUInteger i = 0; i < rows.count; i++) {
-        UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
-        row.frame = CGRectMake(0, y, width, 52);
+        UIButton *row = [self panelRowY:y width:width
+            name:rows[i][@"name"] ?: @""
+            detail:rows[i][@"artist"] ?: @""
+            pic:rows[i][@"pic"] heart:NO checked:NO];
         row.tag = 9000 + (NSInteger)i;
-        row.contentHorizontalAlignment =
-            UIControlContentHorizontalAlignmentLeft;
-        row.titleLabel.numberOfLines = 1;
-        row.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        [row setTitle:[NSString stringWithFormat:@"   %@ — %@",
-            rows[i][@"name"] ?: @"", rows[i][@"artist"] ?: @""]
-            forState:UIControlStateNormal];
-        [row setTitleColor:[UIColor labelColor]
-            forState:UIControlStateNormal];
         objc_setAssociatedObject(row, "yzTrackID", rows[i][@"id"],
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [row addTarget:self action:@selector(handleQueueRowTap:)
             forControlEvents:UIControlEventTouchUpInside];
         [scroll addSubview:row];
-        y += 52;
+        y += 64;
     }
     scroll.contentSize = CGSizeMake(width, y + 20);
-    [self.playerVC presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)handleQueueRowTap:(UIButton *)row {
@@ -6117,17 +6546,16 @@ static NSUInteger YZMusicLibraryContext(void) {
     NSInteger index = row.tag - 9000;
     NSInteger trackID =
         [objc_getAssociatedObject(row, "yzTrackID") integerValue];
-    YZLog(@"queue row tap index=%ld track=%ld sym=%p inText=%d",
-          (long)index, (long)trackID, (void *)gJumpUpcoming,
-          gJumpUpcoming ? YZInTextSegment(gJumpUpcoming) : NO);
-    [self.playerVC dismissViewControllerAnimated:YES completion:^{
-        if (svc && gJumpUpcoming && YZInTextSegment(gJumpUpcoming)) {
-            YZSwiftTwoInts(gJumpUpcoming, svc, index, trackID);
-            YZLog(@"jumpToUpcoming called index=%ld track=%ld",
-                  (long)index, (long)trackID);
-        }
-    }];
+    YZLog(@"queue row tap index=%ld track=%ld sym=%p",
+          (long)index, (long)trackID, (void *)gJumpUpcoming);
+    [self togglePanel:0];
+    if (svc && gJumpUpcoming && YZInTextSegment(gJumpUpcoming)) {
+        YZSwiftTwoInts(gJumpUpcoming, svc, index, trackID);
+        YZLog(@"jumpToUpcoming called index=%ld track=%ld",
+              (long)index, (long)trackID);
+    }
 }
+
 
 
 /// Full-screen lyrics, QQ-simple scale (user: 36pt was too big):
