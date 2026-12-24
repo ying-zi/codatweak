@@ -138,6 +138,27 @@ private typealias PlaylistTracksFn = @convention(swift)
 private typealias SongCommentsFn = @convention(swift)
     (Int, YZSongCommentSort, Int, Double, Int) async throws -> YZSongCommentsPage
 
+// Native SongCommentsStore(track:) does not read comments by the
+// track's own ID alone: SongCommentSources finds the same song on
+// a comment-capable platform (AggregateSearch.request) and reads
+// there. A plugin track (negative hashed ID) whose platform has
+// no comments capability throws unsupported on the direct call.
+// Mirror that locator for NetEase: search title+artist, take the
+// first hit. SearchPage is read raw (first song id/name only);
+// the page value is intentionally leaked rather than destroyed
+// with a guessed Track layout, which would corrupt the heap.
+struct YZMusicProvider { let rawValue: String }
+enum YZSearchKind: Int { case songs = 1, albums = 10, artists = 100, playlists = 1000 }
+struct YZSearchPageRaw {
+    var w0: UnsafeRawPointer?; var w1: UInt64; var w2: UInt64; var w3: UInt64
+    var w4: UInt64; var w5: UInt64; var w6: UInt64; var w7: UInt64
+    var w8: UInt64; var w9: UInt64; var w10: UInt64; var w11: UInt64
+    var w12: UInt64; var w13: UInt64; var w14: UInt64; var w15: UInt64
+}
+private typealias AggregateRequestFn = @convention(swift)
+    (YZMusicProvider, String, YZSearchKind, Int, Int) async throws -> YZSearchPageRaw
+private struct YZStringWords { var a: UInt64; var b: UInt64 }
+
 // AccountStore.toggleLike(trackID:) async — NOT imported by mangled
 // name: a silgen import creates a flat-namespace bind (incl. the Tu
 // thunk) that dyld must resolve at load time and fails the whole
@@ -262,7 +283,8 @@ private struct YZThickClosure {
         let index = intValue(childValue(service, "currentIndex")) ?? -1
         var rows = inserted
         if index + 1 < queue.count {
-            rows += Array(queue[(index + 1)...])
+            // Native upcomingTracks caps the queue tail at 200.
+            rows += Array(queue[(index + 1)...].prefix(200))
         }
         return rows
     }
@@ -341,7 +363,17 @@ private struct YZThickClosure {
             let fields = mirrorChildren(element.value)
             guard let id = fields["id"] as? Int,
                   let name = fields["name"] as? String else { return nil }
-            return ["id": id, "name": name,
+            // Native AddToPlaylistContent lists created playlists
+            // only; the liked list (specialType 5) is the heart
+            // row above, subscribed lists are not save targets.
+            if (fields["specialType"] as? Int) == 5 { return nil }
+            if (fields["subscribed"] as? Bool) == true { return nil }
+            var pic = ""
+            if let cover = fields["coverURL"] {
+                pic = deepFind(cover) { $0.subjectType == String.self }
+                    as? String ?? ""
+            }
+            return ["id": id, "name": name, "pic": pic,
                     "count": fields["trackCount"] as? Int ?? 0]
         }
     }
@@ -389,8 +421,11 @@ private struct YZThickClosure {
                 let page = try await fn(trackID, latest ? .latest : .hot, 0, 0, 30)
                 let source = latest ? page.comments
                     : page.hotComments + page.comments
-                let rows = source.map { c in
-                    ["name": c.user.nickname,
+                var seen = Set<Int>()
+                let unique = source.filter { seen.insert($0.commentId).inserted }
+                let rows = unique.map { c in
+                    ["id": c.commentId,
+                     "name": c.user.nickname,
                      "avatar": c.user.avatarUrl ?? "",
                      "content": c.content,
                      "time": c.time,
@@ -404,6 +439,41 @@ private struct YZThickClosure {
                 completion(rows, nil)
             } catch {
                 completion([], String(describing: error))
+            }
+        }
+    }
+
+    /// First NetEase hit for keyword via host AggregateSearch.request
+    /// (the locator native SongCommentSources uses). Returns
+    /// [id, name] or empty dict.
+    @objc static func searchFirstTrack(keyword: String,
+                                       fnPointer: UInt,
+                                       context: UInt,
+                                       completion: @escaping ([String: Any]) -> Void) {
+        guard fnPointer != 0, !keyword.isEmpty else {
+            completion([:]); return
+        }
+        let thick = YZThickClosure(
+            fn: fnPointer,
+            context: UnsafeRawPointer(bitPattern: context))
+        let fn = unsafeBitCast(thick, to: AggregateRequestFn.self)
+        Task { @MainActor in
+            do {
+                let page = try await fn(YZMusicProvider(rawValue: "netease"),
+                                        keyword, .songs, 20, 0)
+                guard let buffer = page.w0 else { completion([:]); return }
+                // Swift array buffer: heap header 16, count, capacity,
+                // then elements. Track starts id:Int, name:String.
+                let count = buffer.load(fromByteOffset: 16, as: Int.self)
+                guard count > 0 else { completion([:]); return }
+                let first = buffer.advanced(by: 32)
+                let id = first.load(as: Int.self)
+                let words = first.load(fromByteOffset: 8,
+                                       as: YZStringWords.self)
+                let name = unsafeBitCast(words, to: String.self)
+                completion(["id": id, "name": name])
+            } catch {
+                completion(["error": String(describing: error)])
             }
         }
     }
