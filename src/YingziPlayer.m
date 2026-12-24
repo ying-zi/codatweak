@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.24";
+static NSString *const kVersion = @"YingziPlayer v1.5.25";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1010,6 +1010,15 @@ static NSUInteger YZMusicLibraryContext(void) {
 // a deliberate close afterwards is never fought.
 @property (nonatomic, assign) NSTimeInterval landscapeNativeOpenUntil;
 @property (nonatomic, assign) NSTimeInterval portraitRestoreUntil;
+// Full-window snapshot cover masking shake-rotation hand-off:
+// portrait->landscape the native player slides up over the tab
+// page, landscape->portrait the formal presentation re-parents
+// the player view; both flashed the page underneath. The cover
+// (a frozen snapshot of the player page) sits on top until the
+// destination page has settled, then fades out (v1.5.25).
+@property (nonatomic, strong) UIView *transitionCover;
+@property (nonatomic, assign) NSTimeInterval transitionCoverRemoveAt;
+@property (nonatomic, assign) NSTimeInterval transitionTickAt;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1441,6 +1450,19 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)displayTick {
+    // Rotation edges and cover/restore deadlines run at display
+    // rate, not on the 0.5s tick: catching the edge a frame late
+    // is exactly the flash the cover exists to prevent.
+    UIWindow *window = [self hostWindow];
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    BOOL edge = window &&
+        [self isLandscapeWindow:window] != self.wasLandscape;
+    BOOL busy = self.transitionCover || self.portraitRestoreUntil > 0;
+    if (edge || (busy && now - self.transitionTickAt > 0.1)) {
+        self.transitionTickAt = now;
+        [self tick];
+    }
+    [self updateTransitionCover];
     if ([self isPlayerOpen]) {
         [self refreshLyricsOnly];
     } else if (self.bar && !self.bar.hidden) {
@@ -1522,6 +1544,71 @@ static NSUInteger YZMusicLibraryContext(void) {
     return nil;
 }
 
+- (void)showTransitionCoverInWindow:(UIWindow *)window
+                       snapshotView:(UIView *)view {
+    if (self.transitionCover) {
+        [window bringSubviewToFront:self.transitionCover];
+        return;
+    }
+    UIView *cover = [[UIView alloc] initWithFrame:window.bounds];
+    cover.backgroundColor = [UIColor blackColor];
+    cover.userInteractionEnabled = NO;
+    cover.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    UIView *snap = view ? [view snapshotViewAfterScreenUpdates:NO]
+                        : nil;
+    if (snap && snap.bounds.size.width > 0 &&
+        snap.bounds.size.height > 0) {
+        // Aspect-fill the window: a portrait snapshot covering a
+        // landscape window crops top/bottom instead of stretching.
+        CGFloat scale = MAX(window.bounds.size.width /
+                                snap.bounds.size.width,
+                            window.bounds.size.height /
+                                snap.bounds.size.height);
+        snap.center = CGPointMake(window.bounds.size.width / 2,
+                                  window.bounds.size.height / 2);
+        snap.transform = CGAffineTransformMakeScale(scale, scale);
+        snap.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+            UIViewAutoresizingFlexibleRightMargin |
+            UIViewAutoresizingFlexibleTopMargin |
+            UIViewAutoresizingFlexibleBottomMargin;
+        [cover addSubview:snap];
+    }
+    [window addSubview:cover];
+    self.transitionCover = cover;
+    // Safety: never strand the cover if the destination page
+    // never appears; settle paths schedule an earlier removal.
+    self.transitionCoverRemoveAt =
+        [NSDate timeIntervalSinceReferenceDate] + 4.0;
+    YZLog(@"transition: cover shown");
+}
+
+- (void)scheduleTransitionCoverRemovalAfter:(NSTimeInterval)delay {
+    if (!self.transitionCover) return;
+    NSTimeInterval at =
+        [NSDate timeIntervalSinceReferenceDate] + delay;
+    if (self.transitionCoverRemoveAt == 0 ||
+        at < self.transitionCoverRemoveAt) {
+        self.transitionCoverRemoveAt = at;
+    }
+}
+
+- (void)updateTransitionCover {
+    if (!self.transitionCover ||
+        self.transitionCoverRemoveAt == 0 ||
+        [NSDate timeIntervalSinceReferenceDate] <
+            self.transitionCoverRemoveAt) return;
+    UIView *cover = self.transitionCover;
+    self.transitionCover = nil;
+    self.transitionCoverRemoveAt = 0;
+    YZLog(@"transition: cover fading out");
+    [UIView animateWithDuration:0.18 animations:^{
+        cover.alpha = 0;
+    } completion:^(BOOL finished) {
+        [cover removeFromSuperview];
+    }];
+}
+
 - (void)tick {
     UIWindow *window = [self hostWindow];
     if (!window) return;
@@ -1553,6 +1640,10 @@ static NSUInteger YZMusicLibraryContext(void) {
         if ([self isPlayerOpen]) {
             self.landscapeSuspendedPlayer = YES;
             YZLog(@"landscape: suspending custom player + bar");
+            // Cover first: dismissing exposes the tab page while
+            // the native player slides up over it (v1.5.25).
+            [self showTransitionCoverInWindow:window
+                                 snapshotView:self.playerVC.view];
             [self dismissPlayerAnimated:NO completion:nil];
             // Same page in landscape = native player page.
             // v1.5.22 only remembered the page and left the
@@ -1579,6 +1670,11 @@ static NSUInteger YZMusicLibraryContext(void) {
             [YZBridge nativePlayerShown:svc]) || foreignPresented;
         if (nativeShown) {
             self.landscapeNativeOpenUntil = 0;
+            if (foreignPresented) {
+                // Native cover is presenting under our snapshot;
+                // fade once its slide-up has settled.
+                [self scheduleTransitionCoverRemovalAfter:0.55];
+            }
             if (!self.landscapeNativeWasShown) {
                 YZLog(@"landscape: native player opened");
             }
@@ -1659,6 +1755,21 @@ static NSUInteger YZMusicLibraryContext(void) {
             // Cover the window with the player page NOW, before
             // closing the native cover underneath it.
             [self showRestoreOverlayInWindow:window];
+            // Snapshot cover on top of the overlay: the formal
+            // presentation below re-parents the player view and
+            // flashed a frame; the frozen copy hides that, then
+            // fades onto the identical live page (v1.5.25). A
+            // cover left from a quick shake-back is kept as-is.
+            if (!self.transitionCover) {
+                [self showTransitionCoverInWindow:window
+                                     snapshotView:self.playerVC.view];
+            } else {
+                [window bringSubviewToFront:self.transitionCover];
+            }
+        } else if (self.transitionCover) {
+            // Quick shake-back onto a tab page: cover already
+            // masks the hand-off, just let it fade once settled.
+            [self scheduleTransitionCoverRemovalAfter:0.3];
         }
         self.portraitRestoreUntil =
             [NSDate timeIntervalSinceReferenceDate] + 3.0;
@@ -1707,6 +1818,11 @@ static NSUInteger YZMusicLibraryContext(void) {
                 // Unanimated: overlay already shows this exact
                 // page, presentation must not slide or flash.
                 [self openPlayerAnimated:NO];
+                UIWindow *w = [self hostWindow];
+                if (w && self.transitionCover) {
+                    [w bringSubviewToFront:self.transitionCover];
+                }
+                [self scheduleTransitionCoverRemovalAfter:0.3];
             } else if (!self.portraitRestoreToPlayer) {
                 [self hideRestoreOverlay];
                 // Same tab page as landscape: stay put, just
@@ -2343,6 +2459,10 @@ static NSUInteger YZMusicLibraryContext(void) {
             UIWindow *window = [strongSelf hostWindow];
             if (window && strongSelf.bar.superview == window) {
                 [window bringSubviewToFront:strongSelf.bar];
+            }
+            if (window && strongSelf.transitionCover) {
+                [window bringSubviewToFront:strongSelf.transitionCover];
+                [strongSelf scheduleTransitionCoverRemovalAfter:0.25];
             }
         }];
 }
