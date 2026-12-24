@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.34";
+static NSString *const kVersion = @"YingziPlayer v1.5.35";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1033,6 +1033,10 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) NSTimeInterval transitionCoverRemoveAt;
 @property (nonatomic, assign) BOOL transitionCoverRemovalScheduled;
 @property (nonatomic, assign) NSTimeInterval transitionTickAt;
+// Landscape->portrait return (user scheme v1.5.35): outgoing
+// landscape page expands from center + fades, portrait page
+// drawer-pushes up from the bottom like a capsule tap.
+@property (nonatomic, assign) BOOL returnDrawerPending;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1599,28 +1603,22 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
 }
 
-/// Return cover: incoming portrait page opaque underneath at
-/// FULL size, outgoing landscape screenshot on top fading out
-/// IMMEDIATELY (during the rotation, ~0.4s), no scale on
-/// either layer. v1.5.32 instead kept the outgoing layer
-/// until the portrait edge, then scaled it 1.14 + faded over
-/// 0.5s while the incoming sat at 0.94 over a black cover:
-/// frame by frame that IS the ghost -- landscape residue over
-/// the top half, double cover, black lower half, all AFTER
-/// landing portrait. Fading during rotation means by the
-/// portrait edge only the opaque portrait page remains, the
-/// same single image whose rotation the user calls perfect
-/// in the other direction; and starting from the exact
-/// landscape screen avoids a pop to the cropped portrait
-/// image at rotation start.
+/// Return cover (user scheme v1.5.35): outgoing landscape page
+/// underneath, portrait page layer parked a full screen below
+/// (clipped away) on top of it. At the portrait edge the
+/// landscape layer expands from center + fades while the
+/// portrait layer drawer-pushes up from the bottom, exactly
+/// like tapping the capsule. Earlier schemes (portrait opaque
+/// under a fading landscape layer v1.5.34, mirror zoom
+/// v1.5.32) left landscape residue over the portrait page.
 - (void)showTransitionCoverInWindow:(UIWindow *)window
                               image:(UIImage *)image
-                      outgoingImage:(UIImage *)outgoing {
+                      outgoingImage:(UIImage *)outgoing
+                       returnDrawer:(BOOL)returnDrawer {
     if (self.transitionCover) {
         // Quick shake-back reuses the cover; cancel any removal
         // scheduled for the previous direction so it cannot
         // fade mid-rotation and expose the page underneath.
-        // The destination settle path reschedules removal.
         self.transitionCoverRemovalScheduled = NO;
         self.transitionCoverRemoveAt =
             [NSDate timeIntervalSinceReferenceDate] + 4.0;
@@ -1643,7 +1641,6 @@ static NSUInteger YZMusicLibraryContext(void) {
     img.tag = 1;
     img.autoresizingMask = UIViewAutoresizingFlexibleWidth |
         UIViewAutoresizingFlexibleHeight;
-    [cover addSubview:img];
     UIImageView *out = nil;
     if (outgoing) {
         out = [[UIImageView alloc] initWithFrame:cover.bounds];
@@ -1653,18 +1650,26 @@ static NSUInteger YZMusicLibraryContext(void) {
         out.tag = 2;
         out.autoresizingMask = UIViewAutoresizingFlexibleWidth |
             UIViewAutoresizingFlexibleHeight;
-        [cover addSubview:out];
+    }
+    if (returnDrawer) {
+        if (out) [cover addSubview:out];
+        [cover addSubview:img];
+        CGFloat drop = MAX(window.bounds.size.width,
+                           window.bounds.size.height);
+        img.transform = CGAffineTransformMakeTranslation(0, drop);
+        self.returnDrawerPending = YES;
+    } else {
+        [cover addSubview:img];
+        if (out) [cover addSubview:out];
     }
     [window addSubview:cover];
     self.transitionCover = cover;
     self.transitionCoverRemovalScheduled = NO;
     [self layoutTransitionCoverInWindow:window];
-    // Safety: never strand the cover if the destination page
-    // never appears; settle paths schedule an earlier removal.
     self.transitionCoverRemoveAt =
         [NSDate timeIntervalSinceReferenceDate] + 4.0;
     YZLog(@"transition: cover shown");
-    if (out) {
+    if (out && !returnDrawer) {
         [UIView animateWithDuration:0.4 delay:0
             options:UIViewAnimationOptionCurveEaseInOut
             animations:^{ out.alpha = 0; }
@@ -1677,7 +1682,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)showTransitionCoverInWindow:(UIWindow *)window
                               image:(UIImage *)image {
     [self showTransitionCoverInWindow:window image:image
-                        outgoingImage:nil];
+                        outgoingImage:nil returnDrawer:NO];
 }
 
 - (void)showTransitionCoverInWindow:(UIWindow *)window
@@ -1702,6 +1707,14 @@ static NSUInteger YZMusicLibraryContext(void) {
     BOOL toLandscape = size.width > size.height;
     if (toLandscape == [self isLandscapeWindow:window]) return;
     if (toLandscape) {
+        // Shake-back before the return drawer ran: unpark the
+        // cover layers so the (perfect) landscape cover is the
+        // plain portrait snapshot again.
+        self.returnDrawerPending = NO;
+        for (UIView *layer in self.transitionCover.subviews) {
+            layer.transform = CGAffineTransformIdentity;
+            layer.alpha = 1;
+        }
         if ([self isPlayerOpen]) {
             UIImage *img = [self renderedImageOfView:window];
             if (img) self.portraitPlayerImage = img;
@@ -1723,10 +1736,37 @@ static NSUInteger YZMusicLibraryContext(void) {
         UIImage *outgoing = [self renderedImageOfView:window];
         UIImage *img = self.portraitPlayerImage ?: outgoing;
         [self showTransitionCoverInWindow:window image:img
-                            outgoingImage:
-                                self.portraitPlayerImage
-                                    ? outgoing : nil];
+                            outgoingImage:outgoing
+                             returnDrawer:YES];
         YZLog(@"transition: pre-cover landscape->portrait");
+    }
+}
+
+- (void)startReturnDrawerInWindow:(UIWindow *)window {
+    if (!self.returnDrawerPending || !self.transitionCover)
+        return;
+    self.returnDrawerPending = NO;
+    UIView *img = [self.transitionCover viewWithTag:1];
+    UIView *out = [self.transitionCover viewWithTag:2];
+    [self layoutTransitionCoverInWindow:window];
+    YZLog(@"transition: return drawer push");
+    if (out) {
+        [UIView animateWithDuration:0.5 delay:0
+            options:UIViewAnimationOptionCurveEaseOut
+            animations:^{
+                out.transform =
+                    CGAffineTransformMakeScale(1.18, 1.18);
+                out.alpha = 0;
+            } completion:^(BOOL finished) {
+                [out removeFromSuperview];
+            }];
+    }
+    if (img) {
+        [UIView animateWithDuration:0.55 delay:0
+            options:UIViewAnimationOptionCurveEaseOut
+            animations:^{
+                img.transform = CGAffineTransformIdentity;
+            } completion:nil];
     }
 }
 
@@ -1936,6 +1976,19 @@ static NSUInteger YZMusicLibraryContext(void) {
             // Quick shake-back onto a tab page: cover already
             // masks the hand-off, just let it fade once settled.
             [self scheduleTransitionCoverRemovalAfter:0.3];
+        }
+        if (self.portraitRestoreToPlayer) {
+            // No pre-cover (willTransition missed): build the
+            // drawer cover now from the live overlay render.
+            if (!self.returnDrawerPending &&
+                self.transitionCover &&
+                ![self.transitionCover viewWithTag:2]) {
+                UIView *img = [self.transitionCover viewWithTag:1];
+                img.transform = CGAffineTransformMakeTranslation(
+                    0, window.bounds.size.height);
+                self.returnDrawerPending = YES;
+            }
+            [self startReturnDrawerInWindow:window];
         }
         self.portraitRestoreUntil =
             [NSDate timeIntervalSinceReferenceDate] + 3.0;
