@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.23";
+static NSString *const kVersion = @"YingziPlayer v1.5.24";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1655,6 +1655,11 @@ static NSUInteger YZMusicLibraryContext(void) {
             self.tabs.selectedIndex != self.landscapeTabIndex) {
             self.tabs.selectedIndex = self.landscapeTabIndex;
         }
+        if (self.portraitRestoreToPlayer) {
+            // Cover the window with the player page NOW, before
+            // closing the native cover underneath it.
+            [self showRestoreOverlayInWindow:window];
+        }
         self.portraitRestoreUntil =
             [NSDate timeIntervalSinceReferenceDate] + 3.0;
         YZLog(@"portrait: nativeShown=%d suspended=%d "
@@ -1684,6 +1689,14 @@ static NSUInteger YZMusicLibraryContext(void) {
         BOOL cleared = !nativeShown && !foreignPresented;
         BOOL timedOut = [NSDate timeIntervalSinceReferenceDate] >
             self.portraitRestoreUntil;
+        if (self.portraitRestoreToPlayer &&
+            self.playerVC.view.superview == window) {
+            self.playerVC.view.frame = window.bounds;
+            [self refreshPlayer];
+            if (self.bar.superview == window) {
+                [window bringSubviewToFront:self.bar];
+            }
+        }
         if (cleared || timedOut) {
             self.portraitRestoreUntil = 0;
             if (self.portraitRestoreToPlayer &&
@@ -1691,8 +1704,11 @@ static NSUInteger YZMusicLibraryContext(void) {
                 !self.tabs.presentedViewController) {
                 YZLog(@"portrait: opening custom player "
                       @"(cleared=%d timedOut=%d)", cleared, timedOut);
-                [self openPlayer];
+                // Unanimated: overlay already shows this exact
+                // page, presentation must not slide or flash.
+                [self openPlayerAnimated:NO];
             } else if (!self.portraitRestoreToPlayer) {
+                [self hideRestoreOverlay];
                 // Same tab page as landscape: stay put, just
                 // make sure no player (ours or native) covers it.
                 if ([self isPlayerOpen]) {
@@ -2267,20 +2283,60 @@ static NSUInteger YZMusicLibraryContext(void) {
            !self.playerVC.isBeingDismissed;
 }
 
-- (void)openPlayer {
-    if ([self isLandscapeWindow:[self hostWindow]]) return;
-    if ([self isPlayerOpen] || self.tabs.presentedViewController) return;
+- (void)ensurePlayerVC {
     if (!self.playerVC) {
         UIViewController *vc = [[UIViewController alloc] init];
         vc.modalPresentationStyle = UIModalPresentationFullScreen;
         self.playerVC = vc;
         [self buildPlayerView:vc.view];
     }
+}
+
+/// Portrait-return cover: attach the player view straight to
+/// the window the moment portrait is detected, so the user
+/// lands on the player page directly — no intermediate tab
+/// page showing while the native cover is closed underneath,
+/// no slide-up afterwards (v1.5.24). Removed right before the
+/// formal unanimated presentation of the same view.
+- (void)showRestoreOverlayInWindow:(UIWindow *)window {
+    [self ensurePlayerVC];
+    if ([self isPlayerOpen]) return;
+    self.fullLyrics = NO;
+    self.lastFullIndex = -2;
+    [self startDisplayLink];
+    self.playerVC.view.frame = window.bounds;
+    self.playerVC.view.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    [window addSubview:self.playerVC.view];
+    [self refreshPlayer];
+    if (self.bar.superview == window) {
+        [window bringSubviewToFront:self.bar];
+    }
+}
+
+- (void)hideRestoreOverlay {
+    if (![self isPlayerOpen] &&
+        [self.playerVC.view.superview isKindOfClass:
+            [UIWindow class]]) {
+        [self.playerVC.view removeFromSuperview];
+    }
+}
+
+- (void)openPlayer {
+    [self openPlayerAnimated:YES];
+}
+
+- (void)openPlayerAnimated:(BOOL)animated {
+    if ([self isLandscapeWindow:[self hostWindow]]) return;
+    if ([self isPlayerOpen] || self.tabs.presentedViewController) return;
+    [self ensurePlayerVC];
+    [self hideRestoreOverlay];
     self.fullLyrics = NO;
     self.lastFullIndex = -2;
     [self startDisplayLink];
     __weak typeof(self) weakSelf = self;
-    [self.tabs presentViewController:self.playerVC animated:YES
+    [self.tabs presentViewController:self.playerVC animated:animated
         completion:^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             [strongSelf refreshPlayer];
