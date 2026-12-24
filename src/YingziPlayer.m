@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.84";
+static NSString *const kVersion = @"YingziPlayer v1.5.85";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -62,6 +62,17 @@ static NSString *const kVersion = @"YingziPlayer v1.5.84";
 // capsule icons are now synced synchronously at pre-stage
 // (and whenever the in-page copy becomes visible), so the
 // dynamic play/pause glyph is present from the first frame.
+// v1.5.85: last flash frame on the native-landscape return
+// (user recording e4, frame-diff spike at ~1.93s): the whole
+// custom page shifted in one frame while the bar stayed put.
+// refreshPlayer lays the cover/search/full-lyrics out from
+// the live safe-area insets; in the landscape window those
+// are landscape values, and they flip to portrait values the
+// moment the system rotation starts, so the page re-laid out
+// mid-return. The return now freezes the portrait safe-area
+// metrics (captured from the last portrait layout) for its
+// whole duration: the page is in its final landed form from
+// the first frame and nothing moves when rotation starts.
 static NSUInteger gSupportedOverrideMask;
 static void YZEnsureSupportedOverrideInstalled(void);
 static void YZSetSupportedOverride(NSUInteger mask);
@@ -1131,6 +1142,10 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) CGFloat nativeReturnAngle;
 @property (nonatomic, assign) NSInteger nativeReturnGeneration;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
+// Portrait safe-area top from the last portrait layout, and
+// the value frozen for a native-landscape return (v1.5.85).
+@property (nonatomic, assign) CGFloat portraitSafeTop;
+@property (nonatomic, assign) CGFloat nativeReturnSafeTop;
 // Portrait hold left by a native-landscape return: host's own
 // forced mask is still landscape, so supported orientations
 // must stay pinned portrait through manual round trips.
@@ -2398,6 +2413,14 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.nativeReturnActive = YES;
     self.nativeReturnRotationStarted = NO;
     self.nativeReturnAngle = angle;
+    // Freeze portrait layout metrics before the first
+    // refreshPlayer of the return (v1.5.85): prefer the last
+    // real portrait safe top; in landscape the side insets
+    // carry the same island/notch depth as a fallback.
+    self.nativeReturnSafeTop = self.portraitSafeTop > 0
+        ? self.portraitSafeTop
+        : MAX(window.safeAreaInsets.left,
+              window.safeAreaInsets.right);
     self.nativeReturnDeadline = now + 6.0;
     self.manualIgnoreGeometryUntil = now + 0.65;
     YZLog(@"native return: start io=%ld angle=%.2f",
@@ -5046,6 +5069,24 @@ static NSUInteger YZMusicLibraryContext(void) {
     CGFloat safeTop = root.safeAreaInsets.top;
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
+    if (root.window &&
+        root.window.bounds.size.width <
+            root.window.bounds.size.height &&
+        safeTop > 0) {
+        // Remember the real portrait metric for the native-
+        // landscape return freeze (v1.5.85).
+        self.portraitSafeTop = safeTop;
+    }
+    if (self.nativeReturnActive) {
+        // Frozen portrait metrics for the whole return: live
+        // insets are landscape values now and flip mid-
+        // rotation, which re-laid the whole page out in one
+        // frame (the last flash, recording e4 ~1.93s). The
+        // bar is staged with a 34pt safe bottom, match it.
+        if (self.nativeReturnSafeTop > 0)
+            safeTop = self.nativeReturnSafeTop;
+        safeBottom = 34;
+    }
     CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) - width * 0.15;
     [root viewWithTag:7999].frame = root.bounds;
     [self updatePlayerBarVisibility];
