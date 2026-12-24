@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.93";
+static NSString *const kVersion = @"YingziPlayer v1.5.94";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -193,6 +193,34 @@ static NSString *const kVersion = @"YingziPlayer v1.5.93";
 // portrait hold reintroduced on the VC mask, not the
 // app-delegate override deleted in v1.5.89 (never
 // consulted: the presented player VC is what UIKit asks).
+// v1.5.94 (user recording a9): still rotated. Frame diff:
+// return settled 3.67s, whole-screen four-corner rotation
+// 4.77-5.03s -- inside the 3s hold, so the VC mask alone
+// does not stop it (delegate mask allButUpsideDown wins /
+// is not intersected with the presented plain VC). Stop it
+// at the source instead: the host release check reads
+// UIDevice.current.orientation and only releases the pin
+// for portrait/landscape reports differing from the shake
+// moment. While the custom player is up (portrait window)
+// the orientation getter now reports faceUp, which that
+// check explicitly ignores -- the portrait pin is never
+// released under the player page, so no autorotation.
+// Nothing else in the host reads UIDevice.orientation.
+// The hold is no longer 3s: player page up = portrait,
+// period (manual landscape simulates the turn; a genuine
+// shake still goes through the geometry intercept).
+// Buttons over the landscape page (user clarification:
+// host-portrait manual route, exit instant): exitManual-
+// Landscape brought the window bar to the FRONT while the
+// native page was still rotating/fading out over the
+// restore overlay, so the three buttons sat fully opaque
+// on the landscape page for the whole crossfade. The bar
+// now goes under the native container exactly like the
+// page (in-page copy included), revealed by the fade.
+// Every other bar-fronting site goes through the same
+// guard: never front over a foreign presented page or
+// the transition cover; manual entry hides the bar at
+// once instead of waiting for the foreign-modal tick.
 static void (*gOrigRequestGeometry)(id, SEL, id, id);
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
@@ -1304,6 +1332,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)tick;
 - (void)willTransitionToSize:(CGSize)size coordinator:(id)coordinator;
 - (BOOL)portraitHoldActive;
+- (void)frontBarInWindow:(UIWindow *)window;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
 - (void)updateCapsuleRing;
 - (void)layoutCapsuleInfo;
@@ -2161,6 +2190,11 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.manualIgnoreGeometryUntil = now + 0.65;
     self.manualDeadline = now + 4.0;
     self.manualAngle = angle;
+    // Hide the window bar now, not on the next foreign-
+    // modal tick: the snapshot already carries the three
+    // buttons, and the live bar sat on the native page
+    // rotating in until tick hid it (v1.5.94).
+    if (self.bar) self.bar.hidden = YES;
     YZLog(@"manual landscape: enter angle=%.2f", angle);
     // No blurred background (v1.5.46, user scheme). The
     // portrait snapshot does NOT fade out (v1.5.79, user):
@@ -2343,13 +2377,24 @@ static NSUInteger YZMusicLibraryContext(void) {
             [self layoutBarInWindow:w];
             self.bar.alpha = 1;
             self.bar.hidden = NO;
-            [w bringSubviewToFront:self.bar];
             UIView *container = vc.view.superview;
             while (container && container.superview != w)
                 container = container.superview;
-            if (container)
+            if (container) {
                 [w insertSubview:self.playerVC.view
                     belowSubview:container];
+                // Bar under the native container too, like
+                // the page: fronting it here put the three
+                // buttons fully opaque on the landscape
+                // page for the whole exit crossfade
+                // (v1.5.94). The fade reveals page + bar
+                // together; recovery fronts it once the
+                // native page is gone.
+                [w insertSubview:self.bar
+                    belowSubview:container];
+            } else {
+                [self frontBarInWindow:w];
+            }
         }
         self.manualAnimating = YES;
         [UIView animateWithDuration:0.55 delay:0
@@ -2576,8 +2621,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             s.nativeBarUnderContainer = NO;
             s.bar.hidden = NO;
             UIWindow *w = [s hostWindow];
-            if (w && s.bar.superview == w)
-                [w bringSubviewToFront:s.bar];
+            if (w) [s frontBarInWindow:w];
             YZCloseNativePlayer();
             [vc dismissViewControllerAnimated:NO completion:nil];
             vc.view.transform = CGAffineTransformIdentity;
@@ -2723,14 +2767,57 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (BOOL)portraitHoldActive {
-    if ([NSDate timeIntervalSinceReferenceDate] >=
-            self.portraitHoldUntil)
-        return NO;
+    // Player page up in a portrait window = portrait,
+    // period (v1.5.94). The 3s expiry let a late pin
+    // release autorotate the settled page; the manual
+    // route simulates landscape without rotating the
+    // interface, so autorotation is never wanted here.
+    // Native underlayer staged means the window really
+    // is landscape with the native page up: not held.
+    if (self.nativeUnderlayerStaged) return NO;
     UIWindow *window = [self hostWindow];
     if (!window || [self isLandscapeWindow:window]) return NO;
     return [self isPlayerOpen] ||
         [self restoreOverlayPresent] ||
+        self.manualLandscape || self.manualExiting ||
         self.portraitRestoreUntil > 0;
+}
+
+/// Front the window bar only when nothing foreign is
+/// above it. While a native page (manual exit crossfade,
+/// native return) or the transition cover owns the top
+/// of the window, the bar belongs UNDER that container,
+/// revealed by its fade/removal exactly like the page
+/// and its in-page button copy -- fronting it there put
+/// the three buttons fully opaque on the landscape page
+/// for the whole transition (v1.5.94, manual exit).
+/// Reorders only when the bar is actually above the
+/// container/cover, so per-tick calls never repaint.
+- (void)frontBarInWindow:(UIWindow *)window {
+    if (!window || !self.bar || self.bar.superview != window)
+        return;
+    UIView *above = nil;
+    UIViewController *foreign = [self foreignPresentedVC];
+    if (foreign && foreign.view.superview) {
+        above = foreign.view;
+        while (above.superview &&
+               above.superview != window)
+            above = above.superview;
+        if (above.superview != window) above = nil;
+    }
+    if (!above && self.transitionCover &&
+        self.transitionCover.superview == window)
+        above = self.transitionCover;
+    if (above) {
+        NSArray<UIView *> *subs = window.subviews;
+        if ([subs indexOfObject:self.bar] >
+                [subs indexOfObject:above])
+            [window insertSubview:self.bar
+                     belowSubview:above];
+        return;
+    }
+    if (window.subviews.lastObject != self.bar)
+        [window bringSubviewToFront:self.bar];
 }
 
 - (void)refreshSupportedOrientations {
@@ -3315,9 +3402,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             self.playerVC.view.superview == window) {
             self.playerVC.view.frame = window.bounds;
             [self refreshPlayer];
-            if (self.bar.superview == window) {
-                [window bringSubviewToFront:self.bar];
-            }
+            [self frontBarInWindow:window];
         }
         if ((cleared || timedOut) &&
             self.portraitRestoreToPlayer &&
@@ -3681,8 +3766,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     // bringSubviewToFront on every 0.5s tick re-composites the
     // glass discs and reads as a one-frame refresh flash,
     // most visible right after landing back in portrait.
-    if (window.subviews.lastObject != self.bar)
-        [window bringSubviewToFront:self.bar];
+    [self frontBarInWindow:window];
 
     CGFloat width = window.bounds.size.width;
     CGFloat height = window.bounds.size.height;
@@ -4106,9 +4190,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         UIViewAutoresizingFlexibleHeight;
     [window addSubview:self.playerVC.view];
     [self refreshPlayer];
-    if (self.bar.superview == window) {
-        [window bringSubviewToFront:self.bar];
-    }
+    [self frontBarInWindow:window];
 }
 
 - (void)hideRestoreOverlay {
@@ -4153,9 +4235,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             [strongSelf refreshPlayer];
             UIWindow *window = [strongSelf hostWindow];
-            if (window && strongSelf.bar.superview == window) {
-                [window bringSubviewToFront:strongSelf.bar];
-            }
+            if (window) [strongSelf frontBarInWindow:window];
             if (window && strongSelf.transitionCover) {
                 if (strongSelf.transitionCover.superview == window) [window bringSubviewToFront:strongSelf.transitionCover];
                 [strongSelf scheduleTransitionCoverRemovalAfter:0.65];
@@ -4168,11 +4248,11 @@ static NSUInteger YZMusicLibraryContext(void) {
     // instant three-button refresh flash after shake-back.
     // Re-front it in the same runloop, before any render.
     UIWindow *window = [self hostWindow];
-    if (window && self.bar.superview == window &&
-        window.subviews.lastObject != self.bar) {
-        [window bringSubviewToFront:self.bar];
+    if (window) {
+        [self frontBarInWindow:window];
         if (self.transitionCover &&
-            self.transitionCover.superview == window)
+            self.transitionCover.superview == window &&
+            window.subviews.lastObject != self.transitionCover)
             [window bringSubviewToFront:self.transitionCover];
     }
 }
@@ -5567,9 +5647,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
 
     UIWindow *window = [self hostWindow];
-    if (window && self.bar.superview == window &&
-        !self.nativeBarUnderContainer) {
-        [window bringSubviewToFront:self.bar];
+    if (window && !self.nativeBarUnderContainer) {
+        [self frontBarInWindow:window];
     }
     [self precacheNeighborCovers];
 }
@@ -6217,6 +6296,22 @@ static void YZRequestGeometry(id self_, SEL _cmd, id prefs,
                                        errorHandler);
 }
 
+// Host pin-release source block (v1.5.94): while the
+// custom player is up, UIDevice.orientation reports
+// faceUp, which ShakeOrientationController.
+// deviceOrientationDidChange explicitly ignores, so the
+// portrait pin is never released under the player page
+// and autorotation cannot black-corner it. Tab pages
+// and the real native-landscape window report truthfully.
+static NSInteger (*gOrigDeviceOrientation)(id, SEL);
+static NSInteger YZDeviceOrientation(id self_, SEL _cmd) {
+    @try {
+        if ([[YZPlugin shared] portraitHoldActive])
+            return UIDeviceOrientationFaceUp;
+    } @catch (NSException *e) {}
+    return gOrigDeviceOrientation(self_, _cmd);
+}
+
 static NSUInteger (*gOrigSupportedOrientations)(id, SEL);
 static NSUInteger YZSupportedOrientations(id self_, SEL _cmd) {
     @try {
@@ -6286,5 +6381,9 @@ static void YZInit(void) {
             [UIViewController class],
             @selector(supportedInterfaceOrientations),
             (IMP)YZSupportedOrientations);
+    gOrigDeviceOrientation =
+        (NSInteger (*)(id, SEL))YZInstallOverride(
+            [UIDevice class], @selector(orientation),
+            (IMP)YZDeviceOrientation);
     [[YZPlugin shared] install];
 }
