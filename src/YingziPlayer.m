@@ -28,7 +28,11 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.6.1";
+static NSString *const kVersion = @"YingziPlayer v1.6.2";
+// v1.6.2 backup settings entry: another plugin could grab
+// or cover the top-left settings entry, so a two-finger
+// long press anywhere in the host window opens our settings
+// page too (same openPluginSettings path, duplicate-guarded).
 // v1.6.1 settings entry capsule: the plain red 插件 text at
 // top-left now wears the same capsule as the host's 完成
 // button top-right. Its frame is measured live from that
@@ -1078,7 +1082,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 #pragma mark - Lyric capture
 
-@interface YZPlugin : NSObject
+@interface YZPlugin : NSObject <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UITabBarController *tabs;
 @property (nonatomic, strong) UIView *bar;
 @property (nonatomic, assign) CGFloat barDiameter;
@@ -1167,6 +1171,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL autoplayDone;
 @property (nonatomic, assign) NSInteger autoplayAttempts;
 @property (nonatomic, weak) UIButton *settingsEntryButton;
+@property (nonatomic, weak) UILongPressGestureRecognizer *settingsGesture;
 // Player was open when the host rotated to landscape (shake-to-
 // rotate Cover Flow): suspended until portrait returns.
 @property (nonatomic, assign) BOOL landscapeSuspendedPlayer;
@@ -2893,6 +2898,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (!self.tabs) return;
     }
     [self injectSettingsEntryIfNeeded:window];
+    [self installSettingsGestureIfNeeded:window];
     // Manual-landscape watchdog + state hygiene (v1.5.49).
     // Every path out of manual landscape -- shake-back, native
     // handle close, entry failure, stuck exit -- must restore
@@ -3421,6 +3427,42 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// item rebuilds do not touch bar subviews. Root page only:
 /// a backItem means a pushed subpage (or our own page), and
 /// the entry is removed so it never covers the back button.
+/// Backup entry: two-finger long press anywhere in the host
+/// window opens plugin settings, in case another plugin
+/// grabs/covers the settings-page entry. Installed once on
+/// the window (tick re-checks; window swap re-installs).
+- (void)installSettingsGestureIfNeeded:(UIWindow *)window {
+    if (self.settingsGesture &&
+        self.settingsGesture.view == window) return;
+    [self.settingsGesture.view
+        removeGestureRecognizer:self.settingsGesture];
+    UILongPressGestureRecognizer *g =
+        [[UILongPressGestureRecognizer alloc]
+            initWithTarget:self
+                    action:@selector(handleSettingsGesture:)];
+    g.name = @"YingziPlayer.settingsGesture";
+    g.numberOfTouchesRequired = 2;
+    g.minimumPressDuration = 0.6;
+    g.allowableMovement = 30;
+    g.cancelsTouchesInView = NO;
+    g.delegate = self;
+    [window addGestureRecognizer:g];
+    self.settingsGesture = g;
+    YZLog(@"settings: two-finger long-press backup installed");
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)other {
+    return gesture == self.settingsGesture;
+}
+
+- (void)handleSettingsGesture:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    YZLog(@"settings: two-finger long press");
+    [self openPluginSettings:g];
+}
+
 - (void)injectSettingsEntryIfNeeded:(UIWindow *)window {
     UIViewController *presented = nil;
     UIViewController *vc = window.rootViewController;
@@ -3620,6 +3662,16 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (vc != self.playerVC) top = vc;
     }
     if (!top) top = self.tabs.presentedViewController;
+    // Duplicate guard (backup gesture can fire while our page
+    // is already open): never stack a second settings page.
+    UINavigationController *existingNav =
+        [self navControllerIn:top depth:0];
+    if ([existingNav.topViewController
+            isKindOfClass:[YZSettingsViewController class]] ||
+        [top isKindOfClass:[YZSettingsViewController class]]) {
+        YZLog(@"settings: already open, ignoring");
+        return;
+    }
     YZSettingsViewController *settings =
         [[YZSettingsViewController alloc] init];
     UINavigationController *nav = [self navControllerIn:top depth:0];
@@ -3637,7 +3689,10 @@ static NSUInteger YZMusicLibraryContext(void) {
                                  action:@selector(closePluginSettings:)];
     UINavigationController *own = [[UINavigationController alloc]
         initWithRootViewController:settings];
-    [(top ?: window.rootViewController)
+    UIViewController *presenter = top;
+    if (!presenter && self.playerVC.view.window)
+        presenter = self.playerVC;
+    [(presenter ?: window.rootViewController)
         presentViewController:own animated:YES completion:nil];
     YZLog(@"settings: presented modally (no host stack)");
 }
