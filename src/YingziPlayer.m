@@ -5742,7 +5742,8 @@ static void YZEnsureOrientationPinInstalled(void) {
     Class cls = Nil;
     int count = objc_getClassList(NULL, 0);
     if (count > 0) {
-        Class *classes = malloc(sizeof(Class) * count);
+        __unsafe_unretained Class *classes =
+            (__unsafe_unretained Class *)malloc(sizeof(Class) * count);
         count = objc_getClassList(classes, count);
         for (int i = 0; i < count; i++) {
             NSString *name = NSStringFromClass(classes[i]);
