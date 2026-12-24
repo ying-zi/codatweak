@@ -28,7 +28,14 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.99";
+static NSString *const kVersion = @"YingziPlayer v1.6.0";
+// v1.6.0 bar during player slide-in: presentation container
+// sometimes inserts above the window bar AFTER openPlayer's
+// same-runloop re-front; the 0.5s tick then misses the
+// ~0.35s slide, so the three buttons vanished until the
+// page settled (occasionally, frame-measured). displayTick
+// now re-fronts the bar every frame while the player is
+// being presented.
 // v1.5.99 settings entry fix: v1.5.98 walked only the
 // presented chain looking for a UINavigationController and
 // set leftBarButtonItem -- the settings sheet root is a
@@ -1687,6 +1694,23 @@ static NSUInteger YZMusicLibraryContext(void) {
         [self tick];
     }
     if (window) [self layoutTransitionCoverInWindow:window];
+    // Player slide-in: keep the bar above the presentation
+    // container for the whole animation (see v1.6.0 note).
+    if (window && self.bar && self.bar.superview == window &&
+        self.playerVC.isBeingPresented) {
+        NSArray<UIView *> *subs = window.subviews;
+        BOOL covered = subs.lastObject != self.bar &&
+            !(self.transitionCover &&
+              subs.lastObject == self.transitionCover &&
+              subs.count > 1 &&
+              subs[subs.count - 2] == self.bar);
+        if (covered) {
+            [window bringSubviewToFront:self.bar];
+            if (self.transitionCover &&
+                self.transitionCover.superview == window)
+                [window bringSubviewToFront:self.transitionCover];
+        }
+    }
     [self correctTransitionCoverRotation];
     if (self.returnDrawerLanded && [self isPlayerOpen] &&
         self.portraitRestoreUntil == 0 &&
