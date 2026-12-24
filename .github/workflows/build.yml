@@ -38,7 +38,7 @@ jobs:
             -framework MediaPlayer -framework QuartzCore -framework CoreGraphics
           file YingziPlayer.dylib
           otool -L YingziPlayer.dylib
-          strings YingziPlayer.dylib | grep -F 'YingziPlayer v1.6.3'
+          strings YingziPlayer.dylib | grep -F 'YingziPlayer v1.6.4'
           # Load-failure guard (v1.1 dlopen died on flat-namespace
           # _OBJC_CLASS_$_YZBridge): the bridge class symbol must be
           # DEFINED in this dylib, and no undefined symbol may be
