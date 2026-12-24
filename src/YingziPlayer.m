@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.79";
+static NSString *const kVersion = @"YingziPlayer v1.5.80";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -2301,13 +2301,16 @@ static NSUInteger YZMusicLibraryContext(void) {
         UIWindow *w = [self hostWindow];
         if (w) {
             [self showRestoreOverlayInWindow:w];
-            self.playerVC.view.alpha = 0;
+            // Portrait page shows directly, no fade-in
+            // (v1.5.80, user): it is already fully up under
+            // the native page rotating/fading out over it.
+            self.playerVC.view.alpha = 1;
             // Bar stays mounted in the window the whole round
             // trip; it only fades back in with the player page.
             // Unhiding/rebuilding it after recovery (and the
             // capsule width morph) was the return flash.
             [self layoutBarInWindow:w];
-            self.bar.alpha = 0;
+            self.bar.alpha = 1;
             self.bar.hidden = NO;
             [w bringSubviewToFront:self.bar];
             UIView *container = vc.view.superview;
@@ -2323,8 +2326,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             animations:^{
                 vc.view.transform = CGAffineTransformIdentity;
                 vc.view.alpha = 0;
-                self.playerVC.view.alpha = 1;
-                self.bar.alpha = 1;
+                // player/bar already alpha 1: no fade-in.
             } completion:^(BOOL finished) {
                 finish();
             }];
@@ -2382,7 +2384,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     page.bounds = CGRectMake(0, 0, b.height, b.width);
     page.center = CGPointMake(b.width / 2.0, b.height / 2.0);
     page.transform = CGAffineTransformMakeRotation(angle);
-    page.alpha = 0;
+    page.alpha = 1; // direct display, no fade-in (v1.5.80)
     page.hidden = NO;
     UIView *container = vc.view.superview;
     while (container && container.superview != window)
@@ -2409,7 +2411,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.bar.center = CGPointMake(b.width / 2.0 + off.x,
                                   b.height / 2.0 + off.y);
     self.bar.transform = CGAffineTransformMakeRotation(angle);
-    self.bar.alpha = 0;
+    self.bar.alpha = 1; // direct display, no fade-in
     self.bar.hidden = NO;
     // Pre-stage the bar in its final portrait player form so
     // landing needs no rebuild, morph or info fade -- that
@@ -2449,8 +2451,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             vc.view.transform =
                 CGAffineTransformMakeRotation(angle);
             vc.view.alpha = 0;
-            page.alpha = 1;
-            self.bar.alpha = 1;
+            // page/bar already alpha 1: no fade-in.
         } completion:^(BOOL finished) {
             __strong typeof(weakSelf) s = weakSelf;
             if (!s || s.nativeReturnGeneration != generation)
