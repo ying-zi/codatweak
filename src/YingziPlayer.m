@@ -28,7 +28,22 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.95";
+static NSString *const kVersion = @"YingziPlayer v1.5.96";
+// v1.5.96 (user, v1.5.95): native return still showed a
+// second viewpoint rotation and every player-page turn ran
+// longer than the host's own page rotations (~0.30s). The
+// native return was two motions in series -- 0.30 crossfade
+// THEN the system rotation -- and the manual route used a
+// 0.55 crossfade. Now one motion everywhere at the native
+// 0.30: manual enter/exit crossfade 0.30; native return
+// replays the host portrait geometry request at the SAME
+// moment the crossfade starts (cover staged under the
+// native container first), so crossfade and system rotation
+// run concurrently and the counter-rotated page/bar/cover
+// stay still through the single turn. Also install the
+// delegate mask on the host's real adaptor delegate class
+// (CodaIOS.DownloadAppDelegate) when present -- the SwiftUI
+// internal delegate is not the class that answers the mask.
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -2296,7 +2311,7 @@ static NSUInteger YZMusicLibraryContext(void) {
                 s.manualSnapshotRemoveAt =
                     [NSDate timeIntervalSinceReferenceDate] + 1.5;
                 UIImageView *snap2 = s.manualSnapshot;
-                [UIView animateWithDuration:0.55
+                [UIView animateWithDuration:0.30
                     delay:0 options:UIViewAnimationOptionCurveEaseInOut
                     animations:^{
                         vc.view.transform =
@@ -2415,7 +2430,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             }
         }
         self.manualAnimating = YES;
-        [UIView animateWithDuration:0.55 delay:0
+        [UIView animateWithDuration:0.30 delay:0
             options:UIViewAnimationOptionCurveEaseInOut
             animations:^{
                 vc.view.transform = CGAffineTransformIdentity;
@@ -2614,11 +2629,73 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     UIView *page = self.playerVC.view;
     __weak typeof(self) weakSelf = self;
+    // Stage the static cover UNDER the native container and
+    // replay the host portrait request NOW, concurrently
+    // with the crossfade (v1.5.96): one native-length motion
+    // total instead of crossfade-then-rotation in series
+    // (the second phase was the extra viewpoint turn).
+    {
+        UIImage *snap = [self renderedImageOfView:page];
+        if (snap) {
+            [self removeTransitionCoverNow];
+            UIView *cover = [[UIView alloc]
+                initWithFrame:CGRectMake(0, 0,
+                    page.bounds.size.width,
+                    page.bounds.size.height)];
+            cover.userInteractionEnabled = NO;
+            cover.clipsToBounds = YES;
+            UIImageView *img = [[UIImageView alloc]
+                initWithFrame:cover.bounds];
+            img.image = snap;
+            img.contentMode = UIViewContentModeScaleToFill;
+            img.tag = 1;
+            [cover addSubview:img];
+            cover.center = CGPointMake(b.width / 2.0,
+                                       b.height / 2.0);
+            cover.transform =
+                CGAffineTransformMakeRotation(angle);
+            UIView *container = vc.view.superview;
+            while (container && container.superview != window)
+                container = container.superview;
+            if (container) {
+                [window insertSubview:cover
+                         belowSubview:container];
+            } else {
+                [window addSubview:cover];
+            }
+            self.transitionCover = cover;
+            self.transitionCoverRemoveAt =
+                now + 4.0;
+            YZLog(@"native return: static cover staged");
+        }
+        self.nativeReturnReplayAt = now;
+        if (self.nativeReturnPrefs) {
+            id prefs = self.nativeReturnPrefs;
+            id handler = self.nativeReturnErrorHandler;
+            self.nativeReturnPrefs = nil;
+            self.nativeReturnErrorHandler = nil;
+            YZLog(@"native return: replaying host "
+                  @"portrait request");
+            UIWindowScene *scene = window.windowScene;
+            if (scene && gOrigRequestGeometry) {
+                gOrigRequestGeometry(scene,
+                    @selector(requestGeometryUpdateWithPreferences:
+                              errorHandler:),
+                    prefs, handler);
+            } else {
+                [self requestPortraitGeometryWithGeneration:
+                    generation attempt:0];
+            }
+        } else {
+            [self requestPortraitGeometryWithGeneration:
+                generation attempt:0];
+        }
+    }
     // Duration follows the native pages' own rotation
     // (~0.3s frame-measured from the user's recording:
     // library page starts turning ~0.6s, settled ~0.9s),
-    // not the manual path's 0.55 crossfade; the system
-    // rotation that follows is the same native ~0.3s.
+    // same as the manual path now; the system
+    // rotation runs concurrently (below), not after.
     [UIView animateWithDuration:0.30 delay:0
         options:UIViewAnimationOptionCurveEaseInOut
         animations:^{
@@ -2651,68 +2728,6 @@ static NSUInteger YZMusicLibraryContext(void) {
                     vc.view.hidden = NO;
                 }
             });
-            // Static cover of the custom page (in-page
-            // buttons included) over everything: rotation,
-            // landing and formal presentation refresh the
-            // live page/bar underneath, never visible.
-            UIWindow *cw = [s hostWindow];
-            UIImage *snap = [s renderedImageOfView:page];
-            if (cw && snap) {
-                [s removeTransitionCoverNow];
-                UIView *cover = [[UIView alloc]
-                    initWithFrame:CGRectMake(0, 0,
-                        page.bounds.size.width,
-                        page.bounds.size.height)];
-                cover.userInteractionEnabled = NO;
-                cover.clipsToBounds = YES;
-                UIImageView *img = [[UIImageView alloc]
-                    initWithFrame:cover.bounds];
-                img.image = snap;
-                img.contentMode =
-                    UIViewContentModeScaleToFill;
-                img.tag = 1;
-                [cover addSubview:img];
-                cover.center = CGPointMake(
-                    cw.bounds.size.width / 2.0,
-                    cw.bounds.size.height / 2.0);
-                cover.transform =
-                    CGAffineTransformMakeRotation(
-                        s.nativeReturnAngle);
-                [cw addSubview:cover];
-                s.transitionCover = cover;
-                s.transitionCoverRemoveAt =
-                    [NSDate timeIntervalSinceReferenceDate] + 4.0;
-                YZLog(@"native return: static cover staged");
-            }
-            s.nativeReturnReplayAt =
-                [NSDate timeIntervalSinceReferenceDate];
-            if (s.nativeReturnPrefs) {
-                // Replay the host's own portrait request
-                // untouched: it already unlocked its forced
-                // mask, so this succeeds and its pinIfArrived
-                // pins portrait -- no rejected request, no
-                // late uncontrolled autorotation snap.
-                id prefs = s.nativeReturnPrefs;
-                id handler = s.nativeReturnErrorHandler;
-                s.nativeReturnPrefs = nil;
-                s.nativeReturnErrorHandler = nil;
-                YZLog(@"native return: replaying host "
-                      @"portrait request");
-                UIWindowScene *scene =
-                    [s hostWindow].windowScene;
-                if (scene && gOrigRequestGeometry) {
-                    gOrigRequestGeometry(scene,
-                        @selector(requestGeometryUpdateWithPreferences:
-                                  errorHandler:),
-                        prefs, handler);
-                } else {
-                    [s requestPortraitGeometryWithGeneration:
-                        generation attempt:0];
-                }
-            } else {
-                [s requestPortraitGeometryWithGeneration:
-                    generation attempt:0];
-            }
         }];
 }
 
@@ -2845,9 +2860,11 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIWindow *window = [self hostWindow];
     [self.playerVC
         setNeedsUpdateOfSupportedInterfaceOrientations];
-    [self.tabs setNeedsUpdateOfSupportedInterfaceOrientations];
-    [window.rootViewController
-        setNeedsUpdateOfSupportedInterfaceOrientations];
+    UIViewController *chain = window.rootViewController;
+    while (chain) {
+        [chain setNeedsUpdateOfSupportedInterfaceOrientations];
+        chain = chain.presentedViewController;
+    }
 }
 
 - (void)willTransitionToSize:(CGSize)size
@@ -6381,6 +6398,20 @@ static void YZInstallDelegateMaskIfNeeded(void) {
     } else if (!class_addMethod(cls, sel,
                    (IMP)YZDelegateMask, "Q@:@@")) {
         return;
+    }
+    // The SwiftUI internal delegate is not the class that
+    // answers the mask; the host's adaptor delegate is.
+    Class adaptor = NSClassFromString(
+        @"CodaIOS.DownloadAppDelegate");
+    if (adaptor && adaptor != cls &&
+        class_getInstanceMethod(adaptor, sel)) {
+        static NSUInteger (*origAdaptor)(id, SEL, id, id);
+        origAdaptor = (NSUInteger (*)(id, SEL, id, id))
+            YZInstallOverride(adaptor, sel,
+                (IMP)YZDelegateMask);
+        if (!gOrigDelegateMask) gOrigDelegateMask = origAdaptor;
+        YZLog(@"delegate mask also installed on %@",
+              NSStringFromClass(adaptor));
     }
     installed = YES;
     YZLog(@"delegate orientation mask override installed on %@",
