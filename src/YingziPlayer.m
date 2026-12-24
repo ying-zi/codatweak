@@ -28,7 +28,28 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.97";
+static NSString *const kVersion = @"YingziPlayer v1.5.98";
+// v1.5.98 autoplay + settings page. Root cause of autoplay
+// never firing (device logs, many launches): hostPlaying=0
+// but ratePlaying=1 -- the NowPlaying playback rate survives
+// from the previous session while the host restores paused,
+// and autoplayOnce treated either signal as "already
+// playing" and never toggled. Host PlayerService.isPlaying
+// is now the only authority (it is false on restore, true
+// the moment startPlaying runs); the stale rate is ignored
+// for the autoplay decision and the capsule glyph. Readiness
+// (service/track/fn) is polled without toggling, the toggle
+// itself still fires exactly once. Settings: like the
+// original fork, a top-left entry on the host settings page
+// pushes our settings page; its one switch (open-app
+// autoplay, default on) persists in NSUserDefaults.
+static NSString *const kAutoplayDefaultsKey =
+    @"YingziPlayer.autoplayOnLaunch";
+static BOOL YZAutoplayEnabled(void) {
+    id v = [[NSUserDefaults standardUserDefaults]
+        objectForKey:kAutoplayDefaultsKey];
+    return v ? [v boolValue] : YES;
+}
 // v1.5.97 REVERT per user tradeoff: back to the v1.5.84
 // state (rotation good everywhere; native-landscape return
 // has a one/few-frame flash, tolerated). Later attempts to
@@ -974,6 +995,62 @@ static NSUInteger YZMusicLibraryContext(void) {
     return (NSUInteger)meta;
 }
 
+#pragma mark - Settings page
+
+/// Our settings page, pushed from the top-left entry injected
+/// into the host settings page (the original fork's route).
+/// One switch for now: open-app autoplay. No explanatory
+/// small print -- the row label is the explanation.
+@interface YZSettingsViewController : UIViewController
+@end
+
+@implementation YZSettingsViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"影子播放器";
+    self.view.backgroundColor =
+        [UIColor systemGroupedBackgroundColor];
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor =
+        [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 12;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:card];
+    UILabel *label = [[UILabel alloc] init];
+    label.text = @"打开自动播放";
+    label.font = [UIFont systemFontOfSize:17];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:label];
+    UISwitch *toggle = [[UISwitch alloc] init];
+    toggle.on = YZAutoplayEnabled();
+    [toggle addTarget:self action:@selector(autoplayToggled:)
+        forControlEvents:UIControlEventValueChanged];
+    toggle.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:toggle];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [card.topAnchor constraintEqualToAnchor:safe.topAnchor
+            constant:20],
+        [card.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor
+            constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor
+            constant:-16],
+        [card.heightAnchor constraintEqualToConstant:56],
+        [label.leadingAnchor constraintEqualToAnchor:card.leadingAnchor
+            constant:16],
+        [label.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+        [toggle.trailingAnchor constraintEqualToAnchor:card.trailingAnchor
+            constant:-16],
+        [toggle.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+    ]];
+}
+- (void)autoplayToggled:(UISwitch *)toggle {
+    [[NSUserDefaults standardUserDefaults]
+        setBool:toggle.on forKey:kAutoplayDefaultsKey];
+    YZLog(@"settings: autoplayOnLaunch=%d", toggle.on);
+}
+@end
+
 #pragma mark - Lyric capture
 
 @interface YZPlugin : NSObject
@@ -1062,6 +1139,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL swipeActive;
 @property (nonatomic, assign) CGPoint swipeStart;
 @property (nonatomic, assign) BOOL launchSequenceDone;
+@property (nonatomic, assign) BOOL autoplayDone;
+@property (nonatomic, assign) NSInteger autoplayAttempts;
 // Player was open when the host rotated to landscape (shake-to-
 // rotate Cover Flow): suspended until portrait returns.
 @property (nonatomic, assign) BOOL landscapeSuspendedPlayer;
@@ -2770,6 +2849,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.tabs = [self findTabsIn:window.rootViewController];
         if (!self.tabs) return;
     }
+    [self injectSettingsEntryIfNeeded:window];
     // Manual-landscape watchdog + state hygiene (v1.5.49).
     // Every path out of manual landscape -- shake-back, native
     // handle close, entry failure, stuck exit -- must restore
@@ -3204,7 +3284,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     // until startup has settled.
     self.precacheNotBefore =
         [NSDate date].timeIntervalSince1970 + 5.0;
-    YZLog(@"launch: main UI ready, opening player; autoplay in 2.5s");
+    YZLog(@"launch: main UI ready, opening player; autoplay=%d",
+          YZAutoplayEnabled());
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
         (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (![self isPlayerOpen] &&
@@ -3212,40 +3293,123 @@ static NSUInteger YZMusicLibraryContext(void) {
             [self openPlayer];
         }
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self autoplayOnce];
-    });
+    if (YZAutoplayEnabled()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(2.5 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            [self autoplayAttempt];
+        });
+    } else {
+        self.autoplayDone = YES;
+        YZLog(@"autoplay: disabled in settings, skipping");
+    }
 }
 
-/// Single autoplay attempt only. v1.4 retried togglePlayPause
-/// every 2s while the host was still asynchronously re-resolving
-/// the restored session; repeated toggles racing that state
-/// machine corrupted a Swift concurrency continuation (SIGBUS,
-/// pc=0xb6e8e26d). One toggle after restore, then user control;
-/// any failure just gives up and logs.
-- (void)autoplayOnce {
+/// Autoplay: poll readiness, toggle exactly once. v1.4
+/// retried togglePlayPause every 2s while the host was still
+/// asynchronously re-resolving the restored session; repeated
+/// toggles racing that state machine corrupted a Swift
+/// concurrency continuation (SIGBUS). Polling here never
+/// toggles -- it only re-checks service/track/fn readiness --
+/// and the single toggle fires when all are ready and the
+/// host is not playing. Decision authority is the host
+/// isPlaying alone: device logs showed the NowPlaying rate
+/// surviving from the previous session (ratePlaying=1,
+/// hostPlaying=0) and the old either-signal check therefore
+/// never toggled at all.
+- (void)autoplayAttempt {
+    if (self.autoplayDone) return;
+    if (!YZAutoplayEnabled()) {
+        self.autoplayDone = YES;
+        YZLog(@"autoplay: disabled in settings, skipping");
+        return;
+    }
     YZResolveBridge();
     id svc = YZPlayerService();
     NSInteger trackID = svc ? [YZBridge currentTrackID:svc] : 0;
     BOOL hostPlaying = svc && [YZBridge isPlaying:svc];
-    BOOL ratePlaying = [self isPlaying];
     BOOL fnOK = gToggle && YZInTextSegment(gToggle);
-    YZLog(@"autoplay once svc=%p fn=0x%lx fnOK=%d track=%ld "
+    self.autoplayAttempts += 1;
+    YZLog(@"autoplay attempt=%ld svc=%p fnOK=%d track=%ld "
           @"hostPlaying=%d ratePlaying=%d",
-          svc, (unsigned long)gToggle, fnOK, (long)trackID,
-          hostPlaying, ratePlaying);
-    if (hostPlaying || ratePlaying) {
+          (long)self.autoplayAttempts, svc, fnOK, (long)trackID,
+          hostPlaying, [self isPlaying]);
+    if (hostPlaying) {
+        // Host/user already started playback; never toggle.
+        self.autoplayDone = YES;
         YZLog(@"autoplay: already playing, no toggle");
         return;
     }
     if (!svc || !fnOK || trackID == 0) {
-        YZLog(@"autoplay: gave up (svc/fn/track not ready), no retry");
+        if (self.autoplayAttempts >= 12) {
+            self.autoplayDone = YES;
+            YZLog(@"autoplay: gave up after %ld attempts "
+                  @"(svc/fn/track not ready)",
+                  (long)self.autoplayAttempts);
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(1.5 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            [self autoplayAttempt];
+        });
         return;
     }
+    self.autoplayDone = YES;
     YZLog(@"autoplay: toggling once");
     YZTogglePlayPause();
     YZLog(@"autoplay: toggle returned");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        id s2 = YZPlayerService();
+        YZLog(@"autoplay verify hostPlaying=%d ratePlaying=%d",
+              s2 && [YZBridge isPlaying:s2], [self isPlaying]);
+    });
+}
+
+/// Settings entry, original-fork route: a top-left button on
+/// the host settings page pushes our settings page. The host
+/// settings sheet is a SwiftUI NavigationStack titled 设置;
+/// inject only on its root page and only when the left slot
+/// is empty, so subpage back buttons are never clobbered.
+- (void)injectSettingsEntryIfNeeded:(UIWindow *)window {
+    UIViewController *vc = window.rootViewController;
+    while (vc.presentedViewController) {
+        vc = vc.presentedViewController;
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            UINavigationController *nav =
+                (UINavigationController *)vc;
+            if (nav.viewControllers.count != 1) continue;
+            UIViewController *top = nav.topViewController;
+            if (![top.title isEqualToString:@"设置"] &&
+                ![top.navigationItem.title isEqualToString:@"设置"])
+                continue;
+            if (top.navigationItem.leftBarButtonItem) return;
+            UIBarButtonItem *entry = [[UIBarButtonItem alloc]
+                initWithTitle:@"插件"
+                style:UIBarButtonItemStylePlain
+                target:self
+                action:@selector(openPluginSettings:)];
+            top.navigationItem.leftBarButtonItem = entry;
+            YZLog(@"settings: entry injected");
+            return;
+        }
+    }
+}
+
+- (void)openPluginSettings:(UIBarButtonItem *)sender {
+    UIWindow *window = [self hostWindow];
+    UIViewController *vc = window.rootViewController;
+    while (vc.presentedViewController) {
+        vc = vc.presentedViewController;
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            YZSettingsViewController *settings =
+                [[YZSettingsViewController alloc] init];
+            [(UINavigationController *)vc
+                pushViewController:settings animated:YES];
+            return;
+        }
+    }
 }
 
 - (void)hideNativeChrome {
@@ -3695,8 +3859,14 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// flash), but a cached symbol with a cleared image (wide
 /// tab-page form nils the window icon) must be restored.
 - (void)syncCapsulePlayIcons {
+    // Host isPlaying is authoritative; the NowPlaying rate
+    // can be stale from the previous session at launch and
+    // showed a pause glyph over a paused track.
+    id svc = YZPlayerService();
+    BOOL playing = svc ? [YZBridge isPlaying:svc]
+                       : [self isPlaying];
     NSString *symbol =
-        [self isPlaying] ? @"pause.fill" : @"play.fill";
+        playing ? @"pause.fill" : @"play.fill";
     UIButton *buttons[2] = {self.capsulePlay,
                             self.playerCapsulePlay};
     NSString *cached[2] = {self.capsulePlaySymbol,
