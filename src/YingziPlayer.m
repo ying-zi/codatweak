@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.69";
+static NSString *const kVersion = @"YingziPlayer v1.5.70";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -1073,6 +1073,20 @@ static NSUInteger YZMusicLibraryContext(void) {
 // visible, then fades (fixed-delay fade revealed the tab
 // page between dismiss and native presentation, 9.0s).
 @property (nonatomic, assign) NSTimeInterval nativeFadeDeadline;
+// v1.5.70: NO rigid cover rides the rotation. Frame-by-frame
+// (44s recording) every portrait->landscape showed the
+// snapshot diagonal with black corners, then the landscape
+// tab, then native; every staged return showed a diagonal
+// split. Window subviews rotate WITH the interface in the
+// guest, so any rigid portrait cover must diagonal. Pages
+// themselves re-layout during system rotation (native pages
+// never show black corners), so: custom page rides the
+// rotation to landscape, native page rides it back to
+// portrait, and the snapshot cover is taken only AFTER
+// landing, in target coordinates, to hide the page swap.
+@property (nonatomic, assign) BOOL pendingPortraitHandoff;
+@property (nonatomic, assign) NSTimeInterval portraitHandoffAt;
+@property (nonatomic, assign) NSTimeInterval portraitFadeDeadline;
 @property (nonatomic, strong) UIView *rotationBackdrop;
 @property (nonatomic, assign) NSTimeInterval orientationTransitionUntil;
 @property (nonatomic, assign) NSTimeInterval lastNativeOpenAssertAt;
@@ -1771,24 +1785,10 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
     // Landed landscape FIRST, swap pages only now: native
     // opens directly in landscape form, its portrait form
-    // never exists on screen. Snapshot+backdrop move to the
-    // window front and fade over the native sheet entry.
-    UIView *snap = self.rotationSnapshot;
-    UIView *backdrop = self.rotationBackdrop;
-    CGPoint centre = CGPointMake(window.bounds.size.width / 2.0,
-                                 window.bounds.size.height / 2.0);
-    if (backdrop) {
-        [window addSubview:backdrop];
-        backdrop.center = centre;
-        backdrop.transform = CGAffineTransformIdentity;
-        backdrop.alpha = 1;
-    }
-    if (snap) {
-        [window addSubview:snap];
-        snap.center = centre;
-        snap.transform = CGAffineTransformIdentity;
-        snap.alpha = 1;
-    }
+    // never exists on screen. Snapshot taken NOW, in
+    // landscape coordinates, covers dismiss+open and fades
+    // over the native sheet entry; it never rotates.
+    [self stageRotationSnapshot];
     self.landscapeSuspendedPlayer = YES;
     [self dismissPlayerAnimated:NO completion:nil];
     self.nativeOpenRequested = YES;
@@ -1807,6 +1807,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 
 - (void)clearRotationSnapshot {
     self.nativeFadeDeadline = 0;
+    self.portraitFadeDeadline = 0;
     [self.rotationSnapshot removeFromSuperview];
     self.rotationSnapshot = nil;
     [self.rotationBackdrop removeFromSuperview];
@@ -1879,6 +1880,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.orientationAcceptedAt = now;
     self.orientationTransitionUntil = now + 0.9;
     if (wantsLandscape) {
+        self.pendingPortraitHandoff = NO;
         [self clearPortraitPin];
         if ([self isPlayerOpen]) {
             // Player page stays the player page across the
@@ -1901,12 +1903,16 @@ static NSUInteger YZMusicLibraryContext(void) {
             // still identical). Custom page + snapshot ride
             // the rotation; finishLandscapeHandoff swaps
             // pages after landing, native opens landscape.
-            [self stageRotationSnapshot];
+            // v1.5.70: no snapshot before rotation (rigid
+            // cover = diagonal + black corners, every
+            // cycle in the 44s recording). Our modal page
+            // re-layouts through the system rotation like a
+            // native page; cover is taken after landing.
             self.bar.hidden = YES;
             self.pendingLandscapeHandoff = YES;
             self.nativeOpenRequested = NO;
-            YZLog(@"orientation: landscape handoff deferred "
-                  @"until rotation lands");
+            YZLog(@"orientation: custom page rides rotation, "
+                  @"handoff after landing");
         }
         return NO;
     }
@@ -1928,13 +1934,14 @@ static NSUInteger YZMusicLibraryContext(void) {
             [YZBridge nativePlayerShown:svc]);
         if (nativeShown) {
             self.landscapePageIsPlayer = YES;
-            if (nativeVC && [self prepareDirectNativeReturn]) {
-                YZLog(@"native return: direct, host portrait "
-                      @"request passes");
-            } else {
-                YZLog(@"native return: no presented VC, "
-                      @"host fallback");
-            }
+            // v1.5.70: native page rides the rotation back
+            // (re-layouts, no diagonal split); swap to the
+            // custom page after landing under a snapshot
+            // taken in portrait coordinates.
+            self.pendingPortraitHandoff = YES;
+            self.portraitHandoffAt = now;
+            YZLog(@"native return: native page rides "
+                  @"rotation, handoff after landing");
         }
     }
     return NO;
@@ -1950,141 +1957,33 @@ static NSUInteger YZMusicLibraryContext(void) {
         ? presented : nil;
 }
 
-/// Native-landscape return, direct (v1.5.64): stage the
-/// custom page upright under the native page, then let the
-/// host portrait request pass so ONE system rotation lands
-/// portrait and the host pins its own state. No intermediate
-/// crossfade page, no plugin re-request.
-- (BOOL)prepareDirectNativeReturn {
+/// Landed portrait with the native page up: snapshot it in
+/// portrait coordinates, then let the tick restore close
+/// native and present the custom page under the cover.
+- (void)finishPortraitHandoff {
+    if (!self.pendingPortraitHandoff) return;
+    self.pendingPortraitHandoff = NO;
     UIWindow *window = [self hostWindow];
-    UIViewController *vc = [self nativePresentedVC];
-    if (!window || !vc || self.nativeReturnActive ||
-        self.portraitRestoreUntil >
-            [NSDate timeIntervalSinceReferenceDate]) return NO;
-    CGSize b = window.bounds.size; // landscape W x H
-    UIInterfaceOrientation io =
-        window.windowScene.interfaceOrientation;
-    // Portrait content in a landscapeRight window is rotated
-    // -90 to sit upright (landscapeLeft: +90).
-    CGFloat angle = (io == UIInterfaceOrientationLandscapeLeft)
-        ? M_PI_2 : -M_PI_2;
-    ++self.nativeReturnGeneration;
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    self.nativeReturnActive = YES;
-    self.nativeReturnRotationStarted = NO;
-    self.nativeReturnDeadline = now + 4.0;
-    self.orientationAcceptedAt = now;
-    YZLog(@"native return: direct stage io=%ld angle=%.2f",
-          (long)io, angle);
-    // Custom player as restore overlay, portrait-sized and
-    // rotated upright under the native page, fading in.
-    [self ensurePlayerVC];
-    [self resetPlayerViewForReuse];
-    self.fullLyrics = NO;
-    self.lastFullIndex = -2;
-    [self startDisplayLink];
-    UIView *page = self.playerVC.view;
-    page.autoresizingMask = UIViewAutoresizingNone;
-    page.bounds = CGRectMake(0, 0, b.height, b.width);
-    page.center = CGPointMake(b.width / 2.0, b.height / 2.0);
-    page.transform = CGAffineTransformMakeRotation(angle);
-    page.alpha = 0;
-    page.hidden = NO;
-    // Square backdrop, long-side sized, cover image: covers
-    // rotation corners under the still page. v1.5.68: page
-    // and backdrop go ABOVE the native presentation
-    // container, not below it -- below, the container's
-    // opaque black background hid the staged page and the
-    // rotating black rect showed four black corners
-    // (user: same as before). Cover image, not a flat
-    // near-black tint, so corners read as the page itself.
-    [self.rotationBackdrop removeFromSuperview];
-    UIImageView *backdrop = [[UIImageView alloc] init];
-    CGFloat side = MAX(b.width, b.height) + 80;
-    backdrop.bounds = CGRectMake(0, 0, side, side);
-    backdrop.center = CGPointMake(b.width / 2.0, b.height / 2.0);
-    backdrop.transform = CGAffineTransformMakeRotation(angle);
-    backdrop.contentMode = UIViewContentModeScaleAspectFill;
-    backdrop.clipsToBounds = YES;
-    backdrop.image = self.capsuleCover.image ?: self.pendingCover;
-    backdrop.backgroundColor =
-        YZCoverBottomColor(backdrop.image) ?: [UIColor blackColor];
-    backdrop.alpha = 0;
-    backdrop.userInteractionEnabled = NO;
-    self.rotationBackdrop = backdrop;
-    [window addSubview:backdrop];
-    [window addSubview:page];
-    [self refreshPlayer];
-    // Bar in portrait form, rotated with the page, fading in
-    // together (never rebuilt after landing: v1.5.50 flash).
-    if (!self.bar) [self buildBar];
-    if (self.bar.superview != window) [window addSubview:self.bar];
-    CGFloat diameter = b.height * 0.15;
-    self.barDiameter = diameter;
-    self.bar.bounds = CGRectMake(0, 0, b.height, diameter);
-    // Portrait bottom centre, mapped into landscape coords:
-    // offset from centre along the page's local +y.
-    CGFloat dy = b.width / 2.0 -
-        YZBarBottomWhitespace(34) - diameter / 2.0;
-    CGPoint off = CGPointApplyAffineTransform(
-        CGPointMake(0, dy), CGAffineTransformMakeRotation(angle));
-    self.bar.center = CGPointMake(b.width / 2.0 + off.x,
-                                  b.height / 2.0 + off.y);
-    self.bar.transform = CGAffineTransformMakeRotation(angle);
-    // Narrow player form NOW, not after landing: capsule
-    // frame/info/ring still held the wide form from the last
-    // portrait layout, so the return showed a wide capsule
-    // with title, then morphed narrow (8.25s recording).
-    CGFloat pw = b.height; // portrait width
-    CGFloat margin = pw * 0.07;
-    self.leftButton.frame =
-        CGRectMake(margin, 0, diameter, diameter);
-    self.rightButton.frame =
-        CGRectMake(pw - margin - diameter, 0, diameter, diameter);
-    for (UIButton *button in @[self.leftButton, self.rightButton]) {
-        UIView *disc = [button viewWithTag:7001];
-        disc.frame = button.bounds;
-        [button viewWithTag:7002].frame = button.bounds;
-        [self layoutGlassDisc:disc radius:diameter / 2];
-        [button viewWithTag:7002].layer.cornerRadius = diameter / 2;
+    if (!window || [self isLandscapeWindow:window]) {
+        YZLog(@"native return: handoff aborted, still landscape");
+        return;
     }
-    CGFloat capsuleWidth = pw * 0.36;
-    self.capsuleMorphGeneration++;
-    self.capsuleAnimating = NO;
-    [self.capsule.layer removeAllAnimations];
-    self.capsule.frame = CGRectMake((pw - capsuleWidth) / 2, 0,
-                                    capsuleWidth, diameter);
-    [self layoutGlassDisc:self.capsule radius:diameter / 2];
-    self.capsulePlay.frame = self.capsule.bounds;
-    [self layoutCapsuleInfo];
-    self.capsuleInfo.alpha = 0;
-    self.capsuleRing.opacity = 0;
-    self.lastCapsuleInfoAlpha = 0;
-    self.capsuleTargetWidth = capsuleWidth;
-    self.lastBarWindowWidth = pw;
-    [self refreshBar]; // play icon, player form (return active)
-    self.bar.alpha = 0;
+    [self stageRotationSnapshot];
+    self.portraitFadeDeadline =
+        [NSDate timeIntervalSinceReferenceDate] + 1.6;
+    // Bar present from the first portrait frame (recording:
+    // bar missing ~0.5s after landing at 20.5/24.5/42.5s).
+    if (!self.bar) [self buildBar];
     self.bar.hidden = NO;
-    [window bringSubviewToFront:self.bar];
-    // One stage only: the host's own portrait rotation
-    // (starting the moment this handler returns) turns the
-    // window while the native page fades out and our staged
-    // page + bar fade in, counter-rotated by
-    // willTransitionToSize so they stay visually still.
-    // The native page stays presented through the rotation
-    // (host presentation state untouched); the portrait-edge
-    // tick closes it hidden underneath our overlay and
-    // presents the same page formally, no intermediate tab.
-    [UIView animateWithDuration:0.30 delay:0
-        options:UIViewAnimationOptionCurveEaseInOut |
-            UIViewAnimationOptionBeginFromCurrentState
-        animations:^{
-            vc.view.alpha = 0;
-            page.alpha = 1;
-            backdrop.alpha = 1;
-            self.bar.alpha = 1;
-        } completion:nil];
-    return YES;
+    self.bar.alpha = 1;
+    self.bar.transform = CGAffineTransformIdentity;
+    [self layoutBarInWindow:window];
+    [self refreshBar];
+    if (self.bar.superview == window)
+        [window bringSubviewToFront:self.bar];
+    YZLog(@"native return: landed portrait, cover staged, "
+          @"swapping to custom page");
+    [self tick];
 }
 
 /// Give up the unified return and hand control back: overlay
@@ -2141,99 +2040,47 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (!self.nativeReturnActive)
         [self setPlayerLandscape:toLandscape
             reason:@"transition"];
+    self.orientationTransitionUntil =
+        [NSDate timeIntervalSinceReferenceDate] + 0.6;
     if (toLandscape) {
-        // No drawer cover (deleted v1.5.63, user cleanup):
-        // the blurred square sheet was the blank brown screen
-        // and small-snapshot window in the long recording,
-        // and it only ever appeared on autorotate leaks the
-        // geometry pin now prevents. Host landscape rotates
-        // its own pages; tick suspends ours and opens native.
         YZLog(@"transition: portrait->landscape host rotation");
-        self.orientationTransitionUntil =
-            [NSDate timeIntervalSinceReferenceDate] + 0.6;
-        UIView *snap = self.rotationSnapshot;
-        UIView *backdrop = self.rotationBackdrop;
-        if (snap && coordinator) {
-            // v1.5.67: counter-rotate with the coordinator's
-            // OWN targetTransform inverted, never a guessed
-            // angle sign. The guessed sign matched the system
-            // rotation instead of cancelling it, so the
-            // snapshot spun diagonally over black
-            // (6.5/13/23s in the recording). Inverted target
-            // keeps the snapshot visually still and
-            // full-bleed while it crossfades out.
-            // Snapshot stays OPAQUE and visually still for
-            // the whole rotation (v1.5.68); fading it during
-            // rotation revealed the page underneath turning.
-            // Swap to native only in the completion.
-            // Window-level snapshot: system rotation does not
-            // touch it, so transform stays identity and the
-            // page is visually still. Only the centre moves
-            // to the new bounds centre (axes swap; physical
-            // screen centre is the same point).
-            snap.transform = CGAffineTransformIdentity;
-            backdrop.transform = CGAffineTransformIdentity;
-            [coordinator animateAlongsideTransition:
-                ^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-                CGPoint centre = CGPointMake(size.width / 2.0,
-                                             size.height / 2.0);
-                snap.center = centre;
-                backdrop.center = centre;
-            } completion:^(id ctx) {
-                [self finishLandscapeHandoff];
-            }];
-        } else if (snap) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.45 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                [self finishLandscapeHandoff];
-            });
+        if (self.pendingLandscapeHandoff && [self isPlayerOpen]) {
+            // Our page re-layouts with the rotation (bounds
+            // are target-sized inside alongside animations);
+            // swap to native only in the completion.
+            if (coordinator) {
+                [coordinator animateAlongsideTransition:
+                    ^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                    [self refreshPlayer];
+                } completion:^(id ctx) {
+                    [self finishLandscapeHandoff];
+                }];
+            } else {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(0.45 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    [self finishLandscapeHandoff];
+                });
+            }
         }
-    } else if (self.nativeReturnActive &&
-               !self.nativeReturnRotationStarted) {
-        // Unified native return: the custom page is already
-        // up, rotated upright in landscape coordinates.
-        // Counter-animate its transform to identity alongside
-        // the system rotation so it stays visually still
-        // while the interface turns under it -- the same
-        // still-page crossfade landing.
-        self.nativeReturnRotationStarted = YES;
-        UIView *page = self.playerVC.view;
-        UIView *bar = self.bar;
-        UIView *backdrop = self.rotationBackdrop;
-        YZLog(@"native return: overlay held still in window");
-        // v1.5.69: page/bar/backdrop are WINDOW subviews;
-        // the system rotation does not rotate them, so they
-        // are already visually still at their staged angle.
-        // Animating transform to identity alongside (old
-        // code) visibly rotated them diagonal with black
-        // corners (10.5/20.0/23.5/37.0s recording). Hold
-        // everything; only at completion, when window bounds
-        // are portrait again, reset to portrait geometry.
+    } else if (self.pendingPortraitHandoff) {
+        YZLog(@"transition: landscape->portrait, native rides");
         if (coordinator) {
             [coordinator animateAlongsideTransition:nil
                 completion:^(id ctx) {
-                page.transform = CGAffineTransformIdentity;
-                page.bounds = CGRectMake(0, 0,
-                    size.width, size.height);
-                page.center = CGPointMake(size.width / 2.0,
-                                          size.height / 2.0);
-                bar.transform = CGAffineTransformIdentity;
-                if (backdrop) {
-                    backdrop.transform =
-                        CGAffineTransformIdentity;
-                    backdrop.center =
-                        CGPointMake(size.width / 2.0,
-                                    size.height / 2.0);
-                }
-                [self tick];
+                [self finishPortraitHandoff];
             }];
+        } else {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.45 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                [self finishPortraitHandoff];
+            });
         }
     } else {
         YZLog(@"transition: landscape->portrait direct, no cover");
     }
 }
-
 - (void)tick {
     YZEnsureOrientationPinInstalled();
     UIWindow *window = [self hostWindow];
@@ -2409,6 +2256,15 @@ static NSUInteger YZMusicLibraryContext(void) {
         }
         return;
     }
+    if (self.pendingPortraitHandoff) {
+        // Rotation to portrait in flight; native page is
+        // re-layouting. Do not close/open anything until the
+        // coordinator completion (watchdog 1.0s).
+        if ([NSDate timeIntervalSinceReferenceDate] -
+                self.portraitHandoffAt > 1.0)
+            [self finishPortraitHandoff];
+        return;
+    }
     // Host modal/sheet (settings etc.) presented: hide our bar
     // so it does not cover the sheet's bottom. Our own player
     // (and sheets it presents) keeps the bar. Generic presented-
@@ -2530,7 +2386,34 @@ static NSUInteger YZMusicLibraryContext(void) {
                   ? @"custom player" : @"same tab");
         self.landscapeSuspendedPlayer = NO;
         self.nativeOpenRequested = NO;
-        [self clearRotationSnapshot];
+        // Portrait cover (staged after landing) must survive
+        // until the custom page is presented under it.
+        if (self.portraitFadeDeadline == 0)
+            [self clearRotationSnapshot];
+    }
+    if (self.rotationSnapshot && self.portraitFadeDeadline > 0) {
+        [window bringSubviewToFront:self.rotationBackdrop];
+        [window bringSubviewToFront:self.rotationSnapshot];
+        if (self.bar.superview == window)
+            [window bringSubviewToFront:self.bar];
+        if ([self isPlayerOpen] ||
+            [NSDate timeIntervalSinceReferenceDate] >
+                self.portraitFadeDeadline) {
+            self.portraitFadeDeadline = 0;
+            UIView *snapP = self.rotationSnapshot;
+            UIView *backP = self.rotationBackdrop;
+            YZLog(@"native return: custom visible=%d, fading cover",
+                  [self isPlayerOpen]);
+            [UIView animateWithDuration:0.30 delay:0
+                options:UIViewAnimationOptionCurveEaseOut
+                animations:^{
+                    snapP.alpha = 0;
+                    backP.alpha = 0;
+                } completion:^(BOOL done) {
+                    if (self.rotationSnapshot == snapP)
+                        [self clearRotationSnapshot];
+                }];
+        }
     }
     if (self.portraitRestoreUntil > 0) {
         id svc = YZPlayerService();
