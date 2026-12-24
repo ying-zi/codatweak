@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.25";
+static NSString *const kVersion = @"YingziPlayer v1.5.26";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1018,6 +1018,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 // destination page has settled, then fades out (v1.5.25).
 @property (nonatomic, strong) UIView *transitionCover;
 @property (nonatomic, assign) NSTimeInterval transitionCoverRemoveAt;
+@property (nonatomic, assign) BOOL transitionCoverRemovalScheduled;
 @property (nonatomic, assign) NSTimeInterval transitionTickAt;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
@@ -1555,27 +1556,35 @@ static NSUInteger YZMusicLibraryContext(void) {
     cover.userInteractionEnabled = NO;
     cover.autoresizingMask = UIViewAutoresizingFlexibleWidth |
         UIViewAutoresizingFlexibleHeight;
-    UIView *snap = view ? [view snapshotViewAfterScreenUpdates:NO]
-                        : nil;
-    if (snap && snap.bounds.size.width > 0 &&
-        snap.bounds.size.height > 0) {
-        // Aspect-fill the window: a portrait snapshot covering a
-        // landscape window crops top/bottom instead of stretching.
-        CGFloat scale = MAX(window.bounds.size.width /
-                                snap.bounds.size.width,
-                            window.bounds.size.height /
-                                snap.bounds.size.height);
-        snap.center = CGPointMake(window.bounds.size.width / 2,
-                                  window.bounds.size.height / 2);
-        snap.transform = CGAffineTransformMakeScale(scale, scale);
-        snap.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
-            UIViewAutoresizingFlexibleRightMargin |
-            UIViewAutoresizingFlexibleTopMargin |
-            UIViewAutoresizingFlexibleBottomMargin;
+    // Snapshot the whole window, not just the player view: the
+    // bottom bar is a separate window subview, and fading onto
+    // a live page whose bar was missing from the snapshot read
+    // as a flash on portrait return (v1.5.26).
+    UIView *snap = [window snapshotViewAfterScreenUpdates:NO];
+    if (!snap && view) {
+        snap = [view snapshotViewAfterScreenUpdates:NO];
+    }
+    if (snap) {
+        // Full-bleed and resizing WITH the window (v1.5.26):
+        // v1.5.25 pinned the snapshot at its captured portrait
+        // size with flexible margins, so once the window bounds
+        // swapped to landscape it sat as a portrait card in the
+        // middle with black on both sides, hard-turning instead
+        // of rotating like a native page. Flexible size +
+        // aspect-fill contents gravity keeps it covering the
+        // whole window through the rotation, cropping instead
+        // of stretching, no black edges.
+        snap.frame = cover.bounds;
+        snap.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+            UIViewAutoresizingFlexibleHeight;
+        snap.contentMode = UIViewContentModeScaleAspectFill;
+        snap.clipsToBounds = YES;
+        snap.layer.contentsGravity = kCAGravityResizeAspectFill;
         [cover addSubview:snap];
     }
     [window addSubview:cover];
     self.transitionCover = cover;
+    self.transitionCoverRemovalScheduled = NO;
     // Safety: never strand the cover if the destination page
     // never appears; settle paths schedule an earlier removal.
     self.transitionCoverRemoveAt =
@@ -1584,13 +1593,15 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)scheduleTransitionCoverRemovalAfter:(NSTimeInterval)delay {
-    if (!self.transitionCover) return;
-    NSTimeInterval at =
+    // Once per cover: tick re-asserts this every pass while the
+    // destination is visible, and taking the earliest time
+    // (v1.5.25) faded the cover before the page underneath had
+    // settled -- the quick flash after portrait return.
+    if (!self.transitionCover ||
+        self.transitionCoverRemovalScheduled) return;
+    self.transitionCoverRemovalScheduled = YES;
+    self.transitionCoverRemoveAt =
         [NSDate timeIntervalSinceReferenceDate] + delay;
-    if (self.transitionCoverRemoveAt == 0 ||
-        at < self.transitionCoverRemoveAt) {
-        self.transitionCoverRemoveAt = at;
-    }
 }
 
 - (void)updateTransitionCover {
@@ -1602,7 +1613,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.transitionCover = nil;
     self.transitionCoverRemoveAt = 0;
     YZLog(@"transition: cover fading out");
-    [UIView animateWithDuration:0.18 animations:^{
+    [UIView animateWithDuration:0.28 animations:^{
         cover.alpha = 0;
     } completion:^(BOOL finished) {
         [cover removeFromSuperview];
@@ -1673,7 +1684,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             if (foreignPresented) {
                 // Native cover is presenting under our snapshot;
                 // fade once its slide-up has settled.
-                [self scheduleTransitionCoverRemovalAfter:0.55];
+                [self scheduleTransitionCoverRemovalAfter:0.85];
             }
             if (!self.landscapeNativeWasShown) {
                 YZLog(@"landscape: native player opened");
@@ -1822,7 +1833,11 @@ static NSUInteger YZMusicLibraryContext(void) {
                 if (w && self.transitionCover) {
                     [w bringSubviewToFront:self.transitionCover];
                 }
-                [self scheduleTransitionCoverRemovalAfter:0.3];
+                // Cover removal is scheduled from the
+                // presentation completion (openPlayerAnimated),
+                // after the live page has settled under it;
+                // scheduling here faded mid-presentation and
+                // flashed (v1.5.26).
             } else if (!self.portraitRestoreToPlayer) {
                 [self hideRestoreOverlay];
                 // Same tab page as landscape: stay put, just
@@ -2462,7 +2477,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             }
             if (window && strongSelf.transitionCover) {
                 [window bringSubviewToFront:strongSelf.transitionCover];
-                [strongSelf scheduleTransitionCoverRemovalAfter:0.25];
+                [strongSelf scheduleTransitionCoverRemovalAfter:0.45];
             }
         }];
 }
