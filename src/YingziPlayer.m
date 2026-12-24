@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.49";
+static NSString *const kVersion = @"YingziPlayer v1.5.50";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1850,6 +1850,17 @@ static NSUInteger YZMusicLibraryContext(void) {
         [self.playerVC.view.superview isKindOfClass:[UIWindow class]];
 }
 
+/// The bar keeps its player-page form (narrow capsule, play
+/// icon, no info/ring) through the whole manual-landscape
+/// round trip. Keying the form off isPlayerOpen alone made
+/// the capsule morph wide while the native page was up and
+/// morph back on return -- the bar visibly rebuilt itself
+/// and flashed on the way back (v1.5.50, user diagnosis).
+- (BOOL)barInPlayerForm {
+    return [self isPlayerOpen] || [self restoreOverlayPresent] ||
+        self.manualLandscape || self.manualExiting;
+}
+
 - (void)restoreManualNativeView:(UIViewController *)vc {
     if (!vc) return;
     UIView *view = vc.view;
@@ -2189,6 +2200,14 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (w) {
             [self showRestoreOverlayInWindow:w];
             self.playerVC.view.alpha = 0;
+            // Bar stays mounted in the window the whole round
+            // trip; it only fades back in with the player page.
+            // Unhiding/rebuilding it after recovery (and the
+            // capsule width morph) was the return flash.
+            [self layoutBarInWindow:w];
+            self.bar.alpha = 0;
+            self.bar.hidden = NO;
+            [w bringSubviewToFront:self.bar];
             UIView *container = vc.view.superview;
             while (container && container.superview != w)
                 container = container.superview;
@@ -2203,6 +2222,7 @@ static NSUInteger YZMusicLibraryContext(void) {
                 vc.view.transform = CGAffineTransformIdentity;
                 vc.view.alpha = 0;
                 self.playerVC.view.alpha = 1;
+                self.bar.alpha = 1;
             } completion:^(BOOL finished) {
                 finish();
             }];
@@ -2510,7 +2530,8 @@ static NSUInteger YZMusicLibraryContext(void) {
             }
         }
     }
-    self.bar.hidden = foreignModal;
+    self.bar.hidden = foreignModal && !self.manualExiting;
+    if (!self.manualExiting && self.bar.alpha < 1) self.bar.alpha = 1;
     [self startDisplayLink];
     // Do not scan/mutate host bottom views while a manual
     // landscape page or foreign modal owns the screen; the
@@ -2975,7 +2996,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     // Other pages: widen to 54% for cover + title/artist;
     // gaps to the side circles shrink to ~2.5% like QQ simple.
     CGFloat capsuleWidth = width *
-        ([self isPlayerOpen] ? 0.36 : 0.54);
+        ([self barInPlayerForm] ? 0.36 : 0.54);
     CGFloat margin = width * 0.07;
     CGFloat barY = height - YZBarBottomWhitespace(safeBottom) - diameter;
     self.bar.frame = CGRectMake(0, barY, width, diameter);
@@ -3145,7 +3166,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)refreshBar {
-    BOOL playerOpen = [self isPlayerOpen];
+    BOOL playerOpen = [self barInPlayerForm];
     if (playerOpen) {
         if (self.capsuleMarqueeKey) {
             self.capsuleMarqueeKey = nil;
@@ -3349,7 +3370,11 @@ static NSUInteger YZMusicLibraryContext(void) {
     if ([self isPlayerOpen] || [self foreignPresentedVC]) return;
     [self ensurePlayerVC];
     [self resetPlayerViewForReuse];
-    [self hideRestoreOverlay];
+    // If the player view is up as the restore overlay, leave
+    // it mounted: presentation re-parents the same view, so
+    // the page never leaves the screen. Removing it first
+    // exposed the home tab for a frame (v1.5.50 return flash).
+    if (![self restoreOverlayPresent]) [self hideRestoreOverlay];
     self.fullLyrics = NO;
     self.lastFullIndex = -2;
     [self startDisplayLink];
