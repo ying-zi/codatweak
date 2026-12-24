@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.71";
+static NSString *const kVersion = @"YingziPlayer v1.5.72";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -1730,11 +1730,97 @@ static NSUInteger YZMusicLibraryContext(void) {
         }];
 }
 
+/// Square cover backdrop UNDER the root view, staged the
+/// moment a shake is accepted: mid-rotation the interface
+/// rectangle leaves the corners uncovered (black corners in
+/// every recording); a square larger than the long edge
+/// fills them with blurred cover instead. Removed with the
+/// handoff cover, or by watchdog on direct rotations.
+- (void)stageCornerBackdrop {
+    UIWindow *window = [self hostWindow];
+    if (!window || self.rotationBackdrop) return;
+    CGSize b = window.bounds.size;
+    UIImageView *backdrop = [[UIImageView alloc] init];
+    CGFloat side = MAX(b.width, b.height) + 160;
+    backdrop.bounds = CGRectMake(0, 0, side, side);
+    backdrop.center = CGPointMake(b.width / 2.0, b.height / 2.0);
+    backdrop.autoresizingMask = UIViewAutoresizingNone;
+    backdrop.contentMode = UIViewContentModeScaleAspectFill;
+    backdrop.clipsToBounds = YES;
+    UIImage *cover = self.capsuleCover.image ?: self.pendingCover;
+    backdrop.image = YZBlurredBackgroundImage(cover) ?: cover;
+    backdrop.backgroundColor =
+        YZCoverBottomColor(cover) ?: [UIColor blackColor];
+    backdrop.userInteractionEnabled = NO;
+    [window insertSubview:backdrop atIndex:0];
+    self.rotationBackdrop = backdrop;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(2.5 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf.rotationBackdrop == backdrop &&
+            !strongSelf.rotationSnapshot &&
+            !strongSelf.pendingLandscapeHandoff &&
+            !strongSelf.pendingPortraitHandoff) {
+            [backdrop removeFromSuperview];
+            strongSelf.rotationBackdrop = nil;
+        }
+    });
+}
+
+/// Force one geometry request to the shared orientation,
+/// bypassing the sync guards: log 06:00:03 the accepted
+/// portrait request never rotated the host (native page had
+/// just opened) and only the host's second detection 2s
+/// later did. Retry once the rotation should have started.
+- (void)forceSyncHostOrientationWithReason:(NSString *)reason {
+    UIWindow *window = [self hostWindow];
+    if (!window) return;
+    if ([self isLandscapeWindow:window] == self.playerLandscape)
+        return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - self.orientationSyncAt < 0.8) return;
+    self.orientationSyncAt = now;
+    if (self.playerLandscape) [self clearPortraitPin];
+    Class prefsClass = NSClassFromString(
+        @"UIWindowSceneGeometryPreferencesIOS");
+    UIWindowScene *scene = window.windowScene;
+    if (!prefsClass || !scene) return;
+    UIInterfaceOrientationMask mask = self.playerLandscape
+        ? UIInterfaceOrientationMaskLandscape
+        : UIInterfaceOrientationMaskPortrait;
+    id prefs = ((id (*)(id, SEL, UIInterfaceOrientationMask))
+        objc_msgSend)([prefsClass alloc],
+            @selector(initWithInterfaceOrientations:), mask);
+    if (!prefs) return;
+    self.bypassNextGeometry = YES;
+    self.bypassGeometryUntil = now + 1.0;
+    YZLog(@"orientation: retry host to %@ (%@)",
+          self.playerLandscape ? @"landscape" : @"portrait",
+          reason);
+    [scene requestGeometryUpdateWithPreferences:prefs
+        errorHandler:^(NSError *error) {
+            YZLog(@"orientation: retry request failed %@",
+                  error.localizedDescription);
+        }];
+}
+
 - (void)stageRotationSnapshot {
     UIWindow *window = [self hostWindow];
     if (!window || self.rotationSnapshot) return;
-    UIView *snap = [window snapshotViewAfterScreenUpdates:NO];
-    if (!snap) return;
+    // v1.5.72: blurred cover, not a sharp window snapshot.
+    // Crossfading a sharp snapshot of the outgoing page over
+    // the incoming one double-exposed every lyric line
+    // (recording: two lyric layers each handoff). Blur has
+    // no text to ghost and still hides the page swap.
+    UIImage *coverImg = self.capsuleCover.image ?: self.pendingCover;
+    UIImageView *snap = [[UIImageView alloc] init];
+    snap.contentMode = UIViewContentModeScaleAspectFill;
+    snap.clipsToBounds = YES;
+    snap.image = YZBlurredBackgroundImage(coverImg) ?: coverImg;
+    snap.backgroundColor =
+        YZCoverBottomColor(coverImg) ?: [UIColor blackColor];
     // v1.5.69: stage as a WINDOW subview, added last so it
     // sits above the modal presentation container. Window
     // subviews are NOT rotated by the system rotation (only
@@ -1744,21 +1830,9 @@ static NSUInteger YZMusicLibraryContext(void) {
     // cancelled it: snapshot sideways + tab page revealed
     // (8.5/9.0s in the 13:40 recording).
     UIView *parent = window;
-    CGSize b = parent.bounds.size;
-    [self.rotationBackdrop removeFromSuperview];
-    UIImageView *backdrop = [[UIImageView alloc] init];
-    CGFloat side = MAX(b.width, b.height) + 80;
-    backdrop.bounds = CGRectMake(0, 0, side, side);
-    backdrop.center = CGPointMake(b.width / 2.0, b.height / 2.0);
-    backdrop.autoresizingMask = UIViewAutoresizingNone;
-    backdrop.contentMode = UIViewContentModeScaleAspectFill;
-    backdrop.clipsToBounds = YES;
-    backdrop.image = self.capsuleCover.image ?: self.pendingCover;
-    backdrop.backgroundColor =
-        YZCoverBottomColor(backdrop.image) ?: [UIColor blackColor];
-    backdrop.userInteractionEnabled = NO;
-    [parent addSubview:backdrop];
-    self.rotationBackdrop = backdrop;
+    // Corner backdrop staged at shake accept stays under the
+    // root; only stage here if this handoff had none.
+    if (!self.rotationBackdrop) [self stageCornerBackdrop];
     snap.frame = parent.bounds;
     snap.autoresizingMask = UIViewAutoresizingNone;
     snap.userInteractionEnabled = NO;
@@ -1911,6 +1985,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     [self setPlayerLandscape:wantsLandscape reason:@"shake"];
     self.orientationAcceptedAt = now;
     self.orientationTransitionUntil = now + 0.9;
+    [self stageCornerBackdrop];
     if (wantsLandscape) {
         self.pendingPortraitHandoff = NO;
         [self clearPortraitPin];
@@ -2152,6 +2227,17 @@ static NSUInteger YZMusicLibraryContext(void) {
             }
             return;
         }
+        if (self.pendingPortraitHandoff &&
+            [NSDate timeIntervalSinceReferenceDate] -
+                self.portraitHandoffAt > 0.7) {
+            // Accepted portrait request never rotated the
+            // host (log 06:00:03->05): re-ask instead of
+            // waiting for the host's second detection. The
+            // portrait watchdog below is unreachable while
+            // the window is still landscape.
+            [self forceSyncHostOrientationWithReason:
+                @"portrait handoff stalled"];
+        }
         if (self.pendingLandscapeHandoff) {
             // Rotation in flight, custom page + snapshot
             // riding it: do not suspend/open native mid-turn
@@ -2160,8 +2246,13 @@ static NSUInteger YZMusicLibraryContext(void) {
             // this is only the watchdog if it never fires.
             self.wasLandscape = YES;
             self.landscapePageIsPlayer = YES;
-            if ([NSDate timeIntervalSinceReferenceDate] -
-                    self.orientationAcceptedAt > 1.0)
+            NSTimeInterval pendingFor =
+                [NSDate timeIntervalSinceReferenceDate] -
+                self.orientationAcceptedAt;
+            if (pendingFor > 0.7 && pendingFor <= 2.2)
+                [self forceSyncHostOrientationWithReason:
+                    @"landscape handoff stalled"];
+            else if (pendingFor > 2.2)
                 [self finishLandscapeHandoff];
             return;
         }
