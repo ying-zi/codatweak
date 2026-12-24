@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.45";
+static NSString *const kVersion = @"YingziPlayer v1.5.46";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1047,6 +1047,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, weak) UIViewController *manualNativeVC;
 @property (nonatomic, assign) NSTimeInterval manualEnteredAt;
 @property (nonatomic, assign) BOOL manualExiting;
+@property (nonatomic, assign) BOOL manualAnimating;
+@property (nonatomic, strong) UIImageView *manualSnapshot;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1829,13 +1831,18 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.manualEnteredAt = [NSDate timeIntervalSinceReferenceDate];
     self.manualAngle = angle;
     YZLog(@"manual landscape: enter angle=%.2f", angle);
-    // Blurred sheet over the hand-off gap (dismiss ours,
-    // present native), removed once native is turned.
+    // Crossfade, no blurred background (v1.5.46, user scheme):
+    // crisp portrait page stays still and fades out while the
+    // native landscape page rotates in over it and fades in.
+    [self removeTransitionCoverNow];
     UIImage *img = [self renderedImageOfView:window];
-    [self showDrawerCoverInWindow:window stillImage:img
-                      drawerImage:nil
-                       targetSize:window.bounds.size
-                      coordinator:nil];
+    UIImageView *snap = [[UIImageView alloc]
+        initWithFrame:window.bounds];
+    snap.image = img;
+    snap.contentMode = UIViewContentModeScaleToFill;
+    snap.userInteractionEnabled = NO;
+    [window addSubview:snap];
+    self.manualSnapshot = snap;
     self.landscapeRevealPending = NO;
     __weak typeof(self) weakSelf = self;
     [self dismissPlayerAnimated:NO completion:^{
@@ -1852,19 +1859,36 @@ static NSUInteger YZMusicLibraryContext(void) {
                 s.manualNativeVC = vc;
                 UIWindow *w = [s hostWindow];
                 CGSize b = w.bounds.size;
+                // Portrait snapshot below the presentation
+                // container: still, fading out underneath.
+                UIView *container = vc.view.superview;
+                while (container && container.superview != w)
+                    container = container.superview;
+                if (s.manualSnapshot && container)
+                    [w insertSubview:s.manualSnapshot
+                        belowSubview:container];
                 vc.view.bounds = CGRectMake(0, 0, b.height, b.width);
                 vc.view.center = CGPointMake(b.width / 2.0,
                                              b.height / 2.0);
+                vc.view.transform = CGAffineTransformIdentity;
+                vc.view.alpha = 0;
                 [vc.view layoutIfNeeded];
-                [UIView animateWithDuration:0.45
+                s.manualAnimating = YES;
+                UIImageView *snap2 = s.manualSnapshot;
+                [UIView animateWithDuration:0.55
                     delay:0 options:UIViewAnimationOptionCurveEaseInOut
                     animations:^{
                         vc.view.transform =
                             CGAffineTransformMakeRotation(s.manualAngle);
+                        vc.view.alpha = 1;
+                        snap2.alpha = 0;
                     } completion:^(BOOL finished) {
-                        [s removeTransitionCoverNow];
+                        s.manualAnimating = NO;
+                        [snap2 removeFromSuperview];
+                        if (s.manualSnapshot == snap2)
+                            s.manualSnapshot = nil;
                     }];
-                YZLog(@"manual landscape: native page turned");
+                YZLog(@"manual landscape: crossfade in");
             });
         }
     }];
@@ -1903,18 +1927,38 @@ static NSUInteger YZMusicLibraryContext(void) {
                     [presented dismissViewControllerAnimated:NO
                                                   completion:nil];
                 }
-                [s openPlayerAnimated:YES];
+                [s openPlayerAnimated:NO];
                 [s tick];
                 if (i == 20) s.manualExiting = NO;
             });
         }
     };
     if (vc && vc.view.superview) {
-        [UIView animateWithDuration:0.45 delay:0
+        // Reverse crossfade: portrait page fades in underneath
+        // (restore overlay) while landscape page rotates back
+        // and fades out over it. No blurred background.
+        UIWindow *w = [self hostWindow];
+        if (w) {
+            [self showRestoreOverlayInWindow:w];
+            self.playerVC.view.alpha = 0;
+            UIView *container = vc.view.superview;
+            while (container && container.superview != w)
+                container = container.superview;
+            if (container)
+                [w insertSubview:self.playerVC.view
+                    belowSubview:container];
+        }
+        self.manualAnimating = YES;
+        [UIView animateWithDuration:0.55 delay:0
             options:UIViewAnimationOptionCurveEaseInOut
             animations:^{
                 vc.view.transform = CGAffineTransformIdentity;
-            } completion:^(BOOL finished) { finish(); }];
+                vc.view.alpha = 0;
+                self.playerVC.view.alpha = 1;
+            } completion:^(BOOL finished) {
+                self.manualAnimating = NO;
+                finish();
+            }];
     } else {
         finish();
     }
@@ -2033,7 +2077,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         if (!self.tabs) return;
     }
     if (self.manualLandscape && self.manualNativeVC &&
-        !self.manualExiting) {
+        !self.manualExiting && !self.manualAnimating) {
         // Keep停在横屏播放页: host layout passes can reset the
         // presented view frame/transform; re-assert swapped
         // bounds + rotation while manual landscape is active.
