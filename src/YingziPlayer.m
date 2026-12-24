@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.64";
+static NSString *const kVersion = @"YingziPlayer v1.5.65";
 // Portrait pin deadline (v1.5.54): while in the future the app
 // delegate's supported orientations are forced to portrait.
 // Defined/used by the swizzle at the bottom of this file.
@@ -1030,36 +1030,28 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) NSTimeInterval landscapeNativeOpenUntil;
 @property (nonatomic, assign) NSTimeInterval portraitRestoreUntil;
 @property (nonatomic, assign) NSTimeInterval transitionTickAt;
-@property (nonatomic, assign) BOOL manualLandscape;
-@property (nonatomic, assign) CGFloat manualAngle;
-@property (nonatomic, weak) UIViewController *manualNativeVC;
-@property (nonatomic, assign) NSTimeInterval manualEnteredAt;
-@property (nonatomic, assign) BOOL manualExiting;
-@property (nonatomic, assign) BOOL manualAnimating;
-@property (nonatomic, strong) UIImageView *manualSnapshot;
-// Manual-landscape state machine hardening (v1.5.49): entering
-// and exiting are explicit states, every async step carries a
-// generation, and a deadline watchdog guarantees no snapshot,
-// restore overlay, rotated native view or swallowed shake can
-// outlive the transition that created it.
-@property (nonatomic, assign) BOOL manualEntering;
-@property (nonatomic, assign) BOOL manualNativeSeen;
-@property (nonatomic, assign) NSInteger manualGeneration;
-@property (nonatomic, assign) NSTimeInterval manualIgnoreGeometryUntil;
-@property (nonatomic, assign) NSTimeInterval manualDeadline;
-@property (nonatomic, assign) NSTimeInterval manualSnapshotRemoveAt;
-@property (nonatomic, assign) BOOL manualNativeGeometrySaved;
-@property (nonatomic, assign) CGRect manualNativeOrigBounds;
-@property (nonatomic, assign) CGPoint manualNativeOrigCenter;
-@property (nonatomic, assign) CGFloat manualNativeOrigAlpha;
-@property (nonatomic, assign) UIViewAutoresizing manualNativeOrigAutoresizing;
-// Native-landscape return unification (v1.5.52): shake back
-// from the native player opened inside host landscape uses
-// the same crossfade as the manual path instead of letting
-// the whole interface rotate with the native page sideways.
+// SINGLE orientation truth (v1.5.65, user scheme): the player
+// page and every other page share ONE landscape/portrait
+// state, and the host interface is always synced to it.
+// Player landscape => host landscape (closing the player
+// lands on a landscape tab); player portrait => host
+// portrait (home/library/explore are portrait). A shake on
+// ANY page flips this one state and the host request passes
+// through, so host and player can never hold opposite
+// orientations. The old simulated-landscape route (host
+// portrait, native page rotated by us) is deleted: it was
+// exactly the split state that desynced on the other route.
+@property (nonatomic, assign) BOOL playerLandscape;
+@property (nonatomic, assign) NSTimeInterval orientationAcceptedAt;
+@property (nonatomic, assign) NSTimeInterval orientationSyncAt;
+// Native-landscape return: shake back from the native
+// player inside host landscape stages the custom portrait
+// page under it and lets the host's own portrait rotation
+// land both on the same portrait state.
 @property (nonatomic, assign) BOOL nativeReturnActive;
 @property (nonatomic, assign) BOOL nativeReturnRotationStarted;
 @property (nonatomic, assign) BOOL bypassNextGeometry;
+@property (nonatomic, assign) NSTimeInterval bypassGeometryUntil;
 @property (nonatomic, assign) NSInteger nativeReturnGeneration;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
 @property (nonatomic, assign) NSTimeInterval portraitPinUntil;
@@ -1528,34 +1520,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     return nil;
 }
 
-/// Render a view to a bitmap. snapshotViewAfterScreenUpdates:
-/// returns a layer-replica whose contentsGravity is ignored, so
-/// aspect-fill never applied and the black cover background
-/// showed as black triangles/corners while the window rotated
-/// (v1.5.27 device video). A real UIImage in an aspect-fill
-/// UIImageView always fills the cover frame, any orientation.
-- (UIImage *)renderedImageOfView:(UIView *)view {
-    if (!view || view.bounds.size.width < 1 ||
-        view.bounds.size.height < 1) return nil;
-    UIGraphicsImageRenderer *renderer =
-        [[UIGraphicsImageRenderer alloc]
-            initWithSize:view.bounds.size];
-    return [renderer imageWithActions:
-        ^(UIGraphicsImageRendererContext *ctx) {
-            [view drawViewHierarchyInRect:view.bounds
-                       afterScreenUpdates:NO];
-        }];
-}
-
-/// Manual landscape (v1.5.44, user scheme): intercept the
-/// host shake at its geometry request so the INTERFACE never
-/// rotates while in the player. We handle the switch: the
-/// native player page itself is rotated 90 degrees with
-/// swapped bounds -- its layout is pure geometry
-/// (width>height && width>=600 = landscape two-column), so
-/// this is the true native landscape page, just turned by
-/// us. No tab intermediate, no cover斜切, no double layer.
-/// Shake again: rotate it back, close it, drawer-open ours.
+/// Reset the custom player view to a known-clean state.
 - (void)resetPlayerViewForReuse {
     [self ensurePlayerVC];
     UIView *view = self.playerVC.view;
@@ -1566,22 +1531,6 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIView *page = [view viewWithTag:7999];
     page.transform = CGAffineTransformIdentity;
     self.swipeActive = NO;
-}
-
-- (BOOL)isViewControllerInPresentedChain:(UIViewController *)target {
-    if (!target) return NO;
-    UIWindow *window = [self hostWindow];
-    UIViewController *roots[2] = {
-        self.tabs, window.rootViewController
-    };
-    for (int i = 0; i < 2; i++) {
-        UIViewController *vc = roots[i];
-        while (vc) {
-            if (vc == target) return YES;
-            vc = vc.presentedViewController;
-        }
-    }
-    return NO;
 }
 
 - (UIViewController *)foreignPresentedVC {
@@ -1606,142 +1555,14 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 /// The bar keeps its player-page form (narrow capsule, play
-/// icon, no info/ring) through the whole manual-landscape
-/// round trip. Keying the form off isPlayerOpen alone made
-/// the capsule morph wide while the native page was up and
-/// morph back on return -- the bar visibly rebuilt itself
-/// and flashed on the way back (v1.5.50, user diagnosis).
+/// icon, no info/ring) while the portrait player page is up
+/// or staged for the landscape->portrait landing. Keying the
+/// form off isPlayerOpen alone made the capsule morph wide
+/// mid-return and back -- the bar visibly rebuilt itself and
+/// flashed (v1.5.50, user diagnosis).
 - (BOOL)barInPlayerForm {
     return [self isPlayerOpen] || [self restoreOverlayPresent] ||
-        self.manualLandscape || self.manualExiting ||
         self.nativeReturnActive;
-}
-
-- (void)restoreManualNativeView:(UIViewController *)vc {
-    if (!vc) return;
-    UIView *view = vc.view;
-    [view.layer removeAllAnimations];
-    view.transform = CGAffineTransformIdentity;
-    if (self.manualNativeGeometrySaved) {
-        view.bounds = self.manualNativeOrigBounds;
-        view.center = self.manualNativeOrigCenter;
-        // Never re-apply the saved transform: under rapid
-        // multi-entry shaking it could be OUR residual
-        // rotation from a previous cycle, and restoring it
-        // compounded cycle over cycle until the native page
-        // sat sideways/upside down (v1.5.56 stress test).
-        // The host page at rest is identity-transformed.
-        view.transform = CGAffineTransformIdentity;
-        view.alpha = MAX(self.manualNativeOrigAlpha, 1.0);
-        view.autoresizingMask = self.manualNativeOrigAutoresizing;
-    } else {
-        view.alpha = 1;
-        UIWindow *window = [self hostWindow];
-        if (window && view.superview == window) {
-            view.frame = window.bounds;
-        }
-    }
-    view.hidden = NO;
-    view.userInteractionEnabled = YES;
-    self.manualNativeGeometrySaved = NO;
-}
-
-- (void)clearManualArtifacts {
-    [self.manualSnapshot removeFromSuperview];
-    self.manualSnapshot = nil;
-    self.manualSnapshotRemoveAt = 0;
-}
-
-/// Reopen the custom player after a manual-landscape exit or an
-/// aborted entry. Bounded retries; on final failure the restore
-/// overlay and every manual artifact are removed so the tab UI
-/// is visible and clickable again instead of locked under a
-/// full-screen view that is not actually presented.
-- (void)recoverToCustomPlayerWithGeneration:(NSInteger)generation {
-    __weak typeof(self) weakSelf = self;
-    for (int i = 0; i <= 25; i++) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(i * 0.2 * NSEC_PER_SEC)),
-            dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) s = weakSelf;
-            if (!s || s.manualGeneration != generation) return;
-            if ([s isPlayerOpen]) {
-                s.manualGeneration++;
-                s.manualLandscape = NO;
-                s.manualEntering = NO;
-                s.manualExiting = NO;
-                s.manualAnimating = NO;
-                s.manualNativeVC = nil;
-                s.manualDeadline = 0;
-                s.manualIgnoreGeometryUntil =
-                    [NSDate timeIntervalSinceReferenceDate] + 0.5;
-                [s shortenPortraitPinToSeconds:0.7];
-                [s clearManualArtifacts];
-                [s resetPlayerViewForReuse];
-                YZLog(@"manual landscape: recovered to custom player");
-                [s tick];
-                return;
-            }
-            YZCloseNativePlayer();
-            UIViewController *foreign = [s foreignPresentedVC];
-            if (foreign && i >= 3) {
-                [foreign dismissViewControllerAnimated:NO
-                                            completion:nil];
-            }
-            [s openPlayerAnimated:NO];
-            if (i == 25 && ![s isPlayerOpen]) {
-                s.manualGeneration++;
-                s.manualLandscape = NO;
-                s.manualEntering = NO;
-                s.manualExiting = NO;
-                s.manualAnimating = NO;
-                s.manualNativeVC = nil;
-                s.manualDeadline = 0;
-                s.manualIgnoreGeometryUntil =
-                    [NSDate timeIntervalSinceReferenceDate] + 0.5;
-                [s clearManualArtifacts];
-                [s hideRestoreOverlay];
-                [s resetPlayerViewForReuse];
-                YZLog(@"manual landscape: recovery fallback, "
-                      @"overlay cleared, tab UI released");
-                [s tick];
-            }
-        });
-    }
-}
-
-/// Abort a manual entry/exit and return to a known state.
-/// reopenPlayer=YES lands back on the custom player;
-/// NO lands on the underlying tab (native page was closed
-/// from inside manual landscape by its own handle).
-- (void)abortManualLandscapeWithReason:(NSString *)reason
-                          reopenPlayer:(BOOL)reopenPlayer {
-    NSInteger generation = ++self.manualGeneration;
-    UIViewController *vc = self.manualNativeVC;
-    self.manualNativeVC = nil;
-    [self restoreManualNativeView:vc];
-    YZCloseNativePlayer();
-    [self clearManualArtifacts];
-    self.manualEntering = NO;
-    self.manualAnimating = NO;
-    self.manualNativeSeen = NO;
-    self.manualDeadline = 0;
-    [self ensurePortraitPinForSeconds:0.8];
-    YZLog(@"manual landscape: abort (%@) reopen=%d",
-          reason, reopenPlayer);
-    if (reopenPlayer) {
-        self.manualLandscape = YES;
-        self.manualExiting = YES;
-        self.manualDeadline =
-            [NSDate timeIntervalSinceReferenceDate] + 6.0;
-        [self recoverToCustomPlayerWithGeneration:generation];
-    } else {
-        self.manualLandscape = NO;
-        self.manualExiting = NO;
-        [self hideRestoreOverlay];
-        [self resetPlayerViewForReuse];
-        [self tick];
-    }
 }
 
 - (void)refreshSupportedOrientations {
@@ -1780,6 +1601,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)pinPortraitOrientationsForSeconds:(NSTimeInterval)seconds {
+    if (self.playerLandscape) return;
     YZEnsureOrientationPinInstalled();
     NSTimeInterval until =
         [NSDate timeIntervalSinceReferenceDate] + seconds;
@@ -1796,8 +1618,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) s = weakSelf;
         if (!s || s.portraitPinUntil != until) return;
-        if (s.manualLandscape || s.manualEntering ||
-            s.manualExiting || s.nativeReturnActive) return;
+        if (s.nativeReturnActive || s.playerLandscape) return;
         s.portraitPinUntil = 0;
         gPortraitPinUntil = 0;
         [s refreshSupportedOrientations];
@@ -1805,254 +1626,165 @@ static NSUInteger YZMusicLibraryContext(void) {
     });
 }
 
-/// Shorten an existing pin (recovery landed portrait): the
-/// exit path pins 4s to cover the crossfade, but leaving
-/// that full window up after recovery swallowed the user's
-/// next intentional shake (ensure* only extends, never
-/// shortens). Anti-autorotate cover only needs to outlast
-/// the host's late second detection (~0.5s).
-- (void)shortenPortraitPinToSeconds:(NSTimeInterval)seconds {
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    NSTimeInterval until = now + seconds;
-    if (self.portraitPinUntil <= until) return;
-    self.portraitPinUntil = until;
-    gPortraitPinUntil = until;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)((seconds + 0.05) * NSEC_PER_SEC)),
-        dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s || s.portraitPinUntil != until) return;
-        if (s.manualLandscape || s.manualEntering ||
-            s.manualExiting || s.nativeReturnActive) return;
-        s.portraitPinUntil = 0;
-        gPortraitPinUntil = 0;
-        [s refreshSupportedOrientations];
-        YZLog(@"native return: portrait pin released (shortened)");
-    });
+- (void)setPlayerLandscape:(BOOL)landscape reason:(NSString *)reason {
+    if (self.playerLandscape == landscape) return;
+    self.playerLandscape = landscape;
+    YZLog(@"orientation: player+host -> %@ (%@)",
+          landscape ? @"landscape" : @"portrait", reason);
 }
 
-/// Keep the portrait pin up for at least `seconds` more,
-/// without log/timer spam when it already covers that long.
-/// Manual landscape needs the pin for its WHOLE duration
-/// (v1.5.57): the host shake controller unpins its forced
-/// mask before every geometry request, and with the phone
-/// physically sideways the system then autorotates the
-/// interface under our manually-rotated native page --
-/// double rotation, page sideways/upside down, bar and tab
-/// state wrecked. That was the rapid-shake chaos: pinning
-/// only covered the native-return route, not manual.
-- (void)ensurePortraitPinForSeconds:(NSTimeInterval)seconds {
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (self.portraitPinUntil > now + seconds - 0.5) return;
-    if (self.portraitPinUntil > now) {
-        // Already pinned: extend quietly (tick renews this
-        // for the whole manual round trip; no log/refresh
-        // spam, release timer re-armed for the new deadline).
-        NSTimeInterval until = now + seconds;
-        self.portraitPinUntil = until;
-        gPortraitPinUntil = until;
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)((seconds + 0.05) * NSEC_PER_SEC)),
-            dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) s = weakSelf;
-            if (!s || s.portraitPinUntil != until) return;
-            if (s.manualLandscape || s.manualEntering ||
-                s.manualExiting || s.nativeReturnActive) return;
-            s.portraitPinUntil = 0;
-            gPortraitPinUntil = 0;
-            [s refreshSupportedOrientations];
-            YZLog(@"native return: portrait pin released");
-        });
+- (void)clearPortraitPin {
+    if (self.portraitPinUntil == 0 && gPortraitPinUntil == 0) return;
+    self.portraitPinUntil = 0;
+    gPortraitPinUntil = 0;
+    // Bypass the refresh coalesce: UIKit must re-read
+    // supported orientations before the landscape request
+    // that follows executes, or the stale portrait pin
+    // blocks the rotation we just accepted.
+    self.lastOrientationRefreshAt = 0;
+    [self refreshSupportedOrientations];
+}
+
+/// Ask the host scene to rotate to the shared orientation.
+/// Only used to repair a mismatch (autorotate leak, failed
+/// rotation); shakes themselves pass the host's own request
+/// through untouched, so the host shake controller's state
+/// (forcedMask/geometryObservation) stays authoritative for
+/// the switch it started.
+- (void)syncHostOrientationToPlayerWithReason:(NSString *)reason {
+    UIWindow *window = [self hostWindow];
+    if (!window || self.nativeReturnActive) return;
+    if ([self isLandscapeWindow:window] == self.playerLandscape)
         return;
-    }
-    [self pinPortraitOrientationsForSeconds:seconds];
-}
-
-/// One orientation transition at a time, across ALL entry
-/// routes (manual player shake, host-landscape chrome bar,
-/// portrait restore). Rapid shaking across entries used to
-/// start a second transition on top of the first; the two
-/// state machines then fought over the same native view,
-/// overlay and bar (v1.5.56 stress test).
-- (BOOL)orientationTransitionBusy {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    return self.manualEntering || self.manualExiting ||
-        self.nativeReturnActive ||
-        self.portraitRestoreUntil > now;
+    // A just-accepted shake rotation may not have landed yet;
+    // do not pile a second request on top of it.
+    if (now - self.orientationAcceptedAt < 1.2) return;
+    if (now - self.orientationSyncAt < 1.2) return;
+    self.orientationSyncAt = now;
+    if (self.playerLandscape) [self clearPortraitPin];
+    Class prefsClass = NSClassFromString(
+        @"UIWindowSceneGeometryPreferencesIOS");
+    UIWindowScene *scene = window.windowScene;
+    if (!prefsClass || !scene) return;
+    UIInterfaceOrientationMask mask = self.playerLandscape
+        ? UIInterfaceOrientationMaskLandscape
+        : UIInterfaceOrientationMaskPortrait;
+    id prefs = ((id (*)(id, SEL, UIInterfaceOrientationMask))
+        objc_msgSend)([prefsClass alloc],
+            @selector(initWithInterfaceOrientations:), mask);
+    if (!prefs) return;
+    self.bypassNextGeometry = YES;
+    self.bypassGeometryUntil = now + 1.0;
+    YZLog(@"orientation: sync host to %@ (%@)",
+          self.playerLandscape ? @"landscape" : @"portrait",
+          reason);
+    [scene requestGeometryUpdateWithPreferences:prefs
+        errorHandler:^(NSError *error) {
+            YZLog(@"orientation: sync request failed %@",
+                  error.localizedDescription);
+        }];
 }
 
+/// Every shake, on the player page or any other page, flips
+/// the ONE shared orientation and the host's own geometry
+/// request passes through: host interface and player page
+/// rotate together and can never disagree. We only stage
+/// the custom page under the native landscape player on the
+/// way back to portrait, and swallow the host's late second
+/// detection flipping straight back inside its cooldown.
 - (BOOL)handleInterceptedGeometry:(id)preferences {
     NSUInteger mask = 0;
     @try {
         mask = [[preferences valueForKey:@"interfaceOrientations"]
             unsignedIntegerValue];
     } @catch (NSException *e) {}
-    BOOL wantsLandscape = mask &
-        (UIInterfaceOrientationMaskLandscapeLeft |
-         UIInterfaceOrientationMaskLandscapeRight);
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (self.bypassNextGeometry) {
         self.bypassNextGeometry = NO;
-        // Only OUR portrait request may use the bypass. The
-        // scene request does not always pass through the
-        // swizzle synchronously, so the flag can outlive it;
-        // the host's late second shake detection (or a device-
-        // orientation re-request) then spent the bypass on a
-        // LANDSCAPE request ~0.5s after landing and the whole
-        // interface rotated once with black corners (v1.5.52
-        // feedback). A landscape request here is never ours:
-        // swallow it.
-        if (!wantsLandscape) {
-            YZLog(@"native return: own portrait request passes");
+        if (now < self.bypassGeometryUntil) {
+            YZLog(@"orientation: own sync request passes");
             return NO;
         }
-        YZLog(@"native return: late landscape request "
-              @"swallowed (bypass not spent on it)");
-        return YES;
+        // Stale bypass: fall through and judge this request
+        // on its own merits instead of spending it blindly.
     }
-    YZLog(@"manual landscape: geometry mask=%lu manual=%d "
-          @"entering=%d exiting=%d",
-          (unsigned long)mask, self.manualLandscape,
-          self.manualEntering, self.manualExiting);
-    // Never let a shake reach the host mid-transition: the
-    // interface rotating underneath our manual state was what
-    // left pages misaligned and later shakes dead (v1.5.48).
-    // The ignore window also absorbs the host's double
-    // detection (accelerometer + motionEnded) after a switch.
-    if (self.manualExiting || self.manualEntering ||
-        self.nativeReturnActive ||
-        self.portraitRestoreUntil > now ||
-        now < self.manualIgnoreGeometryUntil) {
-        // The host shake controller unpins its forced mask and
-        // refreshes supported orientations BEFORE it sends the
-        // geometry request we swallow here (rotate() in
-        // ShakeToRotate.swift), so swallowing the request alone
-        // does not stop the system autorotating on its own --
-        // that unpinned window is the late black-corner
-        // rotation after landing portrait (still present in
-        // v1.5.53, whose bypass fix only covered requests).
-        // While our portrait pin is up, force UIKit to re-read
-        // supported orientations so it sees portrait again.
-        if (now < self.portraitPinUntil) {
-            [self refreshSupportedOrientations];
-            YZLog(@"native return: portrait pin re-asserted "
-                  @"over swallowed geometry mask=%lu",
-                  (unsigned long)mask);
-        } else if (![self isLandscapeWindow:[self hostWindow]]) {
-            // Swallowing the request is not enough (long
-            // recording v1.5.62): the host unpinned its forced
-            // mask before sending it, so with no pin of ours
-            // up the SYSTEM autorotated the interface anyway
-            // -- diagonal double layer over the library, blank
-            // drawer-cover screen, landing on the landscape
-            // tab instead of the player. This fired on shakes
-            // inside the 3s portrait-restore window after the
-            // 1s landing pin had expired. Every swallowed
-            // shake in a portrait window re-pins past the
-            // restore/ignore window it was swallowed for.
-            NSTimeInterval cover = MAX(
-                self.portraitRestoreUntil,
-                self.manualIgnoreGeometryUntil) - now + 0.9;
-            [self ensurePortraitPinForSeconds:MAX(1.4, cover)];
-            YZLog(@"geometry swallowed in portrait, pin "
-                  @"asserted %.1fs", MAX(1.4, cover));
+    if (!mask) return NO;
+    BOOL wantsLandscape = mask &
+        (UIInterfaceOrientationMaskLandscapeLeft |
+         UIInterfaceOrientationMaskLandscapeRight);
+    UIWindow *window = [self hostWindow];
+    BOOL hostLandscape = window &&
+        [self isLandscapeWindow:window];
+    YZLog(@"orientation: geometry mask=%lu wants=%@ host=%@ "
+          @"player=%@",
+          (unsigned long)mask,
+          wantsLandscape ? @"landscape" : @"portrait",
+          hostLandscape ? @"landscape" : @"portrait",
+          self.playerLandscape ? @"landscape" : @"portrait");
+    // Late second detection (accelerometer + motionEnded):
+    // a flip back within the host's own 1.2s shake cooldown
+    // of the accepted switch is the same shake, not a new
+    // intention. Swallow it and keep the shared state.
+    if (wantsLandscape != self.playerLandscape &&
+        now - self.orientationAcceptedAt < 0.9) {
+        YZLog(@"orientation: late flip-back swallowed");
+        if (!self.playerLandscape) {
+            [self pinPortraitOrientationsForSeconds:1.4];
         }
         return YES;
     }
-    // Manual-landscape exit MUST come before the pin swallow
-    // below: the interface never rotated, so the host shake
-    // controller asks for landscape again on the shake back,
-    // and the pin is renewed for the whole manual round trip
-    // (v1.5.57) -- pin-first ordering swallowed every shake
-    // back and the first entry could never be exited
-    // (v1.5.59 feedback). Any geometry request while manual
-    // landscape is settled is the shake back, whatever mask.
-    if (self.manualLandscape) {
-        if (now - self.manualEnteredAt < 0.7) return YES;
-        [self ensurePortraitPinForSeconds:3.0];
-        [self exitManualLandscape];
+    if (self.nativeReturnActive ||
+        self.portraitRestoreUntil > now) {
+        // Shake mid-return: flip the shared state now, defer
+        // the host rotation until the return lands (tick
+        // syncs the mismatch). Letting it through here would
+        // rotate the interface under the staged overlay.
+        [self setPlayerLandscape:wantsLandscape
+            reason:@"shake during return"];
+        self.orientationAcceptedAt = now;
+        if (wantsLandscape) [self clearPortraitPin];
+        YZLog(@"orientation: flip deferred until return lands");
         return YES;
     }
-    // Pin swallow only guards non-player pages (late host
-    // re-request after a native return). With the custom
-    // player open and the ignore window expired, a landscape
-    // request is the user's next intentional shake: let it
-    // enter manual landscape (which re-pins anyway) instead
-    // of eating it for the rest of the pin window.
-    if (wantsLandscape && now < self.portraitPinUntil &&
-        ![self isPlayerOpen] && ![self restoreOverlayPresent]) {
-        [self refreshSupportedOrientations];
-        YZLog(@"native return: landscape geometry swallowed "
-              @"under portrait pin");
-        return YES;
+    // Accept: shared state flips first, host request passes.
+    [self setPlayerLandscape:wantsLandscape reason:@"shake"];
+    self.orientationAcceptedAt = now;
+    if (wantsLandscape) {
+        [self clearPortraitPin];
+        if ([self isPlayerOpen]) {
+            // Player page stays the player page across the
+            // rotation: open the native landscape page now,
+            // tick suspends the custom portrait page under
+            // it as the host lands landscape. No tab page in
+            // between, one shared landscape state.
+            self.landscapePageIsPlayer = YES;
+            self.landscapeNativeOpenUntil = now + 3.0;
+            YZLog(@"orientation: opening native landscape "
+                  @"player setter=%d", YZOpenNativePlayer());
+        }
+        return NO;
     }
-    if (self.portraitRestoreUntil > now &&
-        ![self restoreOverlayPresent]) {
-        return YES;
-    }
-    if (![self isPlayerOpen] && ![self restoreOverlayPresent]) {
-        // Host-landscape native player (opened from the
-        // landscape chrome bar) shaking back to portrait:
-        // intercept and run the same crossfade return as the
-        // manual path, so both routes look identical.
-        UIWindow *window = [self hostWindow];
-        if (window && [self isLandscapeWindow:window] &&
-            !wantsLandscape) {
-            // Identify the native player page by LIVE signals,
-            // not the tick-maintained landscapePageIsPlayer
-            // cache: tick runs at 0.5s, so a shake right after
-            // tapping the landscape chrome bar (or after the
-            // flag flipped) missed the cache, fell through to
-            // the host, and the whole interface rotated with
-            // the native page sideways -- the inconsistent
-            // return on this route. mask==0 (unreadable
-            // preferences) in a landscape window with the
-            // native page up is also the shake back.
-            UIViewController *nativeVC = [self nativePresentedVC];
-            id svc = YZPlayerService();
-            BOOL nativeShown = nativeVC != nil || (svc &&
-                [YZBridge nativePlayerShown:svc]);
-            if (nativeShown) {
-                self.landscapePageIsPlayer = YES;
-                if (nativeVC &&
-                    [self prepareDirectNativeReturn]) {
-                    // Direct jump (v1.5.64, user diagnosis):
-                    // do NOT swallow the host's portrait
-                    // request and re-request later -- that
-                    // two-stage route showed an intermediate
-                    // crossfade page in landscape, then a
-                    // second system rotation, while the host
-                    // shake controller still held landscape
-                    // state (forcedMask/geometryObservation
-                    // aimed by ITS request). Passing the
-                    // original request through lets the host
-                    // rotate once and pin portrait itself on
-                    // arrival, so host and plugin state land
-                    // in sync. Our overlay is already staged
-                    // upright; willTransitionToSize counter-
-                    // animates it during that one rotation.
-                    YZLog(@"native return: direct, host "
-                          @"portrait request passes");
-                    return NO;
-                }
-                YZLog(@"native return: live native page but no "
-                      @"presented VC (mask=%lu), host fallback",
-                      (unsigned long)mask);
-                return NO;
+    // Back to portrait. If the native landscape player is up,
+    // stage the custom portrait page under it; the host
+    // rotation then lands player+host portrait together.
+    if (hostLandscape && ![self isPlayerOpen]) {
+        UIViewController *nativeVC = [self nativePresentedVC];
+        id svc = YZPlayerService();
+        BOOL nativeShown = nativeVC != nil || (svc &&
+            [YZBridge nativePlayerShown:svc]);
+        if (nativeShown) {
+            self.landscapePageIsPlayer = YES;
+            if (nativeVC && [self prepareDirectNativeReturn]) {
+                YZLog(@"native return: direct, host portrait "
+                      @"request passes");
+            } else {
+                YZLog(@"native return: no presented VC, "
+                      @"host fallback");
             }
         }
-        return NO;
     }
-    // Portrait target while portrait: not a shake-to-landscape.
-    if (mask && !wantsLandscape) {
-        return NO;
-    }
-    CGFloat angle = (mask & UIInterfaceOrientationMaskLandscapeLeft)
-        ? -M_PI_2 : M_PI_2;
-    [self enterManualLandscapeWithAngle:angle];
-    return YES;
+    return NO;
 }
 
 - (UIViewController *)nativePresentedVC {
@@ -2065,245 +1797,6 @@ static NSUInteger YZMusicLibraryContext(void) {
         ? presented : nil;
 }
 
-- (void)enterManualLandscapeWithAngle:(CGFloat)angle {
-    UIWindow *window = [self hostWindow];
-    if (!window || self.manualLandscape || self.manualExiting ||
-        [self orientationTransitionBusy] ||
-        [self isLandscapeWindow:window]) return;
-    // Pin portrait before anything moves and keep it pinned
-    // for the whole manual round trip (renewed in tick):
-    // interface must never autorotate under the rotated
-    // native page, however hard the user shakes.
-    [self pinPortraitOrientationsForSeconds:4.0];
-    // Start from a known-clean slate: a stale native VC from a
-    // previous cycle made every later entry poll return early
-    // and leave the snapshot covering the app (v1.5.48).
-    if (self.manualNativeVC) {
-        [self restoreManualNativeView:self.manualNativeVC];
-        self.manualNativeVC = nil;
-    }
-    [self clearManualArtifacts];
-    [self resetPlayerViewForReuse];
-    NSInteger generation = ++self.manualGeneration;
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    self.manualLandscape = YES;
-    self.manualEntering = YES;
-    self.manualExiting = NO;
-    self.manualAnimating = NO;
-    self.manualNativeSeen = NO;
-    self.manualEnteredAt = now;
-    self.manualIgnoreGeometryUntil = now + 0.7;
-    self.manualDeadline = now + 4.0;
-    self.manualAngle = angle;
-    YZLog(@"manual landscape: enter angle=%.2f", angle);
-    // Crossfade, no blurred background (v1.5.46, user scheme):
-    // crisp portrait page stays still and fades out while the
-    // native landscape page rotates in over it and fades in.
-    UIImage *img = [self renderedImageOfView:window];
-    UIImageView *snap = [[UIImageView alloc]
-        initWithFrame:window.bounds];
-    snap.image = img;
-    snap.contentMode = UIViewContentModeScaleToFill;
-    snap.userInteractionEnabled = NO;
-    [window addSubview:snap];
-    self.manualSnapshot = snap;
-    self.manualSnapshotRemoveAt = now + 3.5;
-    __weak typeof(self) weakSelf = self;
-    [self dismissPlayerAnimated:NO completion:^{
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s || s.manualGeneration != generation ||
-            !s.manualEntering) return;
-        YZOpenNativePlayer();
-        // Wait for the native cover to present, then turn it.
-        for (int i = 1; i <= 30; i++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(i * 0.1 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) s = weakSelf;
-                if (!s || s.manualGeneration != generation ||
-                    !s.manualEntering || s.manualNativeVC) return;
-                id svc = YZPlayerService();
-                BOOL shown = svc &&
-                    [YZBridge nativePlayerShown:svc];
-                if (shown) s.manualNativeSeen = YES;
-                UIViewController *vc = [s nativePresentedVC];
-                if (!vc) {
-                    if (s.manualNativeSeen && !shown && i >= 5) {
-                        [s abortManualLandscapeWithReason:
-                            @"native closed during entry"
-                            reopenPlayer:NO];
-                    } else if (i == 30) {
-                        [s abortManualLandscapeWithReason:
-                            @"native page never presented"
-                            reopenPlayer:YES];
-                    }
-                    return;
-                }
-                s.manualNativeVC = vc;
-                s.manualNativeSeen = YES;
-                s.manualEntering = NO;
-                s.manualDeadline = 0;
-                UIWindow *w = [s hostWindow];
-                CGSize b = w.bounds.size;
-                // Save the native view's exact original state;
-                // every exit path restores it (alpha included --
-                // a reused native page left at alpha 0 covered
-                // the app invisibly and ate every tap).
-                s.manualNativeOrigBounds = vc.view.bounds;
-                s.manualNativeOrigCenter = vc.view.center;
-                s.manualNativeOrigAlpha = vc.view.alpha;
-                s.manualNativeOrigAutoresizing =
-                    vc.view.autoresizingMask;
-                s.manualNativeGeometrySaved = YES;
-                // Portrait snapshot below the presentation
-                // container: still, fading out underneath.
-                UIView *container = vc.view.superview;
-                while (container && container.superview != w)
-                    container = container.superview;
-                if (s.manualSnapshot && container)
-                    [w insertSubview:s.manualSnapshot
-                        belowSubview:container];
-                vc.view.bounds = CGRectMake(0, 0, b.height, b.width);
-                vc.view.center = CGPointMake(b.width / 2.0,
-                                             b.height / 2.0);
-                vc.view.transform = CGAffineTransformIdentity;
-                vc.view.alpha = 0;
-                vc.view.userInteractionEnabled = YES;
-                [vc.view layoutIfNeeded];
-                s.manualAnimating = YES;
-                // Guard window runs from the crossfade, not
-                // from entry start: dismiss+present polling
-                // can eat most of the 1.2s, letting a shake
-                // exit mid-animation (rapid-shake chaos).
-                s.manualEnteredAt =
-                    [NSDate timeIntervalSinceReferenceDate];
-                s.manualIgnoreGeometryUntil =
-                    s.manualEnteredAt + 0.7;
-                s.manualSnapshotRemoveAt =
-                    [NSDate timeIntervalSinceReferenceDate] + 1.5;
-                UIImageView *snap2 = s.manualSnapshot;
-                [UIView animateWithDuration:0.55
-                    delay:0 options:UIViewAnimationOptionCurveEaseInOut
-                    animations:^{
-                        vc.view.transform =
-                            CGAffineTransformMakeRotation(s.manualAngle);
-                        vc.view.alpha = 1;
-                        snap2.alpha = 0;
-                    } completion:^(BOOL finished) {
-                        [snap2 removeFromSuperview];
-                        if (s.manualSnapshot == snap2) {
-                            s.manualSnapshot = nil;
-                            s.manualSnapshotRemoveAt = 0;
-                        }
-                        if (s.manualGeneration == generation &&
-                            !s.manualExiting) {
-                            s.manualAnimating = NO;
-                        }
-                    }];
-                YZLog(@"manual landscape: crossfade in");
-            });
-        }
-    }];
-}
-
-- (void)exitManualLandscape {
-    if (!self.manualLandscape || self.manualExiting) return;
-    NSInteger generation = ++self.manualGeneration;
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    self.manualExiting = YES;
-    self.manualEntering = NO;
-    [self ensurePortraitPinForSeconds:4.0];
-    self.manualDeadline = now + 6.0;
-    self.manualIgnoreGeometryUntil = now + 0.9;
-    // manualLandscape stays YES until recovery completes, so
-    // geometry requests keep being swallowed and tick never
-    // treats this as a fresh portrait page mid-exit.
-    YZLog(@"manual landscape: exit");
-    [self.manualSnapshot removeFromSuperview];
-    self.manualSnapshot = nil;
-    self.manualSnapshotRemoveAt = 0;
-    UIViewController *vc = self.manualNativeVC;
-    __weak typeof(self) weakSelf = self;
-    void (^finish)(void) = ^{
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s || s.manualGeneration != generation) return;
-        // The crossfade already rotated the native page out
-        // and faded it to alpha 0. Closing it via
-        // showNowPlaying=NO makes the host run its own sheet
-        // dismiss, and restoring alpha first (v1.5.50) made
-        // that dismiss visible as an extra slide-down of the
-        // native portrait page over ours at the very end.
-        // Keep the view hidden through the host dismiss and
-        // dismiss unanimated ourselves; restore alpha/hidden
-        // only once the view is out of the window, so a
-        // later native open is never invisible.
-        if (vc) {
-            vc.view.hidden = YES;
-            vc.view.alpha = 0;
-        }
-        YZCloseNativePlayer();
-        if (vc) {
-            [vc dismissViewControllerAnimated:NO completion:nil];
-        }
-        [s restoreManualNativeView:vc];
-        if (vc) {
-            vc.view.hidden = YES;
-            vc.view.alpha = 0;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.8 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                if (!vc.view.window) {
-                    vc.view.alpha = 1;
-                    vc.view.hidden = NO;
-                }
-            });
-        }
-        if (s.manualNativeVC == vc) s.manualNativeVC = nil;
-        s.manualAnimating = NO;
-        [s resetPlayerViewForReuse];
-        [s recoverToCustomPlayerWithGeneration:generation];
-    };
-    if (vc && vc.view.superview &&
-        [self isViewControllerInPresentedChain:vc]) {
-        // Reverse crossfade: portrait page fades in underneath
-        // (restore overlay) while landscape page rotates back
-        // and fades out over it. No blurred background.
-        UIWindow *w = [self hostWindow];
-        if (w) {
-            [self showRestoreOverlayInWindow:w];
-            self.playerVC.view.alpha = 0;
-            // Bar stays mounted in the window the whole round
-            // trip; it only fades back in with the player page.
-            // Unhiding/rebuilding it after recovery (and the
-            // capsule width morph) was the return flash.
-            [self layoutBarInWindow:w];
-            self.bar.alpha = 0;
-            self.bar.hidden = NO;
-            [w bringSubviewToFront:self.bar];
-            UIView *container = vc.view.superview;
-            while (container && container.superview != w)
-                container = container.superview;
-            if (container)
-                [w insertSubview:self.playerVC.view
-                    belowSubview:container];
-        }
-        self.manualAnimating = YES;
-        [UIView animateWithDuration:0.55 delay:0
-            options:UIViewAnimationOptionCurveEaseInOut
-            animations:^{
-                vc.view.transform = CGAffineTransformIdentity;
-                vc.view.alpha = 0;
-                self.playerVC.view.alpha = 1;
-                self.bar.alpha = 1;
-            } completion:^(BOOL finished) {
-                finish();
-            }];
-    } else {
-        finish();
-    }
-}
-
-
 /// Native-landscape return, direct (v1.5.64): stage the
 /// custom page upright under the native page, then let the
 /// host portrait request pass so ONE system rotation lands
@@ -2313,17 +1806,13 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIWindow *window = [self hostWindow];
     UIViewController *vc = [self nativePresentedVC];
     if (!window || !vc || self.nativeReturnActive ||
-        self.manualLandscape || self.manualExiting ||
-        self.manualEntering ||
         self.portraitRestoreUntil >
             [NSDate timeIntervalSinceReferenceDate]) return NO;
     CGSize b = window.bounds.size; // landscape W x H
     UIInterfaceOrientation io =
         window.windowScene.interfaceOrientation;
-    // Inverse of the manual-entry angle: landscapeRight was
-    // simulated by rotating the native page +90 in a portrait
-    // window, so portrait content in a landscapeRight window
-    // is rotated -90 to sit upright.
+    // Portrait content in a landscapeRight window is rotated
+    // -90 to sit upright (landscapeLeft: +90).
     CGFloat angle = (io == UIInterfaceOrientationLandscapeLeft)
         ? M_PI_2 : -M_PI_2;
     ++self.nativeReturnGeneration;
@@ -2331,7 +1820,7 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.nativeReturnActive = YES;
     self.nativeReturnRotationStarted = NO;
     self.nativeReturnDeadline = now + 4.0;
-    self.manualIgnoreGeometryUntil = now + 1.2;
+    self.orientationAcceptedAt = now;
     YZLog(@"native return: direct stage io=%ld angle=%.2f",
           (long)io, angle);
     // Custom player as restore overlay, portrait-sized and
@@ -2408,6 +1897,9 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.nativeReturnRotationStarted = NO;
     self.nativeReturnDeadline = 0;
     self.bypassNextGeometry = NO;
+    [self setPlayerLandscape:
+        [self isLandscapeWindow:[self hostWindow]]
+        reason:@"native return abort"];
     YZLog(@"native return: abort (%@)", reason);
     // The crossfade rotated/faded the native page out; an
     // abort that left it rotated+hidden poisoned the next
@@ -2439,6 +1931,12 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (!window || size.width < 1 || size.height < 1) return;
     BOOL toLandscape = size.width > size.height;
     if (toLandscape == [self isLandscapeWindow:window]) return;
+    // During the staged return the shared state already
+    // holds the target (or a deferred flip); the rotation
+    // size must not overwrite it.
+    if (!self.nativeReturnActive)
+        [self setPlayerLandscape:toLandscape
+            reason:@"transition"];
     if (toLandscape) {
         // No drawer cover (deleted v1.5.63, user cleanup):
         // the blurred square sheet was the blank brown screen
@@ -2454,7 +1952,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         // Counter-animate its transform to identity alongside
         // the system rotation so it stays visually still
         // while the interface turns under it -- the same
-        // still-page crossfade landing as the manual path.
+        // still-page crossfade landing.
         self.nativeReturnRotationStarted = YES;
         UIView *page = self.playerVC.view;
         UIView *bar = self.bar;
@@ -2492,123 +1990,16 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.tabs = [self findTabsIn:window.rootViewController];
         if (!self.tabs) return;
     }
-    // Manual-landscape watchdog + state hygiene (v1.5.49).
-    // Every path out of manual landscape -- shake-back, native
-    // handle close, entry failure, stuck exit -- must restore
-    // the native view, drop snapshot/overlay artifacts and
-    // clear state, or the next shake and the whole tab UI
-    // inherit the wreckage.
-    {
-        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-        if (self.manualLandscape || self.manualEntering ||
-            self.manualExiting) {
-            [self ensurePortraitPinForSeconds:3.0];
-        }
-        // Emergency realign: the interface autorotated to
-        // landscape under manual state anyway (pin installed
-        // late, host forced mask, rapid entry race). Do not
-        // keep re-asserting a rotated page inside a landscape
-        // window -- that is the upside-down page. Convert to
-        // the host-landscape state instead: native page back
-        // to identity full-window, manual state cleared, and
-        // the normal native-return shake path takes over.
-        if ((self.manualLandscape || self.manualEntering) &&
-            !self.manualExiting &&
-            [self isLandscapeWindow:window]) {
-            YZLog(@"manual landscape: interface autorotated, "
-                  @"converting to host landscape");
-            self.manualGeneration++;
-            UIViewController *mvc = self.manualNativeVC;
-            self.manualNativeVC = nil;
-            [self restoreManualNativeView:mvc];
-            if (mvc) {
-                mvc.view.frame = window.bounds;
-                mvc.view.alpha = 1;
-                mvc.view.hidden = NO;
-            }
-            [self clearManualArtifacts];
-            self.manualLandscape = NO;
-            self.manualEntering = NO;
-            self.manualAnimating = NO;
-            self.manualNativeSeen = NO;
-            self.manualDeadline = 0;
-            self.portraitPinUntil = 0;
-            gPortraitPinUntil = 0;
-            self.wasLandscape = YES;
-            self.landscapePageIsPlayer = YES;
-            self.landscapeNativeWasShown = YES;
-            self.bar.hidden = YES;
-            [self refreshSupportedOrientations];
-        }
-        if (self.manualSnapshot && !self.manualAnimating &&
-            self.manualSnapshotRemoveAt > 0 &&
-            now > self.manualSnapshotRemoveAt) {
-            [self.manualSnapshot removeFromSuperview];
-            self.manualSnapshot = nil;
-            self.manualSnapshotRemoveAt = 0;
-            YZLog(@"manual landscape: stale snapshot removed");
-        }
-        if (!self.manualLandscape && !self.manualExiting &&
-            self.manualSnapshot) {
-            [self.manualSnapshot removeFromSuperview];
-            self.manualSnapshot = nil;
-            self.manualSnapshotRemoveAt = 0;
-        }
-        if ((self.manualEntering || self.manualExiting) &&
-            self.manualDeadline > 0 && now > self.manualDeadline) {
-            YZLog(@"manual landscape: watchdog deadline hit "
-                  @"entering=%d exiting=%d",
-                  self.manualEntering, self.manualExiting);
-            [self abortManualLandscapeWithReason:@"watchdog"
-                                    reopenPlayer:YES];
+    if ([self isLandscapeWindow:window]) {
+        if (!self.playerLandscape && !self.nativeReturnActive) {
+            // Host rotated without a shake flipping the shared
+            // state (autorotate leak): player state wins, pull
+            // the host back to portrait instead of suspending
+            // the player and opening the native page.
+            [self syncHostOrientationToPlayerWithReason:
+                @"landscape leak"];
             return;
         }
-        if (self.manualLandscape && !self.manualEntering &&
-            !self.manualExiting && !self.manualAnimating) {
-            UIViewController *mvc = self.manualNativeVC;
-            id svc = YZPlayerService();
-            BOOL shown = svc &&
-                [YZBridge nativePlayerShown:svc];
-            BOOL inChain =
-                [self isViewControllerInPresentedChain:mvc];
-            if (!mvc || !inChain || mvc.isBeingDismissed ||
-                !mvc.view.superview) {
-                // Native page closed from inside manual
-                // landscape (its handle) or vanished: restore
-                // its view for reuse, clear state, land on the
-                // underlying tab with the bar back.
-                [self abortManualLandscapeWithReason:
-                    @"native closed inside" reopenPlayer:NO];
-                return;
-            }
-            if (shown) {
-                // Keep停在横屏播放页: host layout passes can
-                // reset the presented view frame/transform;
-                // re-assert swapped bounds + rotation + alpha
-                // while manual landscape is active.
-                CGSize b = window.bounds.size;
-                if (fabs(mvc.view.bounds.size.width - b.height) > 1 ||
-                    fabs(mvc.view.bounds.size.height - b.width) > 1 ||
-                    fabs(mvc.view.center.x - b.width / 2.0) > 1 ||
-                    fabs(mvc.view.center.y - b.height / 2.0) > 1 ||
-                    fabs(mvc.view.transform.b -
-                         sin(self.manualAngle)) > 0.01 ||
-                    mvc.view.alpha < 0.99 ||
-                    !mvc.view.userInteractionEnabled) {
-                    mvc.view.bounds =
-                        CGRectMake(0, 0, b.height, b.width);
-                    mvc.view.center = CGPointMake(b.width / 2.0,
-                                                  b.height / 2.0);
-                    mvc.view.transform =
-                        CGAffineTransformMakeRotation(
-                            self.manualAngle);
-                    mvc.view.alpha = 1;
-                    mvc.view.userInteractionEnabled = YES;
-                }
-            }
-        }
-    }
-    if ([self isLandscapeWindow:window]) {
         if (self.nativeReturnActive) {
             // Unified return in flight: do not hide the bar,
             // suspend the player or follow landscape nav --
@@ -2626,9 +2017,11 @@ static NSUInteger YZMusicLibraryContext(void) {
             // Landscape entry: seed the landscape page from the
             // portrait page being left (player stays player,
             // home/library/explore stays that tab).
-            self.landscapePageIsPlayer = [self isPlayerOpen];
-            self.landscapeTabIndex = self.tabs.selectedIndex;
             id svc0 = YZPlayerService();
+            self.landscapePageIsPlayer = [self isPlayerOpen] ||
+                self.landscapePageIsPlayer ||
+                (svc0 && [YZBridge nativePlayerShown:svc0]);
+            self.landscapeTabIndex = self.tabs.selectedIndex;
             self.landscapeNativeWasShown = svc0 &&
                 [YZBridge nativePlayerShown:svc0];
             YZLog(@"landscape: entry pageIsPlayer=%d tab=%ld "
@@ -2650,6 +2043,8 @@ static NSUInteger YZMusicLibraryContext(void) {
             // v1.5.22 only remembered the page and left the
             // user on the landscape tab; actually open it.
             self.landscapePageIsPlayer = YES;
+            [self setPlayerLandscape:YES
+                reason:@"landscape player"];
             self.landscapeNativeOpenUntil =
                 [NSDate timeIntervalSinceReferenceDate] + 3.0;
             YZLog(@"landscape: opening native player setter=%d",
@@ -2687,6 +2082,10 @@ static NSUInteger YZMusicLibraryContext(void) {
             // the underlying tab again, in real time.
             YZLog(@"landscape: native player closed");
             self.landscapePageIsPlayer = NO;
+            // Closing the landscape player lands on the
+            // landscape tab: shared state stays landscape.
+            [self setPlayerLandscape:YES
+                reason:@"landscape player closed"];
             self.landscapeSuspendedPlayer = NO;
             self.landscapeNativeOpenUntil = 0;
         }
@@ -2721,20 +2120,22 @@ static NSUInteger YZMusicLibraryContext(void) {
             }
         }
     }
-    self.bar.hidden = foreignModal && !self.manualExiting;
-    if (!self.manualExiting && self.bar.alpha < 1) self.bar.alpha = 1;
+    self.bar.hidden = foreignModal;
+    if (self.bar.alpha < 1) self.bar.alpha = 1;
     [self startDisplayLink];
-    // Do not scan/mutate host bottom views while a manual
-    // landscape page or foreign modal owns the screen; the
-    // mini-player accessory only needs hiding on our pages.
-    if (!foreignModal && !self.manualLandscape &&
-        !self.manualExiting) {
+    // Do not scan/mutate host bottom views while a foreign
+    // modal owns the screen; the mini-player accessory only
+    // needs hiding on our pages.
+    if (!foreignModal) {
         [self hideNativeChrome];
     }
     [self layoutBarInWindow:window];
     [self refreshBar];
     if (self.wasLandscape) {
         self.wasLandscape = NO;
+        if (!self.playerLandscape)
+            [self setPlayerLandscape:NO
+                reason:@"landed portrait"];
         if (self.nativeReturnActive) {
             // Landed portrait from the unified return: overlay
             // already identity-transformed by the coordinator
@@ -2749,12 +2150,12 @@ static NSUInteger YZMusicLibraryContext(void) {
             self.bar.transform = CGAffineTransformIdentity;
             self.bar.alpha = 1;
             self.bar.hidden = NO;
-            // Longer guard than the manual path: the host's
+            // Guard window: the host's
             // late shake/orientation re-request arrives after
             // landing on this route (it rotated the interface
             // once with black corners, v1.5.52 feedback).
-            self.manualIgnoreGeometryUntil =
-                [NSDate timeIntervalSinceReferenceDate] + 1.0;
+            self.orientationAcceptedAt =
+                [NSDate timeIntervalSinceReferenceDate];
             self.bypassNextGeometry = NO;
             // Pin supported orientations to portrait for the
             // same 2s guard window: the host's late second
@@ -2854,12 +2255,20 @@ static NSUInteger YZMusicLibraryContext(void) {
             }
         }
     }
+    if (self.playerLandscape && !self.nativeReturnActive &&
+        self.portraitRestoreUntil == 0) {
+        // Shared state says landscape but the host is still
+        // portrait (accepted shake rotation failed to land):
+        // notify the host again instead of drifting apart.
+        [self syncHostOrientationToPlayerWithReason:
+            @"portrait host, landscape player"];
+    }
     // Orphan restore overlay: a full-screen player view stuck
     // in the window without being presented intercepts every
-    // tap on the tab UI. Outside an active restore/manual exit
-    // it has no business existing.
-    if ([self restoreOverlayPresent] && !self.manualExiting &&
-        !self.manualLandscape && !self.nativeReturnActive &&
+    // tap on the tab UI. Outside an active restore it has no
+    // business existing.
+    if ([self restoreOverlayPresent] &&
+        !self.nativeReturnActive &&
         self.portraitRestoreUntil == 0) {
         YZLog(@"portrait: orphan restore overlay removed");
         [self hideRestoreOverlay];
@@ -2884,6 +2293,8 @@ static NSUInteger YZMusicLibraryContext(void) {
         UIApplicationStateActive) return;
     if (!self.tabs || !self.tabs.view.window) return;
     self.launchSequenceDone = YES;
+    [self setPlayerLandscape:NO reason:@"launch"];
+    [self syncHostOrientationToPlayerWithReason:@"launch"];
     // Neighbor precache (Mirror over the restoring queue) waits
     // until startup has settled.
     self.precacheNotBefore =
@@ -2891,7 +2302,20 @@ static NSUInteger YZMusicLibraryContext(void) {
     YZLog(@"launch: main UI ready, opening player; autoplay in 2.5s");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
         (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (![self isPlayerOpen] &&
+        if ([self isLandscapeWindow:[self hostWindow]]) {
+            [self syncHostOrientationToPlayerWithReason:
+                @"launch"];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(1.2 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                if (![self isPlayerOpen] &&
+                    ![self isLandscapeWindow:
+                        [self hostWindow]] &&
+                    !self.tabs.presentedViewController) {
+                    [self openPlayer];
+                }
+            });
+        } else if (![self isPlayerOpen] &&
             !self.tabs.presentedViewController) {
             [self openPlayer];
         }
@@ -3509,6 +2933,10 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)handleRightTap { [self selectTab:2]; }
 
 - (void)selectTab:(NSInteger)index {
+    // Leaving the portrait player for home/library/explore:
+    // shared state is portrait and the host is told to match.
+    [self setPlayerLandscape:NO reason:@"select tab"];
+    [self syncHostOrientationToPlayerWithReason:@"select tab"];
     if ([self isPlayerOpen]) {
         // Switch the underlying tab FIRST, while the full-screen
         // player still covers it, lay the target out, then let
@@ -3632,7 +3060,15 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)openPlayerAnimated:(BOOL)animated {
-    if ([self isLandscapeWindow:[self hostWindow]]) return;
+    if ([self isLandscapeWindow:[self hostWindow]]) {
+        // Player page in landscape is the native page; host
+        // already landscape, shared state says so too.
+        [self setPlayerLandscape:YES reason:@"open player"];
+        self.landscapePageIsPlayer = YES;
+        YZOpenNativePlayer();
+        return;
+    }
+    [self setPlayerLandscape:NO reason:@"open player"];
     if ([self isPlayerOpen] || [self foreignPresentedVC]) return;
     [self ensurePlayerVC];
     [self resetPlayerViewForReuse];
@@ -5519,10 +4955,9 @@ static IMP YZInstallOverride(Class cls, SEL sel, IMP imp) {
 }
 
 
-/// Intercept the host shake-to-rotate at its geometry
-/// request (v1.5.44): in the player, swallow it and handle
-/// the switch ourselves (manual landscape); everywhere else
-/// the host rotates as before.
+/// Observe the host shake-to-rotate at its geometry
+/// request: flip the ONE shared player+host orientation and
+/// let the host request pass, on every page alike.
 static void (*gOrigRequestGeometry)(id, SEL, id, id);
 static void YZRequestGeometry(id self_, SEL _cmd, id prefs,
                               id errorHandler) {
