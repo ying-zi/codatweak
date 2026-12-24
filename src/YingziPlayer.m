@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.44";
+static NSString *const kVersion = @"YingziPlayer v1.5.45";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1045,6 +1045,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL manualLandscape;
 @property (nonatomic, assign) CGFloat manualAngle;
 @property (nonatomic, weak) UIViewController *manualNativeVC;
+@property (nonatomic, assign) NSTimeInterval manualEnteredAt;
+@property (nonatomic, assign) BOOL manualExiting;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
@@ -1776,19 +1778,32 @@ static NSUInteger YZMusicLibraryContext(void) {
 /// us. No tab intermediate, no cover斜切, no double layer.
 /// Shake again: rotate it back, close it, drawer-open ours.
 - (BOOL)handleInterceptedGeometry:(id)preferences {
-    if (self.manualLandscape) {
-        [self exitManualLandscape];
-        return YES;
-    }
-    if (![self isPlayerOpen]) return NO;
     NSUInteger mask = 0;
     @try {
         mask = [[preferences valueForKey:@"interfaceOrientations"]
             unsignedIntegerValue];
     } @catch (NSException *e) {}
+    BOOL wantsLandscape = mask &
+        (UIInterfaceOrientationMaskLandscapeLeft |
+         UIInterfaceOrientationMaskLandscapeRight);
+    YZLog(@"manual landscape: geometry mask=%lu manual=%d",
+          (unsigned long)mask, self.manualLandscape);
+    if (self.manualLandscape) {
+        // Stay put (v1.5.45, video d2): the host shake has two
+        // detectors (accelerometer + motionEnded), so a second
+        // landscape-target request can arrive right after entry.
+        // v1.5.44 treated ANY request as exit, rotated the native
+        // page back and landed home. Only a portrait-target
+        // request after a short debounce is a real shake-back.
+        if (wantsLandscape) return YES;
+        if ([NSDate timeIntervalSinceReferenceDate] -
+                self.manualEnteredAt < 1.2) return YES;
+        [self exitManualLandscape];
+        return YES;
+    }
+    if (![self isPlayerOpen]) return NO;
     // Portrait target while portrait: not a shake-to-landscape.
-    if (mask && !(mask & (UIInterfaceOrientationMaskLandscapeLeft |
-                          UIInterfaceOrientationMaskLandscapeRight))) {
+    if (mask && !wantsLandscape) {
         return NO;
     }
     CGFloat angle = (mask & UIInterfaceOrientationMaskLandscapeLeft)
@@ -1810,6 +1825,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     UIWindow *window = [self hostWindow];
     if (!window || self.manualLandscape) return;
     self.manualLandscape = YES;
+    self.manualExiting = NO;
+    self.manualEnteredAt = [NSDate timeIntervalSinceReferenceDate];
     self.manualAngle = angle;
     YZLog(@"manual landscape: enter angle=%.2f", angle);
     // Blurred sheet over the hand-off gap (dismiss ours,
@@ -1854,7 +1871,8 @@ static NSUInteger YZMusicLibraryContext(void) {
 }
 
 - (void)exitManualLandscape {
-    if (!self.manualLandscape) return;
+    if (!self.manualLandscape || self.manualExiting) return;
+    self.manualExiting = YES;
     self.manualLandscape = NO;
     YZLog(@"manual landscape: exit");
     UIViewController *vc = self.manualNativeVC;
@@ -1869,12 +1887,27 @@ static NSUInteger YZMusicLibraryContext(void) {
             if (w) vc.view.frame = w.bounds;
         }
         // Drawer-open ours, same language as the capsule.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(0.15 * NSEC_PER_SEC)),
-            dispatch_get_main_queue(), ^{
-            [s openPlayerAnimated:YES];
-            [s tick];
-        });
+        // Retry (v1.5.45, video d2): at +0.15s the native page
+        // is often still presented/dismissing, openPlayerAnimated
+        // silently returned and the user landed HOME. Keep
+        // retrying until ours is actually open; force-dismiss a
+        // stuck foreign cover after 1s.
+        for (int i = 1; i <= 20; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(i * 0.2 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                if ([s isPlayerOpen]) { s.manualExiting = NO; return; }
+                UIViewController *presented =
+                    s.tabs.presentedViewController;
+                if (presented && presented != s.playerVC && i >= 5) {
+                    [presented dismissViewControllerAnimated:NO
+                                                  completion:nil];
+                }
+                [s openPlayerAnimated:YES];
+                [s tick];
+                if (i == 20) s.manualExiting = NO;
+            });
+        }
     };
     if (vc && vc.view.superview) {
         [UIView animateWithDuration:0.45 delay:0
@@ -1998,6 +2031,25 @@ static NSUInteger YZMusicLibraryContext(void) {
     if (!self.tabs) {
         self.tabs = [self findTabsIn:window.rootViewController];
         if (!self.tabs) return;
+    }
+    if (self.manualLandscape && self.manualNativeVC &&
+        !self.manualExiting) {
+        // Keep停在横屏播放页: host layout passes can reset the
+        // presented view frame/transform; re-assert swapped
+        // bounds + rotation while manual landscape is active.
+        UIViewController *mvc = self.manualNativeVC;
+        if (mvc.view.superview) {
+            CGSize b = window.bounds.size;
+            if (fabs(mvc.view.bounds.size.width - b.height) > 1 ||
+                fabs(mvc.view.transform.b -
+                     sin(self.manualAngle)) > 0.01) {
+                mvc.view.bounds = CGRectMake(0, 0, b.height, b.width);
+                mvc.view.center = CGPointMake(b.width / 2.0,
+                                              b.height / 2.0);
+                mvc.view.transform =
+                    CGAffineTransformMakeRotation(self.manualAngle);
+            }
+        }
     }
     if (self.manualLandscape && !self.manualNativeVC) {
         // Native page closed from inside manual landscape
