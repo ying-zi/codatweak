@@ -447,6 +447,7 @@ private struct YZThickClosure {
     /// (the locator native SongCommentSources uses). Returns
     /// [id, name] or empty dict.
     @objc static func searchFirstTrack(keyword: String,
+                                       provider: String,
                                        fnPointer: UInt,
                                        context: UInt,
                                        completion: @escaping ([String: Any]) -> Void) {
@@ -459,7 +460,7 @@ private struct YZThickClosure {
         let fn = unsafeBitCast(thick, to: AggregateRequestFn.self)
         Task { @MainActor in
             do {
-                let page = try await fn(YZMusicProvider(rawValue: "netease"),
+                let page = try await fn(YZMusicProvider(rawValue: provider),
                                         keyword, .songs, 20, 0)
                 guard let buffer = page.w0 else { completion([:]); return }
                 // Swift array buffer: heap header 16, count, capacity,
