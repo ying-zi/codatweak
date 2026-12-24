@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.83";
+static NSString *const kVersion = @"YingziPlayer v1.5.84";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -55,6 +55,13 @@ static NSString *const kVersion = @"YingziPlayer v1.5.83";
 // the in-page copy shows through that frame unchanged, so
 // the eye sees no flash. Only the player page needs this:
 // other pages revert to the host native landscape bar.
+// v1.5.84: on the native-landscape return the window capsule
+// showed blank for a beat -- its play icon had been cleared
+// in wide (tab-page) form, the return pre-stage never put it
+// back, and tick skips refreshBar for the whole return. Both
+// capsule icons are now synced synchronously at pre-stage
+// (and whenever the in-page copy becomes visible), so the
+// dynamic play/pause glyph is present from the first frame.
 static NSUInteger gSupportedOverrideMask;
 static void YZEnsureSupportedOverrideInstalled(void);
 static void YZSetSupportedOverride(NSUInteger mask);
@@ -2461,6 +2468,13 @@ static NSUInteger YZMusicLibraryContext(void) {
             diameter / 2;
         [button viewWithTag:7002].alpha = 0;
     }
+    // The window capsule's icon was cleared while the bar was
+    // in wide tab-page form, and tick skips refreshBar for
+    // the whole return -- without this the staged capsule is
+    // blank until landing (the in-page copy underneath cannot
+    // show through the glass disc). Sync both icons now, in
+    // the same runloop, before the bar is shown.
+    [self syncCapsulePlayIcons];
     [window bringSubviewToFront:self.bar];
     __weak typeof(self) weakSelf = self;
     // Duration follows the native pages' own rotation
@@ -3643,6 +3657,40 @@ static NSUInteger YZMusicLibraryContext(void) {
     return rate.doubleValue > 0;
 }
 
+/// Play/pause glyph on BOTH capsules (window bar + in-page
+/// solidified copy), kept identical so whichever one is
+/// visible in a given frame shows the same icon. Only touch
+/// a button image when the symbol actually changes or the
+/// image is missing: re-setting the same image every tick
+/// forced a redraw of the capsule (the return refresh
+/// flash), but a cached symbol with a cleared image (wide
+/// tab-page form nils the window icon) must be restored.
+- (void)syncCapsulePlayIcons {
+    NSString *symbol =
+        [self isPlaying] ? @"pause.fill" : @"play.fill";
+    UIButton *buttons[2] = {self.capsulePlay,
+                            self.playerCapsulePlay};
+    NSString *cached[2] = {self.capsulePlaySymbol,
+                           self.playerCapsulePlaySymbol};
+    for (int i = 0; i < 2; i++) {
+        UIButton *button = buttons[i];
+        if (!button) continue;
+        if ([symbol isEqualToString:cached[i]] &&
+            [button imageForState:UIControlStateNormal])
+            continue;
+        if (i == 0) self.capsulePlaySymbol = symbol;
+        else self.playerCapsulePlaySymbol = symbol;
+        UIImageSymbolConfiguration *config =
+            [UIImageSymbolConfiguration
+                configurationWithPointSize:22
+                weight:UIImageSymbolWeightSemibold];
+        [button setImage:
+            [[UIImage systemImageNamed:symbol]
+                imageByApplyingSymbolConfiguration:config]
+            forState:UIControlStateNormal];
+    }
+}
+
 - (void)refreshBar {
     BOOL playerOpen = [self barInPlayerForm];
     if (playerOpen) {
@@ -3653,35 +3701,7 @@ static NSUInteger YZMusicLibraryContext(void) {
             [self.capsuleTitleCopy.layer
                 removeAnimationForKey:@"marquee"];
         }
-        // Only touch the button image when the symbol actually
-        // changes: re-setting the same image every tick forced
-        // a redraw of the capsule (the return refresh flash).
-        NSString *symbol =
-            [self isPlaying] ? @"pause.fill" : @"play.fill";
-        if (![symbol isEqualToString:self.capsulePlaySymbol]) {
-            self.capsulePlaySymbol = symbol;
-            UIImageSymbolConfiguration *config =
-                [UIImageSymbolConfiguration
-                    configurationWithPointSize:22
-                    weight:UIImageSymbolWeightSemibold];
-            [self.capsulePlay setImage:
-                [[UIImage systemImageNamed:symbol]
-                    imageByApplyingSymbolConfiguration:config]
-                forState:UIControlStateNormal];
-        }
-        // In-page copy carries the same play/pause icon, so
-        // the frame it shows through is identical.
-        if (![symbol isEqualToString:self.playerCapsulePlaySymbol]) {
-            self.playerCapsulePlaySymbol = symbol;
-            UIImageSymbolConfiguration *config =
-                [UIImageSymbolConfiguration
-                    configurationWithPointSize:22
-                    weight:UIImageSymbolWeightSemibold];
-            [self.playerCapsulePlay setImage:
-                [[UIImage systemImageNamed:symbol]
-                    imageByApplyingSymbolConfiguration:config]
-                forState:UIControlStateNormal];
-        }
+        [self syncCapsulePlayIcons];
     } else {
         // Wide capsule: cover + title/artist, tap still opens
         // the player; no play icon competing with the text.
@@ -4408,7 +4428,14 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.manualExiting || self.nativeReturnActive ||
         ([self isPlayerOpen] && !self.playerVC.isBeingPresented &&
          !self.playerVC.isBeingDismissed);
-    if (settled) [self layoutPlayerBar];
+    if (settled) {
+        [self layoutPlayerBar];
+        // The copy may become visible on a route where
+        // refreshBar never ran in player form (native-
+        // landscape return): make sure its dynamic icon is
+        // present and current before it shows through.
+        [self syncCapsulePlayIcons];
+    }
     if (self.playerBar.hidden == settled)
         self.playerBar.hidden = !settled;
 }
