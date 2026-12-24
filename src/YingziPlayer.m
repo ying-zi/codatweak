@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.46";
+static NSString *const kVersion = @"YingziPlayer v1.5.47";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1791,13 +1791,15 @@ static NSUInteger YZMusicLibraryContext(void) {
     YZLog(@"manual landscape: geometry mask=%lu manual=%d",
           (unsigned long)mask, self.manualLandscape);
     if (self.manualLandscape) {
-        // Stay put (v1.5.45, video d2): the host shake has two
-        // detectors (accelerometer + motionEnded), so a second
-        // landscape-target request can arrive right after entry.
-        // v1.5.44 treated ANY request as exit, rotated the native
-        // page back and landed home. Only a portrait-target
-        // request after a short debounce is a real shake-back.
-        if (wantsLandscape) return YES;
+        // Shake-back (v1.5.47): the interface itself never
+        // rotated (we swallowed the request), so the host
+        // toggle still sees portrait and EVERY shake asks for
+        // landscape again -- v1.5.46 swallowed those forever
+        // and shake appeared dead after the first one. The
+        // host's two detectors (accelerometer + motionEnded)
+        // double-fire right after entry, so only requests
+        // inside a short debounce are duplicates; any later
+        // request, whatever its mask, is a real shake-back.
         if ([NSDate timeIntervalSinceReferenceDate] -
                 self.manualEnteredAt < 1.2) return YES;
         [self exitManualLandscape];
