@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.30";
+static NSString *const kVersion = @"YingziPlayer v1.5.31";
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
 static const CGFloat kBarBottomGap = 7;
 /// Total whitespace under the bar (safe area + gap) halved
@@ -1029,6 +1029,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, strong) UIImage *portraitPlayerImage;
 @property (nonatomic, assign) NSTimeInterval transitionCoverRemoveAt;
 @property (nonatomic, assign) BOOL transitionCoverRemovalScheduled;
+@property (nonatomic, assign) BOOL transitionReturnAnimated;
 @property (nonatomic, assign) NSTimeInterval transitionTickAt;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, assign) NSInteger swipeDirection;
@@ -1063,6 +1064,7 @@ static NSUInteger YZMusicLibraryContext(void) {
 - (void)install;
 - (void)tick;
 - (void)willTransitionToSize:(CGSize)size;
+- (void)layoutTransitionCoverInWindow:(UIWindow *)window;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
 - (void)updateCapsuleRing;
 - (void)layoutCapsuleInfo;
@@ -1474,6 +1476,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.transitionTickAt = now;
         [self tick];
     }
+    if (window) [self layoutTransitionCoverInWindow:window];
     [self updateTransitionCover];
     if ([self isPlayerOpen]) {
         [self refreshLyricsOnly];
@@ -1575,16 +1578,50 @@ static NSUInteger YZMusicLibraryContext(void) {
         }];
 }
 
+/// Keep the cover exactly filling the window every frame.
+/// Autoresizing alone left the image layer at its landscape
+/// height after the bounds swapped back to portrait: image
+/// pinned to the top, black lower half, duplicated title
+/// (v1.5.30 device video, frame-by-frame). Bounds+center (not
+/// frame) so an in-flight zoom transform is preserved.
+- (void)layoutTransitionCoverInWindow:(UIWindow *)window {
+    UIView *cover = self.transitionCover;
+    if (!cover || !window) return;
+    CGRect b = window.bounds;
+    cover.bounds = CGRectMake(0, 0, b.size.width, b.size.height);
+    cover.center = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
+    for (UIView *layer in cover.subviews) {
+        layer.bounds = cover.bounds;
+        layer.center = CGPointMake(CGRectGetMidX(cover.bounds),
+                                   CGRectGetMidY(cover.bounds));
+    }
+}
+
 - (void)showTransitionCoverInWindow:(UIWindow *)window
                               image:(UIImage *)image {
+    [self showTransitionCoverInWindow:window image:image
+                        outgoingImage:nil];
+}
+
+/// Two-layer return cover, the mirror of the (device-approved)
+/// portrait->landscape effect where the old page zooms out and
+/// the new page zooms in from the centre: outgoing landscape
+/// page on top, incoming portrait page underneath starting
+/// slightly small; on the portrait edge the outgoing layer
+/// scales up and fades while the incoming scales to full.
+- (void)showTransitionCoverInWindow:(UIWindow *)window
+                              image:(UIImage *)image
+                      outgoingImage:(UIImage *)outgoing {
     if (self.transitionCover) {
         [window bringSubviewToFront:self.transitionCover];
+        [self layoutTransitionCoverInWindow:window];
         return;
     }
     if (!image) return;
     UIView *cover = [[UIView alloc] initWithFrame:window.bounds];
     cover.backgroundColor = [UIColor blackColor];
     cover.userInteractionEnabled = NO;
+    cover.clipsToBounds = YES;
     cover.autoresizingMask = UIViewAutoresizingFlexibleWidth |
         UIViewAutoresizingFlexibleHeight;
     UIImageView *img = [[UIImageView alloc]
@@ -1595,15 +1632,55 @@ static NSUInteger YZMusicLibraryContext(void) {
     img.tag = 1;
     img.autoresizingMask = UIViewAutoresizingFlexibleWidth |
         UIViewAutoresizingFlexibleHeight;
+    if (outgoing) {
+        img.transform = CGAffineTransformMakeScale(0.94, 0.94);
+    }
     [cover addSubview:img];
+    if (outgoing) {
+        UIImageView *out = [[UIImageView alloc]
+            initWithFrame:cover.bounds];
+        out.image = outgoing;
+        out.contentMode = UIViewContentModeScaleAspectFill;
+        out.clipsToBounds = YES;
+        out.tag = 2;
+        out.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+            UIViewAutoresizingFlexibleHeight;
+        [cover addSubview:out];
+    }
     [window addSubview:cover];
     self.transitionCover = cover;
     self.transitionCoverRemovalScheduled = NO;
+    self.transitionReturnAnimated = NO;
+    [self layoutTransitionCoverInWindow:window];
     // Safety: never strand the cover if the destination page
     // never appears; settle paths schedule an earlier removal.
     self.transitionCoverRemoveAt =
         [NSDate timeIntervalSinceReferenceDate] + 4.0;
     YZLog(@"transition: cover shown");
+}
+
+/// Run the mirror zoom once, on the portrait edge: outgoing
+/// landscape page scales up + fades out, incoming portrait
+/// page scales from 0.94 to full size at the centre.
+- (void)animateTransitionReturn {
+    UIView *cover = self.transitionCover;
+    if (!cover || self.transitionReturnAnimated) return;
+    UIView *incoming = [cover viewWithTag:1];
+    UIView *outgoing = [cover viewWithTag:2];
+    if (!outgoing) return;
+    self.transitionReturnAnimated = YES;
+    YZLog(@"transition: return mirror zoom");
+    [UIView animateWithDuration:0.5 delay:0
+        options:UIViewAnimationOptionCurveEaseOut |
+                UIViewAnimationOptionBeginFromCurrentState
+        animations:^{
+            outgoing.alpha = 0;
+            outgoing.transform =
+                CGAffineTransformMakeScale(1.14, 1.14);
+            incoming.transform = CGAffineTransformIdentity;
+        } completion:^(BOOL finished) {
+            [outgoing removeFromSuperview];
+        }];
 }
 
 - (void)showTransitionCoverInWindow:(UIWindow *)window
@@ -1646,9 +1723,10 @@ static NSUInteger YZMusicLibraryContext(void) {
         // the interface and crossfades onto the portrait page.
         // Either way the portrait tick refreshes the cover
         // image from the live restored page (see tick).
-        UIImage *img = self.portraitPlayerImage ?:
-            [self renderedImageOfView:window];
-        [self showTransitionCoverInWindow:window image:img];
+        UIImage *outgoing = [self renderedImageOfView:window];
+        UIImage *img = self.portraitPlayerImage ?: outgoing;
+        [self showTransitionCoverInWindow:window image:img
+                            outgoingImage:outgoing];
         YZLog(@"transition: pre-cover landscape->portrait");
     }
 }
@@ -1842,6 +1920,9 @@ static NSUInteger YZMusicLibraryContext(void) {
                 // Render with the cover hidden so it does not
                 // photograph itself; in-window renders are the
                 // ones that come out correct (v1.5.29 black).
+                self.playerVC.view.frame = window.bounds;
+                [self refreshPlayer];
+                [window layoutIfNeeded];
                 self.transitionCover.hidden = YES;
                 UIImage *fresh =
                     [self renderedImageOfView:window];
@@ -1850,6 +1931,8 @@ static NSUInteger YZMusicLibraryContext(void) {
                     [self.transitionCover viewWithTag:1];
                 if (fresh && imgView) imgView.image = fresh;
                 [window bringSubviewToFront:self.transitionCover];
+                [self layoutTransitionCoverInWindow:window];
+                [self animateTransitionReturn];
             }
         } else if (self.transitionCover) {
             // Quick shake-back onto a tab page: cover already
