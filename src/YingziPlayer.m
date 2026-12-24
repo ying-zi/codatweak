@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.5.86";
+static NSString *const kVersion = @"YingziPlayer v1.5.87";
 // v1.5.51 baseline (user-confirmed perfect) + only three fixes:
 // 1) native-landscape return gets the manual crossfade
 //    transition back (v1.5.52 route, device-verified);
@@ -87,7 +87,25 @@ static NSString *const kVersion = @"YingziPlayer v1.5.86";
 // them, in step with the page -- no pop, no refresh frame.
 // It is brought back to the front in the crossfade
 // completion, once the native page is hidden.
+// v1.5.87: the remaining first-return flash was a conflict
+// with the host, proven by the device log: our own portrait
+// geometry request was rejected every time ("Supported:
+// landscapeRight") -- the host shake controller had pinned
+// forcedMask=landscape, and our app-delegate override never
+// reaches UIKit's supported-orientations query. The return
+// then landed via the host's late unlock/autorotation, an
+// uncontrolled snap ~0.3s after the crossfade (recording 3f
+// frame-diff spike at 1.93-2.00s, page + buttons together).
+// Fix: do not fight the host. Its shake already unlocked
+// forcedMask before sending the portrait request we
+// intercept; stash that exact request, run the crossfade,
+// then replay it untouched. The host rotation succeeds, its
+// own pinIfArrived pins portrait, and no late snap follows.
+// A static snapshot of the custom page (in-page buttons
+// included) covers the rotation + formal presentation, so
+// the live page/bar refresh underneath is never visible.
 static NSUInteger gSupportedOverrideMask;
+static void (*gOrigRequestGeometry)(id, SEL, id, id);
 static void YZEnsureSupportedOverrideInstalled(void);
 static void YZSetSupportedOverride(NSUInteger mask);
 // QQ simple: bar sits low, ~7pt above the safe area (was 18).
@@ -1155,6 +1173,10 @@ static NSUInteger YZMusicLibraryContext(void) {
 @property (nonatomic, assign) BOOL bypassNextGeometry;
 @property (nonatomic, assign) CGFloat nativeReturnAngle;
 @property (nonatomic, assign) NSInteger nativeReturnGeneration;
+// Host's own portrait geometry request, stashed at intercept
+// and replayed after the crossfade (v1.5.87).
+@property (nonatomic, strong) id nativeReturnPrefs;
+@property (nonatomic, strong) id nativeReturnErrorHandler;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
 // Portrait safe-area top from the last portrait layout, and
 // the value frozen for a native-landscape return (v1.5.85).
@@ -2077,7 +2099,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     }
 }
 
-- (BOOL)handleInterceptedGeometry:(id)preferences {
+- (BOOL)handleInterceptedGeometry:(id)preferences
+                     errorHandler:(id)errorHandler {
     NSUInteger mask = 0;
     @try {
         mask = [[preferences valueForKey:@"interfaceOrientations"]
@@ -2127,6 +2150,8 @@ static NSUInteger YZMusicLibraryContext(void) {
             mask && !wantsLandscape &&
             self.landscapePageIsPlayer &&
             [self nativePresentedVC]) {
+            self.nativeReturnPrefs = preferences;
+            self.nativeReturnErrorHandler = errorHandler;
             [self startNativeLandscapeReturn];
             return YES;
         }
@@ -2559,8 +2584,67 @@ static NSUInteger YZMusicLibraryContext(void) {
                     vc.view.hidden = NO;
                 }
             });
-            [s requestPortraitGeometryWithGeneration:generation
-                                               attempt:0];
+            // Static cover of the custom page (in-page
+            // buttons included) over everything: rotation,
+            // landing and formal presentation refresh the
+            // live page/bar underneath, never visible.
+            UIWindow *cw = [s hostWindow];
+            UIImage *snap = [s renderedImageOfView:page];
+            if (cw && snap) {
+                [s removeTransitionCoverNow];
+                UIView *cover = [[UIView alloc]
+                    initWithFrame:CGRectMake(0, 0,
+                        page.bounds.size.width,
+                        page.bounds.size.height)];
+                cover.userInteractionEnabled = NO;
+                cover.clipsToBounds = YES;
+                UIImageView *img = [[UIImageView alloc]
+                    initWithFrame:cover.bounds];
+                img.image = snap;
+                img.contentMode =
+                    UIViewContentModeScaleToFill;
+                img.tag = 1;
+                [cover addSubview:img];
+                cover.center = CGPointMake(
+                    cw.bounds.size.width / 2.0,
+                    cw.bounds.size.height / 2.0);
+                cover.transform =
+                    CGAffineTransformMakeRotation(
+                        s.nativeReturnAngle);
+                [cw addSubview:cover];
+                s.transitionCover = cover;
+                s.transitionCoverRemoveAt =
+                    [NSDate timeIntervalSinceReferenceDate] + 4.0;
+                YZLog(@"native return: static cover staged");
+            }
+            if (s.nativeReturnPrefs) {
+                // Replay the host's own portrait request
+                // untouched: it already unlocked its forced
+                // mask, so this succeeds and its pinIfArrived
+                // pins portrait -- no rejected request, no
+                // late uncontrolled autorotation snap.
+                id prefs = s.nativeReturnPrefs;
+                id handler = s.nativeReturnErrorHandler;
+                s.nativeReturnPrefs = nil;
+                s.nativeReturnErrorHandler = nil;
+                s.nativePortraitHold = YES;
+                YZLog(@"native return: replaying host "
+                      @"portrait request");
+                UIWindowScene *scene =
+                    [s hostWindow].windowScene;
+                if (scene && gOrigRequestGeometry) {
+                    gOrigRequestGeometry(scene,
+                        @selector(requestGeometryUpdateWithPreferences:
+                                  errorHandler:),
+                        prefs, handler);
+                } else {
+                    [s requestPortraitGeometryWithGeneration:
+                        generation attempt:0];
+                }
+            } else {
+                [s requestPortraitGeometryWithGeneration:
+                    generation attempt:0];
+            }
         }];
 }
 
@@ -2624,6 +2708,8 @@ static NSUInteger YZMusicLibraryContext(void) {
     self.nativeReturnRotationStarted = NO;
     self.nativeReturnDeadline = 0;
     self.bypassNextGeometry = NO;
+    self.nativeReturnPrefs = nil;
+    self.nativeReturnErrorHandler = nil;
     self.nativePortraitHold = NO;
     YZSetSupportedOverride(0);
     [self refreshSupportedOrientations];
@@ -2675,6 +2761,7 @@ static NSUInteger YZMusicLibraryContext(void) {
         self.nativeReturnRotationStarted = YES;
         UIView *page = self.playerVC.view;
         UIView *bar = self.bar;
+        UIView *cover = self.transitionCover;
         CGFloat diameter = size.width * 0.15;
         YZLog(@"native return: counter-rotating overlay");
         if (coordinator) {
@@ -2691,6 +2778,16 @@ static NSUInteger YZMusicLibraryContext(void) {
                     size.height -
                     YZBarBottomWhitespace(34) - diameter / 2.0);
                 bar.transform = CGAffineTransformIdentity;
+                if (cover) {
+                    cover.bounds = CGRectMake(0, 0,
+                        size.width, size.height);
+                    cover.center = CGPointMake(
+                        size.width / 2.0, size.height / 2.0);
+                    cover.transform =
+                        CGAffineTransformIdentity;
+                    [[cover viewWithTag:1] setFrame:
+                        cover.bounds];
+                }
             } completion:nil];
         } else {
             page.transform = CGAffineTransformIdentity;
@@ -6033,13 +6130,13 @@ static IMP YZInstallOverride(Class cls, SEL sel, IMP imp) {
 /// request (v1.5.44): in the player, swallow it and handle
 /// the switch ourselves (manual landscape); everywhere else
 /// the host rotates as before.
-static void (*gOrigRequestGeometry)(id, SEL, id, id);
 static void YZRequestGeometry(id self_, SEL _cmd, id prefs,
                               id errorHandler) {
     BOOL handled = NO;
     @try {
         handled = [[YZPlugin shared]
-            handleInterceptedGeometry:prefs];
+            handleInterceptedGeometry:prefs
+                         errorHandler:errorHandler];
     } @catch (NSException *e) {
         YZLog(@"YZRequestGeometry exception: %@", e);
     }
