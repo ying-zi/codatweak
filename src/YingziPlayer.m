@@ -27,7 +27,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.17";
+static NSString *const kVersion = @"YingziPlayer v1.8.18";
 static const char kYZMenuOrigHeightKey;
 static const char kYZMenuContainerKey;
 static NSHashTable *yzTouchedMenus = nil;
@@ -1351,6 +1351,7 @@ static void YZResolveNative(void) {
 @property (nonatomic, assign) CGFloat nativeReturnAngle;
 @property (nonatomic, assign) NSInteger nativeReturnGeneration;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
+@property (nonatomic, assign) NSTimeInterval backdropRemoveAt;
 // Portrait hold left by a native-landscape return: host's own
 // forced mask is still landscape, so supported orientations
 // must stay pinned portrait through manual round trips.
@@ -1824,7 +1825,11 @@ static void YZResolveNative(void) {
     }
     [self correctTransitionCoverRotation];
     if (window && !self.nativeReturnActive &&
-        ![self isLandscapeWindow:window]) {
+        ![self isLandscapeWindow:window] &&
+        now > self.backdropRemoveAt) {
+        // v1.8.18: backdrop outlives the rotation animation;
+        // window bounds flip to portrait at rotation START,
+        // removing it then exposed the black corners.
         UIView *backdrop = [window viewWithTag:7998];
         if (backdrop) [backdrop removeFromSuperview];
     }
@@ -2141,7 +2146,10 @@ static void YZResolveNative(void) {
     view.userInteractionEnabled = YES;
     UIView *page = [view viewWithTag:7999];
     page.transform = CGAffineTransformIdentity;
-    [[view.window viewWithTag:7998] removeFromSuperview];
+    if (!self.nativeReturnActive &&
+        [NSDate timeIntervalSinceReferenceDate] >
+            self.backdropRemoveAt)
+        [[view.window viewWithTag:7998] removeFromSuperview];
     self.swipeActive = NO;
 }
 
@@ -2423,18 +2431,36 @@ static void YZResolveNative(void) {
             BOOL firstTouch =
                 ![yzTouchedMenus containsObject:view];
             [yzTouchedMenus addObject:view];
-            // Card footprint in screen coordinates.
+            // v1.8.18: rotation was OURS all along (platter
+            // transform, v1.8.4-v1.8.15); v1.8.17 dropped it
+            // assuming UIKit rotated the card, and the menu
+            // came back portrait (user screenshot). Rotate
+            // the card with the native page, cap its height
+            // to the landscape height (internal scroll, like
+            // native), then shift the WINDOW to centre the
+            // measured footprint. Cap axis: after rotation
+            // the card's height runs along portrait x, so
+            // bounds height is the axis to cap, not foot
+            // height (v1.8.17 checked the wrong axis and
+            // never capped).
+            NSNumber *origH = objc_getAssociatedObject(
+                view, &kYZMenuOrigHeightKey);
+            if (!origH) {
+                origH = @(view.bounds.size.height);
+                objc_setAssociatedObject(view,
+                    &kYZMenuOrigHeightKey, origH,
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            CGFloat wantH = MIN(origH.doubleValue, cap);
+            if (fabs(view.bounds.size.height - wantH) > 0.5) {
+                CGRect b = view.bounds;
+                b.size.height = wantH;
+                view.bounds = b;
+            }
+            view.transform = CGAffineTransformMakeRotation(
+                self.manualAngle);
             CGRect foot = [view convertRect:view.bounds
                           toCoordinateSpace:screen];
-            if (foot.size.height > cap + 0.5 &&
-                foot.size.height > 1) {
-                CGFloat k = cap / foot.size.height;
-                window.transform = CGAffineTransformConcat(
-                    window.transform,
-                    CGAffineTransformMakeScale(k, k));
-                foot = [view convertRect:view.bounds
-                       toCoordinateSpace:screen];
-            }
             CGPoint centre = CGPointMake(
                 CGRectGetMidX(foot), CGRectGetMidY(foot));
             CGPoint delta = CGPointMake(
@@ -2873,6 +2899,7 @@ static void YZResolveNative(void) {
     self.nativeReturnRotationStarted = NO;
     self.nativeReturnAngle = angle;
     self.nativeReturnDeadline = now + 6.0;
+    self.backdropRemoveAt = now + 6.0;
     self.manualIgnoreGeometryUntil = now + 0.65;
     YZLog(@"native return: start io=%ld angle=%.2f",
           (long)io, angle);
@@ -3520,6 +3547,8 @@ static void YZResolveNative(void) {
             self.bar.hidden = NO;
             self.manualIgnoreGeometryUntil =
                 [NSDate timeIntervalSinceReferenceDate] + 0.25;
+            self.backdropRemoveAt =
+                [NSDate timeIntervalSinceReferenceDate] + 0.7;
             YZLog(@"native return: landed portrait");
         }
         id svc = YZPlayerService();
