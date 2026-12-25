@@ -6,12 +6,6 @@
 //   PlayerService.queue/shuffledQueue/playNextList/currentIndex/
 //     currentTrack/shuffleEnabled         (PlayerService.swift:122-291)
 //   Track { id, name, artists, ... }      (Core/Models/Track.swift:40)
-//   AccountStore.likedTrackIDs: Set<Int>  (Core/Storage/AccountStore.swift:12)
-//   AccountStore.toggleLike(trackID:) async (AccountStore.swift:333)
-//   MusicLibrary.songComments(id:sort:offset:before:limit:)
-//     async throws -> SongCommentsPage    (MusicLibrary+Routing.swift:194)
-//   SongComment { commentId, user{nickname}, content, likedCount }
-//                                         (Core/Models/SongComment.swift)
 // @Published wrappers are unwrapped by recursive Mirror search, so
 // no field offsets are hardcoded.
 
@@ -104,50 +98,6 @@ private func boolValue(_ value: Any?) -> Bool {
     if let bool = value as? Bool { return bool }
     let found = deepFind(value) { $0.subjectType == Bool.self }
     return (found as? Bool) ?? false
-}
-
-// MARK: - Host native function shapes (static MusicLibrary methods)
-
-enum YZSongCommentSort: String { case hot, latest }
-
-struct YZCommentAuthor { let userId: Int; let nickname: String; let avatarUrl: String? }
-struct YZCommentReply { let user: YZCommentAuthor?; let content: String? }
-struct YZSongComment {
-    let commentId: Int
-    let user: YZCommentAuthor
-    let content: String
-    let time: Double
-    var likedCount: Int
-    var liked: Bool
-    let beReplied: [YZCommentReply]
-}
-struct YZSongCommentsPage {
-    let comments: [YZSongComment]
-    let hotComments: [YZSongComment]
-    let total: Int?
-    let more: Bool?
-    // Host SongCommentsPage has this fifth field (SongComment.swift:51);
-    // omitting it made our indirect-result buffer smaller than the
-    // host writes — a real ABI mismatch, not a cosmetic one.
-    let hasMore: Bool?
-}
-
-private typealias PlaylistTracksFn = @convention(swift)
-    (String, Int, [Int]) async throws -> Void
-
-private typealias SongCommentsFn = @convention(swift)
-    (Int, YZSongCommentSort, Int, Double, Int) async throws -> YZSongCommentsPage
-
-// AccountStore.toggleLike(trackID:) async — NOT imported by mangled
-// name: a silgen import creates a flat-namespace bind (incl. the Tu
-// thunk) that dyld must resolve at load time and fails the whole
-// dylib if absent. ObjC resolves the host symbol at runtime and
-// passes the pointer; we rebuild the thick closure (fn + context,
-// context = account in x20, matching the method's self) by hand.
-private typealias ToggleLikeFn = (Int) async -> Void
-private struct YZThickClosure {
-    let fn: UInt
-    let context: UnsafeRawPointer?
 }
 
 // Explicit ObjC name: without it Swift exports
@@ -262,7 +212,8 @@ private struct YZThickClosure {
         let index = intValue(childValue(service, "currentIndex")) ?? -1
         var rows = inserted
         if index + 1 < queue.count {
-            rows += Array(queue[(index + 1)...])
+            // Native upcomingTracks caps the queue tail at 200.
+            rows += Array(queue[(index + 1)...].prefix(200))
         }
         return rows
     }
@@ -299,5 +250,4 @@ private struct YZThickClosure {
         if !next.isEmpty { next["nextSource"] = source }
         return [prev, next]
     }
-
 }
