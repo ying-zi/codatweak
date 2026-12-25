@@ -27,7 +27,25 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.24";
+static NSString *const kVersion = @"YingziPlayer v1.8.25";
+// v1.8.25: manual-landscape more-menu intercepted with our
+// own UI (user decision after v1.8.3-v1.8.24: the system
+// menu card centre belongs to UIKit container layout, every
+// position write was overwritten; rotation stuck, position
+// never did). Baseline is v1.8.23 exactly (black screen and
+// sheet-retract fixed, only menu direction wrong); the
+// v1.8.24 menu-oriented code is NOT carried over. A clear
+// cover over the native three-dot (found by its
+// immersiveMoreMenu accessibility id, inside the rotated
+// native view so it tracks for free) opens our own card:
+// host-window centred, rotated with the page, height capped
+// with internal scroll, native portrait-menu rows. Actions
+// forward to the real native menu: it is triggered hidden
+// (platter+dimming alpha 0), the matching row is activated
+// by accessibility label, submenus are mirrored into our
+// second level from the live native rows. Native true-
+// landscape and portrait menus untouched; shake-back still
+// closes via dismissMenu first (v1.8.23 chain intact).
 // v1.8.23: optimal menu-open return, from the two device
 // recordings. No menu: native-landscape shake-back
 // crossfade/rotation is normal. Menu open: return landed
@@ -1194,7 +1212,6 @@ static void YZResolveNative(void) {
 - (void)sweepContextMenuResidue;
 - (BOOL)dismissOpenSystemMenus;
 - (BOOL)containerHoldsHostUI:(UIView *)top;
-- (void)orientManualLandscapeMenu;
 @property (nonatomic, weak) UITabBarController *tabs;
 @property (nonatomic, strong) UIView *bar;
 @property (nonatomic, assign) CGFloat barDiameter;
@@ -1368,7 +1385,20 @@ static void YZResolveNative(void) {
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
 @property (nonatomic, assign) NSTimeInterval backdropRemoveAt;
 @property (nonatomic, assign) NSTimeInterval menuSweepAfter;
-@property (nonatomic, assign) void *orientedMenuPtr;
+// v1.8.25 own more-menu (manual landscape only).
+@property (nonatomic, strong) UIButton *yzMenuCover;
+@property (nonatomic, strong) UIView *yzMenuOverlay;
+@property (nonatomic, strong) NSArray<NSString *> *yzMenuSubRows;
+@property (nonatomic, copy) NSString *yzMenuSubTitle;
+@property (nonatomic, assign) BOOL yzForwarding;
+@property (nonatomic, strong) NSArray<NSString *> *yzForwardTitles;
+@property (nonatomic, assign) BOOL yzForwardSubmenu;
+@property (nonatomic, assign) BOOL yzForwardKeepOwn;
+@property (nonatomic, assign) NSTimeInterval yzForwardDeadline;
+@property (nonatomic, assign) NSTimeInterval yzForwardTappedAt;
+@property (nonatomic, assign) BOOL yzForwardRowTapped;
+@property (nonatomic, assign) BOOL yzNativeMenuHeld;
+@property (nonatomic, strong) NSArray<NSDictionary *> *yzMenuActions;
 // Portrait hold left by a native-landscape return: host's own
 // forced mask is still landscape, so supported orientations
 // must stay pinned portrait through manual round trips.
@@ -1890,8 +1920,9 @@ static void YZResolveNative(void) {
             self.transitionCover.superview == window)
             [window bringSubviewToFront:self.transitionCover];
     }
-    if (self.manualLandscape && !self.manualExiting)
-        [self orientManualLandscapeMenu];
+    [self yzMenuTick];
+    // v1.8.21: system menu direction/position untouched
+    // (see top note); it is only closed on shake-back.
     if (self.returnDrawerLanded && [self isPlayerOpen] &&
         self.portraitRestoreUntil == 0 &&
         self.transitionCoverRemoveAt > now + 0.3) {
@@ -2275,6 +2306,9 @@ static void YZResolveNative(void) {
 }
 
 - (void)clearManualArtifacts {
+    [self yzCloseOwnMenu];
+    [self.yzMenuCover removeFromSuperview];
+    self.yzMenuCover = nil;
     [self.manualSnapshot removeFromSuperview];
     self.manualSnapshot = nil;
     self.manualSnapshotRemoveAt = 0;
@@ -2384,59 +2418,6 @@ static void YZResolveNative(void) {
         [stack addObjectsFromArray:view.subviews];
     }
     return best ?: fallback;
-}
-
-/// v1.8.24: manual-landscape three-dot menu direction.
-/// Host code: SwiftUI Menu (NowPlayingView) is presented by
-/// UIKit's context-menu machinery in WINDOW coordinates.
-/// Manual landscape only rotates the native page view, so
-/// UIKit lays the menu out portrait. Rotating the platter
-/// was proven on device (v1.8.4: direction correct); every
-/// later failure was positioning code that never reached
-/// the platter (wrong window / host skipped / wrapper).
-/// findMenuPlatterInWindow is proven by the v1.8.23 log
-/// (menu dismissed ... window=UIWindow). So: find it the
-/// same way, rotate by manualAngle, cap height to the
-/// landscape height (portrait width), centre on the host
-/// window, re-assert every frame. Container/dimming are
-/// never touched, so tap-outside and item taps keep
-/// UIKit's own handling; shake-back closes via dismissMenu.
-- (void)orientManualLandscapeMenu {
-    UIWindow *host = [self hostWindow];
-    if (!host) return;
-    UIView *platter = nil;
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        NSString *wc = NSStringFromClass([w class]);
-        if ([wc containsString:@"Keyboard"] ||
-            [wc containsString:@"TextEffects"]) continue;
-        platter = [self findMenuPlatterInWindow:w];
-        if (platter) break;
-    }
-    if (!platter || !platter.superview) {
-        self.orientedMenuPtr = NULL;
-        return;
-    }
-    CGFloat cap = host.bounds.size.width - 24.0;
-    if (platter.bounds.size.height > cap && cap > 80) {
-        CGRect b = platter.bounds;
-        b.size.height = cap;
-        platter.bounds = b;
-    }
-    platter.transform =
-        CGAffineTransformMakeRotation(self.manualAngle);
-    CGPoint centre = CGPointMake(
-        CGRectGetMidX(host.bounds), CGRectGetMidY(host.bounds));
-    platter.center = [platter.superview convertPoint:centre
-                                            fromView:host];
-    if (self.orientedMenuPtr != (__bridge void *)platter) {
-        self.orientedMenuPtr = (__bridge void *)platter;
-        YZLog(@"menu oriented class=%@ centre=%.0f,%.0f "
-              @"bounds=%.0fx%.0f angle=%.2f",
-              NSStringFromClass([platter class]),
-              platter.center.x, platter.center.y,
-              platter.bounds.size.width,
-              platter.bounds.size.height, self.manualAngle);
-    }
 }
 
 /// v1.8.22: does this top-level container also hold host
@@ -2556,7 +2537,9 @@ static void YZResolveNative(void) {
 /// Removing the platter and its top container is a clean
 /// visual close; UIKit rebuilds both on the next tap.
 - (BOOL)dismissOpenSystemMenus {
-    BOOL found = NO;
+    BOOL ownWasOpen = self.yzMenuOverlay != nil;
+    [self yzCloseOwnMenu];
+    BOOL found = ownWasOpen;
     for (UIScene *scene in
          UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]])
@@ -2637,6 +2620,554 @@ static void YZResolveNative(void) {
     }
     return found;
 }
+
+#pragma mark Own more menu (v1.8.25)
+
+- (UIView *)yzFindMoreButton {
+    UIView *root = self.manualNativeVC.view;
+    if (!root) return nil;
+    UIView *fallback = nil;
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if (view == self.yzMenuCover) continue;
+        if ([view.accessibilityIdentifier
+                isEqualToString:@"immersiveMoreMenu"])
+            return view;
+        if (!fallback && view.bounds.size.width >= 30 &&
+            view.bounds.size.width <= 60 &&
+            view.bounds.size.height >= 30 &&
+            view.bounds.size.height <= 60) {
+            for (id interaction in view.interactions) {
+                if ([interaction isKindOfClass:
+                        [UIContextMenuInteraction class]]) {
+                    fallback = view;
+                    break;
+                }
+            }
+        }
+        [stack addObjectsFromArray:view.subviews];
+    }
+    return fallback;
+}
+
+- (void)yzMenuTick {
+    if (!self.manualLandscape || self.manualEntering ||
+        self.manualExiting || !self.manualNativeVC.view.window) {
+        if (self.yzMenuCover.superview &&
+            !self.manualLandscape) {
+            [self.yzMenuCover removeFromSuperview];
+        }
+        if (self.yzForwarding) [self yzForwardTick];
+        return;
+    }
+    UIView *more = [self yzFindMoreButton];
+    if (more && !self.yzForwarding) {
+        UIView *root = self.manualNativeVC.view;
+        CGRect frame = [more convertRect:more.bounds
+                                  toView:root];
+        if (frame.size.width >= 20 && frame.size.height >= 20) {
+            if (!self.yzMenuCover) {
+                self.yzMenuCover = [UIButton
+                    buttonWithType:UIButtonTypeCustom];
+                self.yzMenuCover.backgroundColor =
+                    UIColor.clearColor;
+                [self.yzMenuCover addTarget:self
+                    action:@selector(yzOpenOwnMenu)
+                    forControlEvents:
+                        UIControlEventTouchUpInside];
+            }
+            // Slightly larger than the 44pt button so the
+            // native menu can never win the tap.
+            self.yzMenuCover.frame =
+                CGRectInset(frame, -6, -6);
+            if (self.yzMenuCover.superview != root)
+                [root addSubview:self.yzMenuCover];
+            [root bringSubviewToFront:self.yzMenuCover];
+        }
+    }
+    if (self.yzForwarding || self.yzNativeMenuHeld)
+        [self yzHideNativeMenu];
+    if (self.yzForwarding) [self yzForwardTick];
+}
+
+- (void)yzHideNativeMenu {
+    for (UIScene *scene in
+         UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]])
+            continue;
+        for (UIWindow *window in
+             ((UIWindowScene *)scene).windows) {
+            if (window.hidden) continue;
+            UIView *platter =
+                [self findMenuPlatterInWindow:window];
+            if (platter) platter.alpha = 0;
+            NSMutableArray<UIView *> *stack =
+                [NSMutableArray arrayWithArray:window.subviews];
+            while (stack.count) {
+                UIView *view = stack.lastObject;
+                [stack removeLastObject];
+                if (view == self.bar ||
+                    view == self.playerVC.view ||
+                    view == self.manualNativeVC.view ||
+                    view == self.yzMenuOverlay)
+                    continue;
+                NSString *cls =
+                    NSStringFromClass([view class]);
+                if ([cls containsString:@"Dimming"] &&
+                    ![self containerHoldsHostUI:view])
+                    view.alpha = 0;
+                [stack addObjectsFromArray:view.subviews];
+            }
+        }
+    }
+}
+
+- (void)yzCloseOwnMenu {
+    BOOL held = self.yzNativeMenuHeld;
+    [self.yzMenuOverlay removeFromSuperview];
+    self.yzMenuOverlay = nil;
+    self.yzMenuSubRows = nil;
+    self.yzMenuSubTitle = nil;
+    self.yzForwarding = NO;
+    self.yzNativeMenuHeld = NO;
+    if (held) [self dismissOpenSystemMenus];
+}
+
+- (UIButton *)yzMenuRowTitle:(NSString *)title
+                        icon:(NSString *)icon
+                     chevron:(BOOL)chevron
+                         tag:(NSInteger)tag {
+    UIButton *row = [UIButton buttonWithType:UIButtonTypeCustom];
+    row.tag = tag;
+    row.contentHorizontalAlignment =
+        UIControlContentHorizontalAlignmentLeft;
+    NSMutableAttributedString *text =
+        [[NSMutableAttributedString alloc] init];
+    if (icon.length) {
+        NSTextAttachment *att = [[NSTextAttachment alloc] init];
+        UIImage *img = [UIImage systemImageNamed:icon];
+        att.image = [img imageWithTintColor:UIColor.whiteColor
+            renderingMode:UIImageRenderingModeAlwaysOriginal];
+        att.bounds = CGRectMake(0, -4, 22, 22);
+        [text appendAttributedString:
+            [NSAttributedString
+                attributedStringWithAttachment:att]];
+        [text appendAttributedString:[[NSAttributedString alloc]
+            initWithString:@"   "]];
+    }
+    [text appendAttributedString:[[NSAttributedString alloc]
+        initWithString:title attributes:@{
+            NSForegroundColorAttributeName: UIColor.whiteColor,
+            NSFontAttributeName:
+                [UIFont systemFontOfSize:17],
+        }]];
+    if (chevron) {
+        [text appendAttributedString:[[NSAttributedString alloc]
+            initWithString:@"   ›" attributes:@{
+                NSForegroundColorAttributeName:
+                    [UIColor colorWithWhite:1 alpha:0.5],
+                NSFontAttributeName:
+                    [UIFont systemFontOfSize:17],
+            }]];
+    }
+    [row setAttributedTitle:text forState:UIControlStateNormal];
+    row.titleEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+    [row addTarget:self action:@selector(yzMenuRowTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    return row;
+}
+
+- (void)yzShowOwnMenu {
+    UIWindow *window = [self hostWindow];
+    if (!window) return;
+    [self.yzMenuOverlay removeFromSuperview];
+    CGFloat landW = window.bounds.size.height;
+    CGFloat landH = window.bounds.size.width;
+    UIView *overlay = [[UIView alloc]
+        initWithFrame:CGRectMake(0, 0, landW, landH)];
+    overlay.backgroundColor =
+        [UIColor colorWithWhite:0 alpha:0.35];
+    overlay.center = CGPointMake(
+        CGRectGetMidX(window.bounds),
+        CGRectGetMidY(window.bounds));
+    overlay.transform =
+        CGAffineTransformMakeRotation(self.manualAngle);
+    UIButton *dim = [UIButton buttonWithType:UIButtonTypeCustom];
+    dim.frame = overlay.bounds;
+    [dim addTarget:self action:@selector(yzCloseOwnMenu)
+        forControlEvents:UIControlEventTouchUpInside];
+    [overlay addSubview:dim];
+
+    NSMutableArray<NSDictionary *> *actions =
+        [NSMutableArray array];
+    NSMutableArray<UIView *> *rows = [NSMutableArray array];
+    CGFloat rowH = 52;
+    if (self.yzMenuSubRows) {
+        [actions addObject:@{@"kind": @"back"}];
+        [rows addObject:[self yzMenuRowTitle:@"‹ 返回"
+            icon:nil chevron:NO tag:0]];
+        for (NSString *title in self.yzMenuSubRows) {
+            [actions addObject:@{@"kind": @"held",
+                                 @"title": title}];
+            [rows addObject:[self yzMenuRowTitle:title
+                icon:nil chevron:NO
+                tag:(NSInteger)actions.count - 1]];
+        }
+    } else {
+        NSArray<NSDictionary *> *main = @[
+            @{@"title": @"歌词来源", @"icon": @"quote.bubble",
+              @"kind": @"sub"},
+            @{@"kind": @"timing"},
+            @{@"title": @"睡眠定时", @"icon": @"timer",
+              @"kind": @"sub"},
+            @{@"title": @"前往专辑", @"icon": @"music.note.list",
+              @"kind": @"action",
+              @"forward": @[@"前往专辑"]},
+            @{@"title": @"前往歌手", @"icon": @"music.mic",
+              @"kind": @"sub"},
+            @{@"title": @"分享",
+              @"icon": @"square.and.arrow.up",
+              @"kind": @"action", @"forward": @[@"分享"]},
+            @{@"title": @"下载…",
+              @"icon": @"arrow.down.circle",
+              @"kind": @"action",
+              @"forward": @[@"下载", @"移除下载",
+                            @"暂停下载", @"取消下载",
+                            @"继续下载"]},
+        ];
+        for (NSDictionary *item in main) {
+            [actions addObject:item];
+            NSInteger tag = (NSInteger)actions.count - 1;
+            if ([item[@"kind"] isEqualToString:@"timing"]) {
+                UIView *timing = [[UIView alloc] init];
+                NSArray<NSString *> *labels =
+                    @[@"-0.2s", @"还原", @"+0.2s"];
+                for (NSInteger i = 0; i < 3; i++) {
+                    UIButton *b = [UIButton
+                        buttonWithType:UIButtonTypeCustom];
+                    b.tag = 1000 + i;
+                    [b setTitle:labels[i]
+                        forState:UIControlStateNormal];
+                    [b setTitleColor:UIColor.whiteColor
+                        forState:UIControlStateNormal];
+                    b.titleLabel.font =
+                        [UIFont systemFontOfSize:15];
+                    [b addTarget:self
+                        action:@selector(yzTimingTapped:)
+                        forControlEvents:
+                            UIControlEventTouchUpInside];
+                    [timing addSubview:b];
+                }
+                [rows addObject:timing];
+            } else {
+                [rows addObject:[self
+                    yzMenuRowTitle:item[@"title"]
+                    icon:item[@"icon"]
+                    chevron:[item[@"kind"]
+                        isEqualToString:@"sub"]
+                    tag:tag]];
+            }
+        }
+    }
+    self.yzMenuActions = actions;
+    CGFloat cardW = MIN(340, landW - 32);
+    CGFloat contentH = rows.count * rowH;
+    CGFloat cardH = MIN(contentH, landH - 24);
+    UIVisualEffectView *card = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect
+            effectWithStyle:UIBlurEffectStyleDark]];
+    card.frame = CGRectMake((landW - cardW) / 2,
+                            (landH - cardH) / 2,
+                            cardW, cardH);
+    card.layer.cornerRadius = 24;
+    card.layer.masksToBounds = YES;
+    UIScrollView *scroll = [[UIScrollView alloc]
+        initWithFrame:card.bounds];
+    scroll.contentSize = CGSizeMake(cardW, contentH);
+    scroll.showsVerticalScrollIndicator = NO;
+    CGFloat y = 0;
+    for (UIView *row in rows) {
+        row.frame = CGRectMake(0, y, cardW, rowH);
+        if ([row isKindOfClass:[UIView class]] &&
+            ![row isKindOfClass:[UIButton class]]) {
+            CGFloat bw = cardW / 3.0;
+            for (NSInteger i = 0; i < row.subviews.count; i++)
+                row.subviews[i].frame =
+                    CGRectMake(i * bw, 0, bw, rowH);
+        }
+        [scroll addSubview:row];
+        y += rowH;
+        if (y < contentH) {
+            UIView *sep = [[UIView alloc] initWithFrame:
+                CGRectMake(16, y - 0.5, cardW - 32, 0.5)];
+            sep.backgroundColor =
+                [UIColor colorWithWhite:1 alpha:0.15];
+            [scroll addSubview:sep];
+        }
+    }
+    [card.contentView addSubview:scroll];
+    [overlay addSubview:card];
+    [window addSubview:overlay];
+    self.yzMenuOverlay = overlay;
+    YZLog(@"yzmenu shown sub=%@ rows=%lu",
+          self.yzMenuSubTitle ?: @"-",
+          (unsigned long)rows.count);
+}
+
+- (void)yzOpenOwnMenu {
+    if (!self.manualLandscape || self.yzMenuOverlay) return;
+    self.yzMenuSubRows = nil;
+    self.yzMenuSubTitle = nil;
+    [self yzShowOwnMenu];
+}
+
+- (void)yzTimingTapped:(UIButton *)sender {
+    NSArray<NSString *> *labels =
+        @[@"-0.2s", @"还原", @"+0.2s"];
+    NSInteger i = sender.tag - 1000;
+    if (i < 0 || i > 2) return;
+    [self yzForwardTitles:@[labels[i]]
+                  submenu:NO keepOwn:YES alreadyOpen:NO];
+}
+
+- (void)yzMenuRowTapped:(UIButton *)sender {
+    if (sender.tag < 0 ||
+        sender.tag >= (NSInteger)self.yzMenuActions.count)
+        return;
+    NSDictionary *action = self.yzMenuActions[sender.tag];
+    NSString *kind = action[@"kind"];
+    if ([kind isEqualToString:@"back"]) {
+        self.yzMenuSubRows = nil;
+        self.yzMenuSubTitle = nil;
+        if (self.yzNativeMenuHeld) {
+            self.yzNativeMenuHeld = NO;
+            [self dismissOpenSystemMenus];
+        }
+        [self yzShowOwnMenu];
+    } else if ([kind isEqualToString:@"sub"]) {
+        self.yzMenuSubTitle = action[@"title"];
+        [self yzForwardTitles:@[action[@"title"]]
+                      submenu:YES keepOwn:NO alreadyOpen:NO];
+    } else if ([kind isEqualToString:@"held"]) {
+        NSString *title = action[@"title"];
+        [self.yzMenuOverlay removeFromSuperview];
+        self.yzMenuOverlay = nil;
+        [self yzForwardTitles:@[title]
+                      submenu:NO keepOwn:NO alreadyOpen:YES];
+    } else if ([kind isEqualToString:@"action"]) {
+        [self.yzMenuOverlay removeFromSuperview];
+        self.yzMenuOverlay = nil;
+        [self yzForwardTitles:action[@"forward"]
+                      submenu:NO keepOwn:NO alreadyOpen:NO];
+    }
+}
+
+- (void)yzForwardTitles:(NSArray<NSString *> *)titles
+                submenu:(BOOL)submenu
+                keepOwn:(BOOL)keepOwn
+            alreadyOpen:(BOOL)alreadyOpen {
+    self.yzForwardTitles = titles;
+    self.yzForwardSubmenu = submenu;
+    self.yzForwardKeepOwn = keepOwn;
+    self.yzForwardRowTapped = NO;
+    self.yzForwardTappedAt = 0;
+    self.yzForwardDeadline =
+        [NSDate timeIntervalSinceReferenceDate] + 2.5;
+    self.yzForwarding = YES;
+    YZLog(@"yzmenu forward titles=%@ sub=%d keep=%d open=%d",
+          [titles componentsJoinedByString:@","],
+          submenu, keepOwn, alreadyOpen);
+    if (!alreadyOpen) {
+        UIView *more = [self yzFindMoreButton];
+        BOOL ok = NO;
+        if (more) {
+            ok = [more accessibilityActivate];
+            if (!ok) {
+                for (UIView *sub in more.subviews)
+                    if ([sub accessibilityActivate]) {
+                        ok = YES;
+                        break;
+                    }
+            }
+            if (!ok && [more isKindOfClass:[UIControl class]])
+                [(UIControl *)more sendActionsForControlEvents:
+                    UIControlEventTouchUpInside];
+        }
+        YZLog(@"yzmenu trigger more=%@ activate=%d",
+              more ? NSStringFromClass([more class]) : @"nil",
+              ok);
+    }
+}
+
+- (NSArray<NSString *> *)yzNativeMenuRowTitles {
+    NSMutableArray<NSString *> *titles =
+        [NSMutableArray array];
+    for (UIScene *scene in
+         UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]])
+            continue;
+        for (UIWindow *window in
+             ((UIWindowScene *)scene).windows) {
+            UIView *platter =
+                [self findMenuPlatterInWindow:window];
+            if (!platter) continue;
+            NSMutableArray<UIView *> *stack =
+                [NSMutableArray arrayWithObject:platter];
+            while (stack.count) {
+                UIView *view = stack.lastObject;
+                [stack removeLastObject];
+                NSString *label = view.accessibilityLabel;
+                if (!label.length &&
+                    [view isKindOfClass:[UILabel class]])
+                    label = ((UILabel *)view).text;
+                label = [label stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (label.length &&
+                    ![titles containsObject:label])
+                    [titles addObject:label];
+                [stack addObjectsFromArray:view.subviews];
+            }
+        }
+    }
+    return titles;
+}
+
+- (BOOL)yzActivateNativeRowMatching:
+    (NSArray<NSString *> *)titles {
+    for (UIScene *scene in
+         UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]])
+            continue;
+        for (UIWindow *window in
+             ((UIWindowScene *)scene).windows) {
+            UIView *platter =
+                [self findMenuPlatterInWindow:window];
+            if (!platter) continue;
+            UIView *best = nil;
+            CGFloat bestArea = CGFLOAT_MAX;
+            NSMutableArray<UIView *> *stack =
+                [NSMutableArray arrayWithObject:platter];
+            while (stack.count) {
+                UIView *view = stack.lastObject;
+                [stack removeLastObject];
+                NSString *label = view.accessibilityLabel;
+                if (!label.length &&
+                    [view isKindOfClass:[UILabel class]])
+                    label = ((UILabel *)view).text;
+                label = [label stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                BOOL match = NO;
+                for (NSString *title in titles) {
+                    if ([label isEqualToString:title] ||
+                        [label hasPrefix:
+                            [title stringByAppendingString:@"："]] ||
+                        [label hasPrefix:
+                            [title stringByAppendingString:@","]] ||
+                        [label hasPrefix:
+                            [title stringByAppendingString:@" "]]) {
+                        match = YES;
+                        break;
+                    }
+                }
+                if (match && view.bounds.size.width > 40) {
+                    CGFloat area = view.bounds.size.width *
+                                   view.bounds.size.height;
+                    if (area < bestArea) {
+                        bestArea = area;
+                        best = view;
+                    }
+                }
+                [stack addObjectsFromArray:view.subviews];
+            }
+            if (!best) continue;
+            UIView *target = best;
+            while (target && target != platter) {
+                if ([target accessibilityActivate]) {
+                    YZLog(@"yzmenu row activated class=%@",
+                          NSStringFromClass([target class]));
+                    return YES;
+                }
+                if ([target isKindOfClass:[UIControl class]]) {
+                    [(UIControl *)target
+                        sendActionsForControlEvents:
+                            UIControlEventTouchUpInside];
+                    YZLog(@"yzmenu row sent class=%@",
+                          NSStringFromClass([target class]));
+                    return YES;
+                }
+                target = target.superview;
+            }
+        }
+    }
+    return NO;
+}
+
+- (void)yzForwardTick {
+    NSTimeInterval now =
+        [NSDate timeIntervalSinceReferenceDate];
+    [self yzHideNativeMenu];
+    if (!self.yzForwardRowTapped) {
+        if ([self yzActivateNativeRowMatching:
+                self.yzForwardTitles]) {
+            self.yzForwardRowTapped = YES;
+            self.yzForwardTappedAt = now;
+        } else if (now > self.yzForwardDeadline) {
+            YZLog(@"yzmenu forward timeout titles=%@ rows=%@",
+                  [self.yzForwardTitles
+                      componentsJoinedByString:@","],
+                  [[self yzNativeMenuRowTitles]
+                      componentsJoinedByString:@" | "]);
+            self.yzForwarding = NO;
+            self.yzNativeMenuHeld = NO;
+            [self dismissOpenSystemMenus];
+            if (self.manualLandscape &&
+                !self.yzMenuOverlay) {
+                self.yzMenuSubRows = nil;
+                [self yzShowOwnMenu];
+            }
+        }
+        return;
+    }
+    if (self.yzForwardSubmenu) {
+        if (now - self.yzForwardTappedAt < 0.45) return;
+        NSArray<NSString *> *rows =
+            [self yzNativeMenuRowTitles];
+        // Drop the submenu's own header echo if present.
+        NSMutableArray<NSString *> *clean =
+            [NSMutableArray array];
+        for (NSString *row in rows)
+            if (![row isEqualToString:self.yzMenuSubTitle])
+                [clean addObject:row];
+        YZLog(@"yzmenu submenu rows=%@",
+              [clean componentsJoinedByString:@" | "]);
+        self.yzForwarding = NO;
+        if (clean.count) {
+            self.yzNativeMenuHeld = YES;
+            self.yzMenuSubRows = clean;
+            [self yzShowOwnMenu];
+        } else {
+            self.yzNativeMenuHeld = NO;
+            [self dismissOpenSystemMenus];
+            self.yzMenuSubRows = nil;
+            if (self.manualLandscape) [self yzShowOwnMenu];
+        }
+        return;
+    }
+    if (now - self.yzForwardTappedAt < 0.15) return;
+    self.yzForwarding = NO;
+    self.yzNativeMenuHeld = NO;
+    if (self.yzForwardKeepOwn) {
+        [self dismissOpenSystemMenus];
+        if (self.manualLandscape && !self.yzMenuOverlay)
+            [self yzShowOwnMenu];
+    }
+    // Final actions: native menu dismisses itself and the
+    // action (share/download/navigation) proceeds untouched.
+}
+
 
 - (void)abortManualLandscapeWithReason:(NSString *)reason
                            reopenPlayer:(BOOL)reopenPlayer {
