@@ -27,9 +27,27 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.11";
+static NSString *const kVersion = @"YingziPlayer v1.8.12";
 static const char kYZMenuContainerOrigKey;
 static NSHashTable *yzMenuContainers = nil;
+// v1.8.12: menu platter dead-centre of the visible screen
+// (user 2026-12-25: cover shift fixed, menu still at the
+// left edge showing only the first row; stop deriving the
+// position from left/right -- the device stays portrait-
+// locked and shake direction flips which side is which,
+// so there is no fixed left/right basis. Always centre
+// on the visible area). Target is now exactly the window
+// bounds centre, no anchor-relative clamp. Also the real
+// suspect for v1.8.5-v1.8.11 never moving the card:
+// rotateMenuPlatters skipped TextEffects windows, where
+// UIKit context menus actually live (v1.8.9 removed the
+// skip, the v1.8.10 card-only redo reintroduced it), so
+// positioning likely never reached the visible platter
+// at all -- identical screenshot every version. Skip
+// removed (keyboard window still skipped); log now
+// carries the window class so device log proves which
+// window the platter was found in. Height cap re-applies
+// if UIKit restores a taller bounds.
 // v1.8.11: cover flicker/downshift returning to portrait
 // from native landscape opened on another page (device
 // video 2026-12-25 14:41: album page -> shake landscape ->
@@ -2413,8 +2431,10 @@ static void YZInstallPlatterLayoutHook(Class cls) {
             if (window.hidden) continue;
             NSString *wname =
                 NSStringFromClass([window class]);
-            if ([wname containsString:@"Keyboard"] ||
-                [wname containsString:@"TextEffects"])
+            // Context menus live in the TextEffects
+            // window; skipping it (v1.8.5-v1.8.11) meant
+            // positioning never reached the card.
+            if ([wname containsString:@"Keyboard"])
                 continue;
             NSMutableArray<UIView *> *stack =
                 [NSMutableArray arrayWithArray:window.subviews];
@@ -2444,13 +2464,15 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                 // (portrait window width) minus margins,
                 // once; menu scrolls inside like native.
                 CGFloat maxH = win.width - 24;
-                if (view.bounds.size.height > maxH &&
-                    !objc_getAssociatedObject(
-                        view, &kYZPlatterOrigHeightKey)) {
-                    objc_setAssociatedObject(
-                        view, &kYZPlatterOrigHeightKey,
-                        @(view.bounds.size.height),
-                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (view.bounds.size.height > maxH + 0.5) {
+                    if (!objc_getAssociatedObject(
+                            view,
+                            &kYZPlatterOrigHeightKey))
+                        objc_setAssociatedObject(
+                            view,
+                            &kYZPlatterOrigHeightKey,
+                            @(view.bounds.size.height),
+                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     CGRect b = view.bounds;
                     b.size.height = maxH;
                     view.bounds = b;
@@ -2476,23 +2498,17 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                                          toView:window];
                 CGPoint centre = CGPointMake(
                     CGRectGetMidX(foot), CGRectGetMidY(foot));
-                // Clamp centre so the whole footprint is
-                // inside the window: minimal move from
-                // wherever UIKit anchored it, no guess
-                // about which side is landscape-up.
-                CGFloat minX = footW / 2.0 + 12;
-                CGFloat maxX = win.width - footW / 2.0 - 12;
-                CGFloat minY = footH / 2.0 + 12;
-                CGFloat maxY = win.height - footH / 2.0 - 12;
-                CGPoint want = centre;
-                if (maxX >= minX)
-                    want.x = MIN(MAX(centre.x, minX), maxX);
-                else
-                    want.x = win.width / 2.0;
-                if (maxY >= minY)
-                    want.y = MIN(MAX(centre.y, minY), maxY);
-                else
-                    want.y = win.height / 2.0;
+                // Dead centre of the visible area, always
+                // (user): no left/right derivation -- the
+                // device is portrait-locked and shake
+                // direction flips the sides, so the only
+                // fixed basis is the screen itself. Height
+                // is capped above, so centred == fully
+                // visible in landscape.
+                (void)footW; (void)footH;
+                CGPoint want = CGPointMake(
+                    CGRectGetMidX(window.bounds),
+                    CGRectGetMidY(window.bounds));
                 if (fabs(want.x - centre.x) < 0.5 &&
                     fabs(want.y - centre.y) < 0.5)
                     continue;
@@ -2539,14 +2555,24 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                 }
                 CGRect fEnd = [view convertRect:view.bounds
                                          toView:window];
-                YZLog(@"manual landscape: menu platter "
-                      @"clamped class=%@ win=%.0fx%.0f "
-                      @"foot=%.0f,%.0f %.0fx%.0f "
-                      @"want=%.0f,%.0f",
-                      cls, win.width, win.height,
-                      fEnd.origin.x, fEnd.origin.y,
-                      fEnd.size.width, fEnd.size.height,
-                      want.x, want.y);
+                static NSTimeInterval lastCentreLog = 0;
+                NSTimeInterval nowLog =
+                    [NSDate timeIntervalSinceReferenceDate];
+                if (nowLog - lastCentreLog > 1.0) {
+                    lastCentreLog = nowLog;
+                    YZLog(@"manual landscape: menu platter "
+                          @"centred class=%@ window=%@ "
+                          @"win=%.0f,%.0f %.0fx%.0f "
+                          @"foot=%.0f,%.0f %.0fx%.0f "
+                          @"want=%.0f,%.0f",
+                          cls, wname,
+                          window.bounds.origin.x,
+                          window.bounds.origin.y,
+                          win.width, win.height,
+                          fEnd.origin.x, fEnd.origin.y,
+                          fEnd.size.width, fEnd.size.height,
+                          want.x, want.y);
+                }
             }
         }
     }
