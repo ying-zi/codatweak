@@ -27,9 +27,24 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.12";
+static NSString *const kVersion = @"YingziPlayer v1.8.13";
 static const char kYZMenuContainerOrigKey;
 static NSHashTable *yzMenuContainers = nil;
+// v1.8.13: earpiece-left vs earpiece-right device shots
+// (2026-12-25 15:03/15:04) show the menu mirrored off
+// opposite edges, height uncapped -- v1.8.12 centred on
+// the MENU window's bounds, but that window's geometry
+// is not the visible screen (its width gave no height
+// cap and its centre is not the screen centre, and the
+// offset flips with shake direction). Fix: measure and
+// target in screen (window-base) coordinates only --
+// footprint via convertRect:toView:nil, target = host
+// window centre converted to screen coords, height cap
+// from the host window's short side. The visible area
+// is the only basis, whichever way the earpiece faces.
+// After the translation iteration, verify the footprint
+// centre on screen; if still off, nudge view.center by
+// the superview-converted delta as a second channel.
 // v1.8.12: menu platter dead-centre of the visible screen
 // (user 2026-12-25: cover shift fixed, menu still at the
 // left edge showing only the first row; stop deriving the
@@ -2459,11 +2474,18 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                     continue;
                 }
                 YZInstallPlatterLayoutHook([view class]);
-                CGSize win = window.bounds.size;
-                // Cap card height to the landscape height
-                // (portrait window width) minus margins,
-                // once; menu scrolls inside like native.
-                CGFloat maxH = win.width - 24;
+                // Visible-area basis only (v1.8.13): the
+                // menu window's own bounds are NOT the
+                // screen -- centring/capping on them put
+                // the card off opposite edges depending
+                // on earpiece direction. Host window is
+                // portrait-locked; its short side is the
+                // landscape height, its centre (in screen
+                // coords) is the target.
+                UIWindow *host = [self hostWindow] ?: window;
+                CGSize win = host.bounds.size;
+                CGFloat shortSide = MIN(win.width, win.height);
+                CGFloat maxH = shortSide - 24;
                 if (view.bounds.size.height > maxH + 0.5) {
                     if (!objc_getAssociatedObject(
                             view,
@@ -2492,23 +2514,17 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                 // Measured footprint in window coords.
                 // Rotated card: footprint w/h are the
                 // bounds h/w swapped.
-                CGFloat footW = view.bounds.size.height;
-                CGFloat footH = view.bounds.size.width;
+                // Footprint and target in screen (window-
+                // base) coordinates: convertRect:toView:nil
+                // leaves every window's own geometry behind.
                 CGRect foot = [view convertRect:view.bounds
-                                         toView:window];
+                                         toView:nil];
                 CGPoint centre = CGPointMake(
                     CGRectGetMidX(foot), CGRectGetMidY(foot));
-                // Dead centre of the visible area, always
-                // (user): no left/right derivation -- the
-                // device is portrait-locked and shake
-                // direction flips the sides, so the only
-                // fixed basis is the screen itself. Height
-                // is capped above, so centred == fully
-                // visible in landscape.
-                (void)footW; (void)footH;
-                CGPoint want = CGPointMake(
-                    CGRectGetMidX(window.bounds),
-                    CGRectGetMidY(window.bounds));
+                CGPoint want = [host convertPoint:
+                    CGPointMake(CGRectGetMidX(host.bounds),
+                                CGRectGetMidY(host.bounds))
+                    toView:nil];
                 if (fabs(want.x - centre.x) < 0.5 &&
                     fabs(want.y - centre.y) < 0.5)
                     continue;
@@ -2521,7 +2537,7 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                 // loop can starve the tap.
                 for (int iter = 0; iter < 2; iter++) {
                     CGRect f0 = [view convertRect:view.bounds
-                                           toView:window];
+                                           toView:nil];
                     CGPoint c0 = CGPointMake(
                         CGRectGetMidX(f0), CGRectGetMidY(f0));
                     CGFloat dx = want.x - c0.x;
@@ -2533,12 +2549,12 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                     tp.tx += 10;
                     view.transform = tp;
                     CGRect fx = [view convertRect:view.bounds
-                                           toView:window];
+                                           toView:nil];
                     tp = t0;
                     tp.ty += 10;
                     view.transform = tp;
                     CGRect fy = [view convertRect:view.bounds
-                                           toView:window];
+                                           toView:nil];
                     view.transform = t0;
                     CGFloat axx = (CGRectGetMidX(fx) - c0.x) / 10.0;
                     CGFloat axy = (CGRectGetMidY(fx) - c0.y) / 10.0;
@@ -2553,15 +2569,35 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                     t.ty += dty;
                     view.transform = t;
                 }
+                // Verify on screen; second channel if the
+                // translation did not land it: nudge centre
+                // by the delta converted into superview
+                // coordinates (tick reapplies every frame).
                 CGRect fEnd = [view convertRect:view.bounds
-                                         toView:window];
+                                         toView:nil];
+                CGPoint cEnd = CGPointMake(
+                    CGRectGetMidX(fEnd), CGRectGetMidY(fEnd));
+                if ((fabs(want.x - cEnd.x) > 2 ||
+                     fabs(want.y - cEnd.y) > 2) &&
+                    view.superview) {
+                    CGPoint wantSuper = [view.superview
+                        convertPoint:want fromView:nil];
+                    CGPoint cSuper = [view.superview
+                        convertPoint:cEnd fromView:nil];
+                    CGPoint ctr = view.center;
+                    ctr.x += wantSuper.x - cSuper.x;
+                    ctr.y += wantSuper.y - cSuper.y;
+                    view.center = ctr;
+                    fEnd = [view convertRect:view.bounds
+                                       toView:nil];
+                }
                 static NSTimeInterval lastCentreLog = 0;
                 NSTimeInterval nowLog =
                     [NSDate timeIntervalSinceReferenceDate];
                 if (nowLog - lastCentreLog > 1.0) {
                     lastCentreLog = nowLog;
                     YZLog(@"manual landscape: menu platter "
-                          @"centred class=%@ window=%@ "
+                          @"centred-screen class=%@ window=%@ "
                           @"win=%.0f,%.0f %.0fx%.0f "
                           @"foot=%.0f,%.0f %.0fx%.0f "
                           @"want=%.0f,%.0f",
