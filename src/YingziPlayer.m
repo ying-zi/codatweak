@@ -28,7 +28,26 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.6.8";
+static NSString *const kVersion = @"YingziPlayer v1.6.9";
+// v1.6.9 async isolation fix (user: favorite to the playing
+// platform crashes; comments blank; how is comment-platform
+// capability judged?). Root cause: every host async entry
+// point is @MainActor-isolated (MusicLibrary enum,
+// AggregateSearch, AccountStore -- verified in Coda source),
+// but the bridge typealiases were nonisolated, so the call
+// sequence was wrong: comments hung (blank, completion never
+// fired), favorite crashed in libswift_Concurrency. All five
+// host async types now carry @MainActor. Capability judgment
+// IS native data: descriptor endpoints from PluginManager ->
+// ScriptPlatform, the same declaration MusicProvider
+// .supports(_:) reads, filtered by the native
+// SongCommentSources/AddToPlaylistContent rules. Native
+// comments are NOT loaded with the song (store is created on
+// tap, column task reloads); to match the smooth switch the
+// user sees natively, hot comments for the own platform are
+// prefetched on track change while the player is open and
+// rendered from cache on tap. Watchdogs: a hung load/save
+// shows a timeout error instead of blank/stuck saving.
 // v1.6.8 native-button hook alignment (user: only the queue
 // called native; comments/favorite must hook the native App's
 // button behavior, and tapping favorite crashed v1.6.7).
@@ -1410,6 +1429,16 @@ static NSUInteger YZAggregateSearchContext(void) {
 @property (nonatomic, copy) NSString *commentsProvider;
 @property (nonatomic, strong) NSArray<NSDictionary *> *commentsProviders;
 @property (nonatomic, assign) BOOL commentsUnavailable;
+@property (nonatomic, assign) NSInteger commentsLoadGeneration;
+@property (nonatomic, assign) NSInteger panelSaveGeneration;
+// Prefetched hot comments (own platform) for the current track.
+@property (nonatomic, assign) NSInteger commentsCacheTrackID;
+@property (nonatomic, copy) NSString *commentsCacheProvider;
+@property (nonatomic, strong) NSArray<NSDictionary *> *commentsCacheRows;
+@property (nonatomic, assign) BOOL commentsCacheHasMore;
+@property (nonatomic, assign) NSInteger commentsCacheIncoming;
+@property (nonatomic, assign) double commentsCacheLastTime;
+@property (nonatomic, assign) NSInteger commentsPrefetchTrackID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *panelMatches;
 @property (nonatomic, strong) NSMutableSet<NSString *> *panelMatchMissing;
 @property (nonatomic, assign) BOOL panelCreating;
@@ -6122,6 +6151,7 @@ static NSUInteger YZAggregateSearchContext(void) {
         [window bringSubviewToFront:self.bar];
     }
     [self precacheNeighborCovers];
+    [self prefetchCommentsIfNeeded];
     [self layoutPanel];
 }
 
@@ -6851,12 +6881,16 @@ static NSString *YZNormalizeTitle(NSString *title) {
         [self layoutPanel];
         return;
     }
+    NSInteger generation = ++self.panelSaveGeneration;
+    YZLog(@"addToPlaylist start track=%ld playlist=%ld",
+          (long)trackID, (long)playlistID);
     [YZBridge addToPlaylistWithOp:@"add" trackID:trackID
         playlistID:playlistID
         fnPointer:(NSUInteger)gPlaylistTracksSym
         context:YZMusicLibraryContext()
         completion:^(BOOL ok, NSString *error) {
         YZLog(@"addToPlaylist ok=%d error=%@", ok, error);
+        if (self.panelSaveGeneration != generation) return;
         self.panelSaving = NO;
         if (ok) {
             self.panelCreating = NO;
@@ -6867,6 +6901,18 @@ static NSString *YZNormalizeTitle(NSString *title) {
             [self layoutPanel];
         }
     }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(20 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!self.panelSaving ||
+            self.panelSaveGeneration != generation) return;
+        self.panelSaveGeneration++;
+        self.panelSaving = NO;
+        self.panelError = @"收藏超时，请重试";
+        YZLog(@"addToPlaylist timeout track=%ld playlist=%ld",
+              (long)trackID, (long)playlistID);
+        [self layoutPanel];
+    });
 }
 
 - (UIButton *)panelRowY:(CGFloat)y width:(CGFloat)width
@@ -6975,9 +7021,11 @@ static NSString *YZNormalizeTitle(NSString *title) {
                                      trackID:trackID];
         YZLog(@"liked row tap provider=%@ track=%ld was=%d",
               provider, (long)trackID, wasLiked);
+        NSInteger generation = ++self.panelSaveGeneration;
         [YZBridge toggleLike:account trackID:trackID
                    fnPointer:(NSUInteger)gToggleLikeSym
                   completion:^{
+            if (self.panelSaveGeneration != generation) return;
             self.panelSaving = NO;
             BOOL nowLiked = [YZBridge isLikedAny:account
                                        aggregate:YZAggregateMode()
@@ -6992,6 +7040,17 @@ static NSString *YZNormalizeTitle(NSString *title) {
             if (nowLiked != wasLiked) [self handlePanelCloseTap];
             else if (self.panelMode == 1) [self buildPanelContent];
         }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(20 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!self.panelSaving ||
+                self.panelSaveGeneration != generation) return;
+            self.panelSaveGeneration++;
+            self.panelSaving = NO;
+            self.panelError = @"收藏超时，请重试";
+            YZLog(@"toggleLike timeout track=%ld", (long)trackID);
+            [self layoutPanel];
+        });
     }];
 }
 
@@ -7099,6 +7158,49 @@ static NSString *YZNormalizeTitle(NSString *title) {
     [self buildPanelContent];
 }
 
+
+/// Native creates SongCommentsStore on tap and reloads then;
+/// comments are not loaded with the song. Prefetch the own
+/// platform's hot page on track change (player open) so the
+/// tap renders instantly, like the native switch feels.
+- (void)prefetchCommentsIfNeeded {
+    YZResolveNative();
+    NSInteger trackID = [self currentTrackID];
+    if (trackID == 0 || !gSongCommentsSym ||
+        trackID == self.commentsPrefetchTrackID ||
+        trackID == self.commentsCacheTrackID) return;
+    self.commentsPrefetchTrackID = trackID;
+    NSString *provider = [self ownProvider];
+    YZLog(@"comments prefetch track=%ld provider=%@",
+          (long)trackID, provider);
+    [YZBridge loadCommentsWithTrackID:trackID
+        latest:NO offset:0 before:0
+        fnPointer:(NSUInteger)gSongCommentsSym
+        context:YZSongCommentsContext()
+        completion:^(NSArray<NSDictionary *> *rows, NSString *error,
+                     BOOL hasMore, NSInteger incoming, double lastTime) {
+        YZLog(@"comments prefetch done track=%ld rows=%lu error=%@",
+              (long)trackID, (unsigned long)rows.count, error);
+        // Keep the track marked: retrying every refresh tick
+        // would hammer a platform without comments. Tapping
+        // the panel still loads (and shows the native error).
+        if (error) return;
+        self.commentsCacheTrackID = trackID;
+        self.commentsCacheProvider = provider;
+        self.commentsCacheRows = rows;
+        self.commentsCacheHasMore = hasMore;
+        self.commentsCacheIncoming = incoming;
+        self.commentsCacheLastTime = lastTime;
+        // Panel already open on this track waiting: render now.
+        if (self.panelMode == 2 && self.panelTrackID == trackID &&
+            !self.commentsLatest &&
+            [self.commentsProvider isEqualToString:provider] &&
+            self.commentsRows.count == 0) {
+            [self buildPanelContent];
+        }
+    }];
+}
+
 - (void)buildCommentsPanel:(UIScrollView *)scroll {
     YZResolveNative();
     NSInteger trackID = [self currentTrackID];
@@ -7139,8 +7241,45 @@ static NSString *YZNormalizeTitle(NSString *title) {
         loading.text = @"当前音乐平台暂不支持此功能";
         return;
     }
+    // Prefetched hot page for this track/platform: render now.
+    if (!self.commentsLatest && self.commentsOffset == 0 &&
+        self.commentsCacheTrackID == trackID &&
+        [self.commentsCacheProvider
+            isEqualToString:self.commentsProvider] &&
+        self.commentsCacheRows) {
+        self.commentsRows = [self.commentsCacheRows mutableCopy];
+        self.commentsOffset = self.commentsCacheIncoming;
+        self.commentsBefore = self.commentsOffset >= 5000
+            ? self.commentsCacheLastTime : 0;
+        self.commentsHasMore = self.commentsCacheHasMore;
+        self.commentsSourceID = trackID;
+        self.commentsUnavailable = NO;
+        YZLog(@"comments cache hit track=%ld rows=%lu",
+              (long)trackID,
+              (unsigned long)self.commentsRows.count);
+        [self renderCommentsRows:self.commentsRows error:nil
+                          scroll:scroll width:width];
+        return;
+    }
+    NSInteger generation = ++self.commentsLoadGeneration;
     [self loadCommentsProvider:self.commentsProvider
                         scroll:scroll panelTrack:trackID];
+    // Watchdog: never leave a blank panel on a hung load.
+    __weak UIScrollView *weakScroll = scroll;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(20 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (self.panelMode != 2 || self.panelTrackID != trackID ||
+            self.commentsLoadGeneration != generation ||
+            self.commentsRows.count) return;
+        UIScrollView *s = weakScroll;
+        if (!s) return;
+        YZLog(@"comments load timeout track=%ld provider=%@",
+              (long)trackID, self.commentsProvider);
+        [self renderCommentsRows:@[]
+                           error:@"评论加载超时"
+                          scroll:s width:width];
+    });
 }
 
 /// Native SongCommentsStore: defaults to the track's own
