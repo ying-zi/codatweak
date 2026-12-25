@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.7.3";
+static NSString *const kVersion = @"YingziPlayer v1.7.4";
 // v1.6.9 async isolation fix (user: favorite to the playing
 // platform crashes; comments blank; how is comment-platform
 // capability judged?). Root cause: every host async entry
@@ -3252,6 +3252,49 @@ static NSUInteger YZTrackMetadataPointer(void) {
     YZLog(@"transition: cover safety removal");
     [self removeTransitionCoverNow];
 }
+/// Manual landscape rotates the native page view, but the
+/// interface stays portrait, so a system menu presented from
+/// the native more button renders portrait over the landscape
+/// page (user screenshot, v1.7.3). Rotate the menu platter
+/// itself by the same angle and clamp it inside the window.
+- (void)rotateMenuPlattersInWindow:(UIWindow *)window
+                         excluding:(UIView *)excluded {
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithArray:window.subviews];
+    while (stack.count) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if (view == excluded) continue;
+        NSString *cls = NSStringFromClass([view class]);
+        BOOL isPlatter =
+            [cls containsString:@"ContextMenuPlatter"] ||
+            [cls containsString:@"_UIMenuView"] ||
+            [cls containsString:@"MenuPlatter"];
+        if (isPlatter && view.bounds.size.width > 80 &&
+            view.bounds.size.height > 80) {
+            CGFloat want = sin(self.manualAngle);
+            if (fabs(view.transform.b - want) > 0.01) {
+                CGSize win = window.bounds.size;
+                CGSize size = view.bounds.size;
+                CGPoint center = view.center;
+                // Rotated footprint swaps width/height.
+                center.x = MAX(size.height / 2.0,
+                    MIN(win.width - size.height / 2.0, center.x));
+                center.y = MAX(size.width / 2.0,
+                    MIN(win.height - size.width / 2.0, center.y));
+                view.center = center;
+                view.transform =
+                    CGAffineTransformMakeRotation(self.manualAngle);
+                YZLog(@"manual landscape: rotated menu %@ "
+                      @"frame=%@", cls,
+                      NSStringFromCGRect(view.frame));
+            }
+            continue;
+        }
+        [stack addObjectsFromArray:view.subviews];
+    }
+}
+
 - (void)tick {
     UIWindow *window = [self hostWindow];
     if (!window) return;
@@ -3335,6 +3378,8 @@ static NSUInteger YZTrackMetadataPointer(void) {
                     mvc.view.userInteractionEnabled = YES;
                 }
             }
+            [self rotateMenuPlattersInWindow:window
+                                   excluding:mvc.view];
         }
     }
     if ([self isLandscapeWindow:window]) {
