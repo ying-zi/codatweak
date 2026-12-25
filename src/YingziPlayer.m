@@ -48,7 +48,7 @@ static const char kYZPlatterOrigHeightKey;
 // starts an interactive dismissal; our watchdog then saw
 // isBeingDismissed and aborted manual landscape, making a
 // transient/cancellable dismissal permanent. Manual
-// landscape now sets isModalInPresentation on the native
+// landscape now sets modalInPresentation on the native
 // page (no interactive dismiss while we own rotation;
 // shake-back and the handle still close it) and the
 // watchdog no longer aborts on isBeingDismissed alone
@@ -2215,7 +2215,7 @@ static void YZInstallPlatterLayoutHook(Class cls) {
 
 - (void)restoreManualNativeView:(UIViewController *)vc {
     if (!vc) return;
-    vc.isModalInPresentation = NO;
+    vc.modalInPresentation = NO;
     UIView *view = vc.view;
     [view.layer removeAllAnimations];
     view.transform = CGAffineTransformIdentity;
@@ -2756,7 +2756,7 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                 // window coordinates and exits the player
                 // (v1.8.8, device video). Shake-back and the
                 // handle still close it programmatically.
-                vc.isModalInPresentation = YES;
+                vc.modalInPresentation = YES;
                 s.manualNativeSeen = YES;
                 s.manualEntering = NO;
                 s.manualDeadline = 0;
