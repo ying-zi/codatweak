@@ -179,6 +179,25 @@ private struct YZThickClosure {
     let context: UnsafeRawPointer?
 }
 
+// v1.7.0 root-cause fix: a thick Swift closure's context is a
+// heap object the caller retains/releases when the closure value
+// is copied (captured into Task, held across suspension). The
+// static host methods (MusicLibrary.*, AggregateSearch.request)
+// were bitcast with context = the type's metadata pointer.
+// swift_retain on enum metadata corrupts its second word;
+// the call then hangs (comments empty) or resumes at a garbage
+// pc in libswift_Concurrency (favorite SIGBUS, pc=0xb765626d).
+// Those static methods never read Self (all member access is
+// resolved directly in Coda source), so the context only has
+// to be a real heap object that survives retain/release.
+private final class YZStaticContext {}
+private let yzStaticContext = YZStaticContext()
+private func yzStaticThick(_ fnPointer: UInt) -> YZThickClosure {
+    YZThickClosure(fn: fnPointer,
+                   context: Unmanaged.passUnretained(yzStaticContext)
+                       .toOpaque())
+}
+
 // Explicit ObjC name: without it Swift exports
 // _OBJC_CLASS_$__TtC12YingziBridge8YZBridge while ObjC references
 // _OBJC_CLASS_$_YZBridge, an undefined flat-namespace symbol that
@@ -647,10 +666,9 @@ private func accountProvider(_ account: AnyObject) -> String {
         // Static method on the MusicLibrary enum: Swift passes the
         // metatype as the closure context (x20). Bitcasting the raw
         // pointer alone left x20 undefined.
-        let thick = YZThickClosure(
-            fn: fnPointer,
-            context: UnsafeRawPointer(bitPattern: context))
-        let fn = unsafeBitCast(thick, to: PlaylistTracksFn.self)
+        _ = context
+        let fn = unsafeBitCast(yzStaticThick(fnPointer),
+                               to: PlaylistTracksFn.self)
         Task { @MainActor in
             do {
                 try await fn(op, playlistID, [trackID])
@@ -672,10 +690,9 @@ private func accountProvider(_ account: AnyObject) -> String {
         }
         typealias CreateFn = @MainActor @convention(swift)
             (String, Bool) async throws -> Int?
-        let thick = YZThickClosure(
-            fn: fnPointer,
-            context: UnsafeRawPointer(bitPattern: context))
-        let fn = unsafeBitCast(thick, to: CreateFn.self)
+        _ = context
+        let fn = unsafeBitCast(yzStaticThick(fnPointer),
+                               to: CreateFn.self)
         Task { @MainActor in
             do {
                 let id = try await fn(name, false)
@@ -696,10 +713,9 @@ private func accountProvider(_ account: AnyObject) -> String {
             completion([], "trackID=\(trackID) fn=\(fnPointer)", false, 0, 0)
             return
         }
-        let thick = YZThickClosure(
-            fn: fnPointer,
-            context: UnsafeRawPointer(bitPattern: context))
-        let fn = unsafeBitCast(thick, to: SongCommentsFn.self)
+        _ = context
+        let fn = unsafeBitCast(yzStaticThick(fnPointer),
+                               to: SongCommentsFn.self)
         Task { @MainActor in
             do {
                 // Native SongCommentsStore: limit 20 (loader default),
@@ -894,10 +910,9 @@ private func accountProvider(_ account: AnyObject) -> String {
         guard fnPointer != 0, !keyword.isEmpty else {
             completion([]); return
         }
-        let thick = YZThickClosure(
-            fn: fnPointer,
-            context: UnsafeRawPointer(bitPattern: context))
-        let fn = unsafeBitCast(thick, to: AggregateRequestFn.self)
+        _ = context
+        let fn = unsafeBitCast(yzStaticThick(fnPointer),
+                               to: AggregateRequestFn.self)
         Task { @MainActor in
             do {
                 let page = try await fn(
@@ -956,10 +971,9 @@ private func accountProvider(_ account: AnyObject) -> String {
         guard fnPointer != 0, !keyword.isEmpty else {
             completion([:]); return
         }
-        let thick = YZThickClosure(
-            fn: fnPointer,
-            context: UnsafeRawPointer(bitPattern: context))
-        let fn = unsafeBitCast(thick, to: AggregateRequestFn.self)
+        _ = context
+        let fn = unsafeBitCast(yzStaticThick(fnPointer),
+                               to: AggregateRequestFn.self)
         Task { @MainActor in
             do {
                 let page = try await fn(YZMusicProvider(rawValue: provider),
