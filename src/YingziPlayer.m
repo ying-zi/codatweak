@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.7.0";
+static NSString *const kVersion = @"YingziPlayer v1.7.1";
 // v1.6.9 async isolation fix (user: favorite to the playing
 // platform crashes; comments blank; how is comment-platform
 // capability judged?). Root cause: every host async entry
@@ -1121,32 +1121,31 @@ static BOOL YZSeekTo(double seconds) {
            trackID:(NSInteger)trackID;
 + (void)searchTracksWithKeyword:(NSString *)keyword
                        provider:(NSString *)provider
+                  pluginManager:(id)pluginManager
                       fnPointer:(NSUInteger)fnPointer
-                        context:(NSUInteger)context
                   trackMetadata:(NSUInteger)trackMetadata
                      completion:(void (^)(NSArray<NSDictionary *> *))completion;
-+ (void)addToPlaylistWithOp:(NSString *)op
-                    trackID:(NSInteger)trackID
-                      playlistID:(NSInteger)playlistID
-                       fnPointer:(NSUInteger)fnPointer
-                         context:(NSUInteger)context
-                      completion:(void (^)(BOOL, NSString *))completion;
-+ (void)searchFirstTrackWithKeyword:(NSString *)keyword
-                                   provider:(NSString *)provider
-                                   fnPointer:(NSUInteger)fnPointer
-                                     context:(NSUInteger)context
-                                  completion:(void (^)(NSDictionary *))completion;
++ (void)addToPlaylistTrackID:(NSInteger)trackID
+                  playlistID:(NSInteger)playlistID
+                    provider:(NSString *)provider
+               pluginManager:(id)pluginManager
+                   fnPointer:(NSUInteger)fnPointer
+                  completion:(void (^)(BOOL, NSString *))completion;
 + (void)createPlaylistWithName:(NSString *)name
+                      provider:(NSString *)provider
+                 pluginManager:(id)pluginManager
                      fnPointer:(NSUInteger)fnPointer
-                       context:(NSUInteger)context
                     completion:(void (^)(NSInteger,
                                            NSString *))completion;
 + (void)loadCommentsWithTrackID:(NSInteger)trackID
+                       provider:(NSString *)provider
+                  pluginManager:(id)pluginManager
+                        catalog:(id)catalog
+                  songFnPointer:(NSUInteger)songFnPointer
                          latest:(BOOL)latest
                          offset:(NSInteger)offset
                          before:(double)before
                       fnPointer:(NSUInteger)fnPointer
-                        context:(NSUInteger)context
                      completion:(void (^)(NSArray<NSDictionary *> *,
                                            NSString *, BOOL,
                                            NSInteger, double))completion;
@@ -1156,6 +1155,7 @@ static uintptr_t gAccountShared, gAccountMetadata, gToggleLikeSym,
     gSongCommentsSym, gJumpUpcoming, gPlaylistTracksSym,
     gMusicLibraryMetadata, gAggregateRequestSym,
     gAggregateSearchMetadata, gRemoveUpcoming, gCatalogShared,
+    gCatalogMetadata, gCatalogSongSym,
     gCreatePlaylistSym, gAggregateShared, gAggregateMetadata,
     gPluginManagerShared, gPluginManagerMetadata, gTrackMetadata;
 static BOOL gSongCommentsViaCatalog;
@@ -1166,34 +1166,53 @@ static void YZResolveNative(void) {
     gAccountShared = YZLookupSymbol(
         "_$s8CodaCore12AccountStoreC6sharedACvpZ");
     gAccountMetadata = YZLookupSymbol("_$s8CodaCore12AccountStoreCMa");
+    // v1.7.1 root cause (host IPA symtab + device log): an
+    // async Swift function VALUE is a thick closure whose fn
+    // field points at an AsyncFunctionPointer struct (the
+    // ...Tu symbol: relative entry pointer + async context
+    // size), NOT at the entry code. Every earlier build passed
+    // the entry address; the caller read code bytes as the
+    // context size and corrupted the task -- liked-row tap
+    // crashed in libswift_Concurrency with a garbage pc, and
+    // the other async calls never landed. Also the guessed
+    // exact symbols for songComments / playlistTracks /
+    // AggregateSearch.request / createPlaylist do not exist
+    // in the host binary at all (log: all 0x0; WMO inlined
+    // them, only closures/clones remain), hence
+    // the unsupported panel. The clean surviving entries are the
+    // ScriptPlatform instance methods (search / comments /
+    // createPlaylist / updatePlaylistTracks), called with the
+    // platform object as self; comments takes a ProviderSong
+    // obtained from PlatformCatalogStore.song(id:).
     gToggleLikeSym = YZLookupSymbol(
-        "_$s8CodaCore12AccountStoreC10toggleLike7trackIDySi_tYaF");
+        "_$s8CodaCore12AccountStoreC10toggleLike7trackIDySi_tYaFTu");
     gMusicLibraryMetadata = YZLookupSymbol(
         "_$s8CodaCore12MusicLibraryOMa");
-    // Exact symbols only (v1.6.6 crash guard): shape/any
-    // matching can bind a same-named clone/overload with a
-    // different signature; calling it crashes the host.
     gSongCommentsSym = YZLookupSymbol(
-        "_$s8CodaCore12MusicLibraryO12songComments2id4sort6offset"
-        "6before5limitAA16SongCommentsPageVSi_AA15SongCommentSortO"
-        "SiSdSitYaKFZ");
+        "_$s8CodaCore14ScriptPlatformC8comments3for4sort6offset"
+        "6before5limitAA16SongCommentsPageVAA08ProviderK0V_"
+        "AA0K11CommentSortOSiSdSitYaKFTu");
     gSongCommentsViaCatalog = NO;
     gCatalogShared = YZLookupSymbol(
         "_$s8CodaCore20PlatformCatalogStoreC6sharedACvpZ");
+    gCatalogMetadata = YZLookupSymbol(
+        "_$s8CodaCore20PlatformCatalogStoreCMa");
+    gCatalogSongSym = YZLookupSymbol(
+        "_$s8CodaCore20PlatformCatalogStoreC4songyAA12ProviderSongVSiKF");
     gAggregateRequestSym = YZLookupSymbol(
-        "_$s8CodaCore15AggregateSearchC7requestyAA10SearchPageV"
-        "AA13MusicProviderV_SSAA10SearchKindOSiSiYaKFZ");
+        "_$s8CodaCore14ScriptPlatformC6search_4kind5limit6offset"
+        "AA10SearchPageVSS_AA0I4KindOS2itYaKFTu");
     gAggregateSearchMetadata = YZLookupSymbol(
         "_$s8CodaCore15AggregateSearchCMa");
     gRemoveUpcoming = YZLookupSymbolShapeLogged(
         "_$s8CodaCore13PlayerServiceC", "removeUpcoming", "F",
         "removeUpcoming");
     gPlaylistTracksSym = YZLookupSymbol(
-        "_$s8CodaCore12MusicLibraryO14playlistTracks2op10playlistID"
-        "8trackIDsySS_SiSaySiGtYaKFZ");
+        "_$s8CodaCore14ScriptPlatformC20updatePlaylistTracks2id"
+        "8trackIDs6addingySi_SaySiGSbtYaKFTu");
     gCreatePlaylistSym = YZLookupSymbol(
-        "_$s8CodaCore12MusicLibraryO14createPlaylist4name9isPrivate"
-        "SiSgSS_SbtYaKFZ");
+        "_$s8CodaCore14ScriptPlatformC14createPlaylist4name"
+        "9isPrivateSiSS_SbtYaKFTu");
     gJumpUpcoming = YZLookupSymbol(
         "_$s8CodaCore13PlayerServiceC14jumpToUpcoming2at8matching"
         "ySi_SitF");
@@ -1215,7 +1234,8 @@ static void YZResolveNative(void) {
           @"toggleLike=%p songComments=%p viaCatalog=%d "
           @"playlistTracks=%p jumpUpcoming=%p removeUpcoming=%p "
           @"aggregateRequest=%p musicLibraryMeta=%p "
-          @"aggregateShared=%p pluginManager=%p trackMeta=%p",
+          @"aggregateShared=%p pluginManager=%p trackMeta=%p "
+          @"catalogSong=%p createPlaylist=%p",
           (void *)gAccountShared, (void *)gAccountMetadata,
           (void *)gToggleLikeSym, (void *)gSongCommentsSym,
           gSongCommentsViaCatalog,
@@ -1223,7 +1243,8 @@ static void YZResolveNative(void) {
           (void *)gRemoveUpcoming, (void *)gAggregateRequestSym,
           (void *)gMusicLibraryMetadata,
           (void *)gAggregateShared, (void *)gPluginManagerShared,
-          (void *)gTrackMetadata);
+          (void *)gTrackMetadata, (void *)gCatalogSongSym,
+          (void *)gCreatePlaylistSym);
 }
 static id YZAccountStore(void) {
     YZResolveNative();
@@ -1267,38 +1288,25 @@ static id YZPluginManager(void) {
         return nil;
     return store;
 }
+static id YZCatalogStore(void) {
+    YZResolveNative();
+    if (!gCatalogShared || !gCatalogMetadata) return nil;
+    id store = (__bridge id)(*(void **)gCatalogShared);
+    if (!store) return nil;
+    uintptr_t p = (uintptr_t)store;
+    if ((p & 0xF) != 0 || p < 0x100000000ULL) return nil;
+    typedef void *(*MetadataFn)(long);
+    void *expected = ((MetadataFn)gCatalogMetadata)(0);
+    if (!expected) return nil;
+    if (*(void **)p != expected && *(void **)(p + 8) != expected)
+        return nil;
+    return store;
+}
 static NSUInteger YZTrackMetadataPointer(void) {
     YZResolveNative();
     if (!gTrackMetadata) return 0;
     typedef void *(*MetadataFn)(long);
     return (NSUInteger)((MetadataFn)gTrackMetadata)(0);
-}
-
-/// MusicLibrary enum metatype, passed as the static-method closure
-/// context (x20). Raw-pointer bitcasts left x20 undefined.
-static NSUInteger YZMusicLibraryContext(void) {
-    YZResolveNative();
-    if (!gMusicLibraryMetadata) return 0;
-    typedef void *(*MetadataFn)(long);
-    void *meta = ((MetadataFn)gMusicLibraryMetadata)(0);
-    return (NSUInteger)meta;
-}
-
-static NSUInteger YZSongCommentsContext(void) {
-    YZResolveNative();
-    if (gSongCommentsViaCatalog && gCatalogShared) {
-        id store = (__bridge id)(*(void **)gCatalogShared);
-        uintptr_t p = (uintptr_t)store;
-        if (p && (p & 0xF) == 0 && p >= 0x100000000ULL)
-            return (NSUInteger)p;
-    }
-    return YZMusicLibraryContext();
-}
-static NSUInteger YZAggregateSearchContext(void) {
-    YZResolveNative();
-    if (!gAggregateSearchMetadata) return 0;
-    typedef void *(*MetadataFn)(long);
-    return (NSUInteger)((MetadataFn)gAggregateSearchMetadata)(0);
 }
 
 #pragma mark - Settings page
@@ -6259,7 +6267,7 @@ static NSString *YZNormalizeTitle(NSString *title) {
         return;
     }
     YZResolveNative();
-    if (!gAggregateRequestSym) {
+    if (!gAggregateRequestSym || !YZPluginManager()) {
         completion(0, @"当前音乐平台暂不支持此功能");
         return;
     }
@@ -6268,8 +6276,8 @@ static NSString *YZNormalizeTitle(NSString *title) {
     NSInteger panelTrack = self.panelTrackID;
     YZLog(@"target search provider=%@ keyword=%@", provider, keyword);
     [YZBridge searchTracksWithKeyword:keyword provider:provider
+        pluginManager:YZPluginManager()
         fnPointer:(NSUInteger)gAggregateRequestSym
-        context:YZAggregateSearchContext()
         trackMetadata:YZTrackMetadataPointer()
         completion:^(NSArray<NSDictionary *> *hits) {
         if (self.panelTrackID != panelTrack) return;
@@ -6873,9 +6881,14 @@ static NSString *YZNormalizeTitle(NSString *title) {
         return;
     }
     self.panelSaving = YES;
+    id account0 = YZAccountStore();
+    NSDictionary *info0 = account0
+        ? [YZBridge favoriteInfo:account0] : @{};
+    NSString *active0 = info0[@"provider"] ?: [self ownProvider];
     [YZBridge createPlaylistWithName:title
+        provider:active0
+        pluginManager:YZPluginManager()
         fnPointer:(NSUInteger)gCreatePlaylistSym
-        context:YZMusicLibraryContext()
         completion:^(NSInteger playlistID, NSString *error) {
         YZLog(@"createPlaylist id=%ld error=%@",
               (long)playlistID, error);
@@ -6899,7 +6912,7 @@ static NSString *YZNormalizeTitle(NSString *title) {
                 return;
             }
             [self saveTrack:targetID toPlaylist:playlistID
-                       name:title];
+                       name:title provider:active];
         }];
     }];
 }
@@ -6907,7 +6920,7 @@ static NSString *YZNormalizeTitle(NSString *title) {
 /// Native save: close only after the add succeeds; failure
 /// stays on the panel with the error visible.
 - (void)saveTrack:(NSInteger)trackID toPlaylist:(NSInteger)playlistID
-             name:(NSString *)name {
+             name:(NSString *)name provider:(NSString *)provider {
     if (!gPlaylistTracksSym) {
         self.panelSaving = NO;
         self.panelError = @"收藏不可用";
@@ -6917,10 +6930,11 @@ static NSString *YZNormalizeTitle(NSString *title) {
     NSInteger generation = ++self.panelSaveGeneration;
     YZLog(@"addToPlaylist start track=%ld playlist=%ld",
           (long)trackID, (long)playlistID);
-    [YZBridge addToPlaylistWithOp:@"add" trackID:trackID
+    [YZBridge addToPlaylistTrackID:trackID
         playlistID:playlistID
+        provider:provider
+        pluginManager:YZPluginManager()
         fnPointer:(NSUInteger)gPlaylistTracksSym
-        context:YZMusicLibraryContext()
         completion:^(BOOL ok, NSString *error) {
         YZLog(@"addToPlaylist ok=%d error=%@", ok, error);
         if (self.panelSaveGeneration != generation) return;
@@ -7107,7 +7121,8 @@ static NSString *YZNormalizeTitle(NSString *title) {
             if (self.panelMode == 1) [self buildPanelContent];
             return;
         }
-        [self saveTrack:trackID toPlaylist:playlistID name:name];
+        [self saveTrack:trackID toPlaylist:playlistID name:name
+               provider:provider];
     }];
 }
 
@@ -7199,7 +7214,7 @@ static NSString *YZNormalizeTitle(NSString *title) {
 - (void)prefetchCommentsIfNeeded {
     YZResolveNative();
     NSInteger trackID = [self currentTrackID];
-    if (trackID == 0 || !gSongCommentsSym ||
+    if (trackID == 0 || !gSongCommentsSym || !gCatalogSongSym ||
         trackID == self.commentsPrefetchTrackID ||
         trackID == self.commentsCacheTrackID) return;
     self.commentsPrefetchTrackID = trackID;
@@ -7207,9 +7222,12 @@ static NSString *YZNormalizeTitle(NSString *title) {
     YZLog(@"comments prefetch track=%ld provider=%@",
           (long)trackID, provider);
     [YZBridge loadCommentsWithTrackID:trackID
+        provider:provider
+        pluginManager:YZPluginManager()
+        catalog:YZCatalogStore()
+        songFnPointer:(NSUInteger)gCatalogSongSym
         latest:NO offset:0 before:0
         fnPointer:(NSUInteger)gSongCommentsSym
-        context:YZSongCommentsContext()
         completion:^(NSArray<NSDictionary *> *rows, NSString *error,
                      BOOL hasMore, NSInteger incoming, double lastTime) {
         YZLog(@"comments prefetch done track=%ld rows=%lu error=%@",
@@ -7268,8 +7286,8 @@ static NSString *YZNormalizeTitle(NSString *title) {
           (long)trackID, [self ownProvider], self.commentsProvider,
           self.commentsProviders,
           self.commentsLatest, (void *)gSongCommentsSym);
-    if (trackID == 0 || !gSongCommentsSym ||
-        !YZMusicLibraryContext()) {
+    if (trackID == 0 || !gSongCommentsSym || !gCatalogSongSym ||
+        !YZPluginManager() || !YZCatalogStore()) {
         [spinner stopAnimating];
         loading.text = @"当前音乐平台暂不支持此功能";
         return;
@@ -7351,11 +7369,14 @@ static NSString *YZNormalizeTitle(NSString *title) {
     CGFloat width = self.playerVC.view.bounds.size.width;
     __weak UIScrollView *weakScroll = scroll;
     [YZBridge loadCommentsWithTrackID:trackID
+        provider:provider
+        pluginManager:YZPluginManager()
+        catalog:YZCatalogStore()
+        songFnPointer:(NSUInteger)gCatalogSongSym
         latest:self.commentsLatest
         offset:self.commentsOffset
         before:self.commentsBefore
         fnPointer:(NSUInteger)gSongCommentsSym
-        context:YZSongCommentsContext()
         completion:^(NSArray<NSDictionary *> *rows, NSString *error,
                      BOOL hasMore, NSInteger incoming, double lastTime) {
         YZLog(@"comments loaded provider=%@ track=%ld rows=%lu "
