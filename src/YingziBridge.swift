@@ -334,6 +334,54 @@ private func aggregateInfo(_ aggregate: AnyObject?) -> AggregateInfo {
     return info
 }
 
+
+/// Native capability declaration per platform, read from the
+/// host's own registry objects: PluginManager.platforms ->
+/// ScriptPlatform.descriptorBox.current (PlatformDescriptor) ->
+/// endpoints keys (MusicServiceFeature). This is exactly what
+/// MusicProvider.supports(_:) reads (descriptor.endpoints[f]);
+/// guessing capabilities by platform name showed comment chips
+/// for platforms with no comments (user, v1.6.7).
+private func platformFeatures(_ pluginManager: AnyObject?)
+    -> [String: Set<String>] {
+    var out: [String: Set<String>] = [:]
+    guard let pluginManager,
+          let stored = childValue(pluginManager, "platforms"),
+          let dict = deepFind(stored, match: {
+              $0.displayStyle == .dictionary
+          }) else { return out }
+    for element in Mirror(reflecting: dict).children {
+        let pair = mirrorChildren(element.value)
+        guard let platform = pair["value"] else { continue }
+        // ScriptPlatform: descriptorBox.current is the descriptor;
+        // fall back to any child struct carrying endpoints.
+        var descriptor: Any? = nil
+        if let box = childValue(platform, "descriptorBox") {
+            descriptor = structWithChild(box, "endpoints")
+        }
+        if descriptor == nil {
+            descriptor = structWithChild(platform, "endpoints")
+        }
+        let fields = descriptor.map(mirrorChildren) ?? [:]
+        guard let providerValue = fields["provider"],
+              let raw = providerRaw(providerValue),
+              let endpoints = fields["endpoints"] else { continue }
+        var features: Set<String> = []
+        if let epDict = deepFind(endpoints, match: {
+            $0.displayStyle == .dictionary
+        }) {
+            for entry in Mirror(reflecting: epDict).children {
+                let kv = mirrorChildren(entry.value)
+                if let key = kv["key"] {
+                    features.insert(String(describing: key))
+                }
+            }
+        }
+        out[raw] = features
+    }
+    return out
+}
+
 private func accountProvider(_ account: AnyObject) -> String {
     guard let stored = childValue(account, "provider"),
           let raw = deepFind(stored, match: {
@@ -718,6 +766,7 @@ private func accountProvider(_ account: AnyObject) -> String {
     /// the user's platform order (native AddToPlaylistContent).
     @objc static func favoriteSections(_ account: AnyObject,
                                        aggregate: AnyObject?,
+                                       pluginManager: AnyObject?,
                                        ownProvider: String)
         -> [[String: Any]] {
         let active = accountProvider(account)
@@ -727,49 +776,88 @@ private func accountProvider(_ account: AnyObject) -> String {
             uid = mirrorChildren(profile)["userId"] as? Int
         }
         let info = aggregateInfo(aggregate)
-        var order = info.order.filter { !info.disabled.contains($0) }
-        if order.isEmpty { order = [active] }
-        // Own platform first, rest in user order (native).
+        let features = platformFeatures(pluginManager)
+        // Native AddToPlaylistContent.platforms: AggregateMode
+        // .providers (signed-in + enabled, user order) filtered
+        // to supportsFavoriteChanges || playlistTrackAddition,
+        // own platform first. Signed-in here = active uid, or a
+        // loaded AggregateMode library for that platform.
+        func signedIn(_ provider: String) -> Bool {
+            provider == active ? uid != nil
+                : !(info.libraries[provider]?.userID.isEmpty ?? true)
+        }
+        func canSave(_ provider: String) -> Bool {
+            guard let f = features[provider] else {
+                // No descriptor read: keep the section rather
+                // than hide a signed-in platform outright.
+                return true
+            }
+            return f.contains("favoriteChanges") ||
+                f.contains("playlistTrackAddition")
+        }
+        var order = info.order.filter {
+            !info.disabled.contains($0) && signedIn($0) && canSave($0)
+        }
+        if order.isEmpty, signedIn(active) { order = [active] }
         order = order.filter { $0 == ownProvider } +
             order.filter { $0 != ownProvider }
         var sections: [[String: Any]] = []
         for provider in order where !provider.isEmpty {
+            // Native gates: playlists only with
+            // playlistTrackAddition, liked row only with
+            // favoriteChanges.
+            let f = features[provider]
+            let showsLists = f?.contains("playlistTrackAddition") ?? true
+            let showsLiked = f?.contains("favoriteChanges") ?? true
+            var section: [String: Any]
             if provider == active {
                 guard uid != nil else { continue }
-                sections.append(favoriteSection(
+                section = favoriteSection(
                     provider: provider,
                     userID: uid.map(String.init),
-                    playlists: playlistFieldsList(
-                        childValue(account, "userPlaylists")),
+                    playlists: showsLists ? playlistFieldsList(
+                        childValue(account, "userPlaylists")) : [],
                     likedIDs: likedIDList(
-                        childValue(account, "likedTrackIDs"))))
+                        childValue(account, "likedTrackIDs")))
             } else if let library = info.libraries[provider] {
-                sections.append(favoriteSection(
+                section = favoriteSection(
                     provider: provider, userID: library.userID,
-                    playlists: library.playlists,
-                    likedIDs: library.likedIDs))
-            }
+                    playlists: showsLists ? library.playlists : [],
+                    likedIDs: library.likedIDs)
+            } else { continue }
+            if !showsLiked { section["liked"] = nil }
+            section["features"] = Array(f ?? []).sorted()
+            sections.append(section)
         }
         return sections
     }
 
-    /// Comment platform candidates in user order, own included
-    /// (native SongCommentSources.providers(for:) minus the
-    /// capability filter we cannot read; unsupported platforms
-    /// answer with an error and the panel moves on).
+    /// Native SongCommentSources.providers(for:) exactly:
+    /// searchProviders (= user order) filtered to the track's
+    /// own platform, plus enabled platforms whose descriptor
+    /// declares BOTH comments and searchSongs. A platform with
+    /// no comments capability never appears (user, v1.6.7:
+    /// native only shows a platform that has comments).
     @objc static func commentProviders(_ aggregate: AnyObject?,
+                                       pluginManager: AnyObject?,
                                        ownProvider: String)
         -> [[String: Any]] {
         let info = aggregateInfo(aggregate)
-        var order = info.order.filter {
-            $0 == ownProvider || !info.disabled.contains($0)
+        let features = platformFeatures(pluginManager)
+        var order = info.order.filter { provider in
+            if provider == ownProvider { return true }
+            guard !info.disabled.contains(provider),
+                  let f = features[provider] else { return false }
+            return f.contains("comments") &&
+                f.contains("searchSongs")
         }
         if !order.contains(ownProvider) {
             order.insert(ownProvider, at: 0)
         }
         if order.isEmpty { order = [ownProvider] }
         return order.map {
-            ["provider": $0, "name": providerName($0)]
+            ["provider": $0, "name": providerName($0),
+             "features": Array(features[$0] ?? []).sorted()]
         }
     }
 
@@ -780,25 +868,6 @@ private func accountProvider(_ account: AnyObject) -> String {
         let info = aggregateInfo(aggregate)
         return info.libraries.values.contains {
             $0.likedIDs.contains(trackID)
-        }
-    }
-
-    /// Native AccountStore.refreshLibrary(force:) -- refreshes
-    /// the active library AND AggregateMode's other platforms,
-    /// which is what fills every favorite section.
-    @objc static func refreshLibrary(_ account: AnyObject,
-                                     fnPointer: UInt,
-                                     completion: @escaping () -> Void) {
-        guard fnPointer != 0 else { completion(); return }
-        typealias RefreshFn = (Bool) async -> Void
-        let thick = YZThickClosure(
-            fn: fnPointer,
-            context: Unmanaged.passUnretained(account).toOpaque())
-        let fn = unsafeBitCast(thick, to: RefreshFn.self)
-        Task { @MainActor in
-            _ = account
-            await fn(true)
-            completion()
         }
     }
 
