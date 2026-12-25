@@ -27,7 +27,10 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.1";
+static NSString *const kVersion = @"YingziPlayer v1.8.2";
+// v1.8.2: queue button selected state (native iPadPanelButton:
+// icon white 1.0 vs 0.65, white 0.16 rounded-10 backdrop
+// inset 3pt in the 44pt frame, 0.2s easeInOut).
 // v1.8.1: v1.6.5 baseline (fixed frame, queue panel native
 // look + 0.24s fade), favorite + comments buttons and their
 // panels/bridge/native-symbol paths removed; queue only,
@@ -4705,6 +4708,19 @@ static void YZResolveNative(void) {
         forState:UIControlStateNormal];
     queueButton.tintColor = [[UIColor whiteColor]
         colorWithAlphaComponent:0.65];
+    // Selected backdrop (native iPadPanelButton): white 0.16,
+    // corner radius 10 continuous, inset 3pt inside the 44pt
+    // button frame; alpha 0 while unselected.
+    UIView *queueSelBg = [[UIView alloc]
+        initWithFrame:CGRectMake(3, 3, 38, 38)];
+    queueSelBg.tag = 8063;
+    queueSelBg.userInteractionEnabled = NO;
+    queueSelBg.backgroundColor = [[UIColor whiteColor]
+        colorWithAlphaComponent:0.16];
+    queueSelBg.layer.cornerRadius = 10;
+    queueSelBg.layer.cornerCurve = kCACornerCurveContinuous;
+    queueSelBg.alpha = 0;
+    [queueButton insertSubview:queueSelBg atIndex:0];
     [queueButton addTarget:self action:@selector(handleQueueTap)
         forControlEvents:UIControlEventTouchUpInside];
     [root addSubview:queueButton];
@@ -5881,10 +5897,30 @@ static void YZResolveNative(void) {
 
 - (void)handleQueueTap { [self togglePanel:3]; }
 
+// Native selected state for the queue button, synced with the
+// panel: icon full white + 0.16 backdrop while open, 0.65 and
+// no backdrop while closed, 0.2s easeInOut like the host.
+- (void)updateQueueButtonSelected:(BOOL)selected {
+    UIButton *button =
+        (UIButton *)[self.playerVC.view viewWithTag:8062];
+    if (!button) return;
+    UIView *bg = [button viewWithTag:8063];
+    [UIView animateWithDuration:0.2
+                          delay:0
+                        options:UIViewAnimationOptionCurveEaseInOut |
+                                UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        button.tintColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:selected ? 1.0 : 0.65];
+        bg.alpha = selected ? 1 : 0;
+    } completion:nil];
+}
+
 - (void)togglePanel:(NSInteger)mode {
     YZResolveNative();
     NSInteger target = (mode != 0 && self.panelMode == mode) ? 0 : mode;
     self.panelMode = target;
+    [self updateQueueButtonSelected:target == 3];
     if (target) self.fullLyrics = NO;
     UIView *panel = [self ensurePanel];
     YZLog(@"panel toggle mode=%ld track=%ld", (long)target,
