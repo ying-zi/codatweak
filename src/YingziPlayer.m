@@ -27,7 +27,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.23";
+static NSString *const kVersion = @"YingziPlayer v1.8.24";
 // v1.8.23: optimal menu-open return, from the two device
 // recordings. No menu: native-landscape shake-back
 // crossfade/rotation is normal. Menu open: return landed
@@ -1194,6 +1194,7 @@ static void YZResolveNative(void) {
 - (void)sweepContextMenuResidue;
 - (BOOL)dismissOpenSystemMenus;
 - (BOOL)containerHoldsHostUI:(UIView *)top;
+- (void)orientManualLandscapeMenu;
 @property (nonatomic, weak) UITabBarController *tabs;
 @property (nonatomic, strong) UIView *bar;
 @property (nonatomic, assign) CGFloat barDiameter;
@@ -1367,6 +1368,7 @@ static void YZResolveNative(void) {
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
 @property (nonatomic, assign) NSTimeInterval backdropRemoveAt;
 @property (nonatomic, assign) NSTimeInterval menuSweepAfter;
+@property (nonatomic, assign) void *orientedMenuPtr;
 // Portrait hold left by a native-landscape return: host's own
 // forced mask is still landscape, so supported orientations
 // must stay pinned portrait through manual round trips.
@@ -1888,8 +1890,8 @@ static void YZResolveNative(void) {
             self.transitionCover.superview == window)
             [window bringSubviewToFront:self.transitionCover];
     }
-    // v1.8.21: system menu direction/position untouched
-    // (see top note); it is only closed on shake-back.
+    if (self.manualLandscape && !self.manualExiting)
+        [self orientManualLandscapeMenu];
     if (self.returnDrawerLanded && [self isPlayerOpen] &&
         self.portraitRestoreUntil == 0 &&
         self.transitionCoverRemoveAt > now + 0.3) {
@@ -2382,6 +2384,59 @@ static void YZResolveNative(void) {
         [stack addObjectsFromArray:view.subviews];
     }
     return best ?: fallback;
+}
+
+/// v1.8.24: manual-landscape three-dot menu direction.
+/// Host code: SwiftUI Menu (NowPlayingView) is presented by
+/// UIKit's context-menu machinery in WINDOW coordinates.
+/// Manual landscape only rotates the native page view, so
+/// UIKit lays the menu out portrait. Rotating the platter
+/// was proven on device (v1.8.4: direction correct); every
+/// later failure was positioning code that never reached
+/// the platter (wrong window / host skipped / wrapper).
+/// findMenuPlatterInWindow is proven by the v1.8.23 log
+/// (menu dismissed ... window=UIWindow). So: find it the
+/// same way, rotate by manualAngle, cap height to the
+/// landscape height (portrait width), centre on the host
+/// window, re-assert every frame. Container/dimming are
+/// never touched, so tap-outside and item taps keep
+/// UIKit's own handling; shake-back closes via dismissMenu.
+- (void)orientManualLandscapeMenu {
+    UIWindow *host = [self hostWindow];
+    if (!host) return;
+    UIView *platter = nil;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        NSString *wc = NSStringFromClass([w class]);
+        if ([wc containsString:@"Keyboard"] ||
+            [wc containsString:@"TextEffects"]) continue;
+        platter = [self findMenuPlatterInWindow:w];
+        if (platter) break;
+    }
+    if (!platter || !platter.superview) {
+        self.orientedMenuPtr = NULL;
+        return;
+    }
+    CGFloat cap = host.bounds.size.width - 24.0;
+    if (platter.bounds.size.height > cap && cap > 80) {
+        CGRect b = platter.bounds;
+        b.size.height = cap;
+        platter.bounds = b;
+    }
+    platter.transform =
+        CGAffineTransformMakeRotation(self.manualAngle);
+    CGPoint centre = CGPointMake(
+        CGRectGetMidX(host.bounds), CGRectGetMidY(host.bounds));
+    platter.center = [platter.superview convertPoint:centre
+                                            fromView:host];
+    if (self.orientedMenuPtr != (__bridge void *)platter) {
+        self.orientedMenuPtr = (__bridge void *)platter;
+        YZLog(@"menu oriented class=%@ centre=%.0f,%.0f "
+              @"bounds=%.0fx%.0f angle=%.2f",
+              NSStringFromClass([platter class]),
+              platter.center.x, platter.center.y,
+              platter.bounds.size.width,
+              platter.bounds.size.height, self.manualAngle);
+    }
 }
 
 /// v1.8.22: does this top-level container also hold host
