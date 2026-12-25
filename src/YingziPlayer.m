@@ -27,166 +27,35 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.14";
-static const char kYZMenuContainerOrigKey;
-static NSHashTable *yzMenuContainers = nil;
-// v1.8.14: menu position IDENTICAL again on device
-// (2026-12-25 15:10, same two shots). Evidence chain:
-// rotation (transform) has stuck since v1.8.4, so the
-// platter IS found and reached; centre/bounds writes
-// never survive -- UIKit menu layout re-sets the
-// platter frame from its anchor after our tick, before
-// render, every frame. Fighting the platter itself is
-// the dead end (v1.8.5-v1.8.13). New approach: never
-// position the platter; translate its top-level
-// container (direct subview of the window) by the
-// footprint-centre delta to screen centre. UIKit
-// manages the platter inside the container, not the
-// container's own transform, so the shift survives
-// layout. No container rotation/bounds/setNeedsLayout
-// (v1.8.3/v1.8.9 tap deaths), dimming layer just rides
-// along. Ancestor chain logged once per container so
-// the device log proves what was actually moved.
-// v1.8.13: earpiece-left vs earpiece-right device shots
-// (2026-12-25 15:03/15:04) show the menu mirrored off
-// opposite edges, height uncapped -- v1.8.12 centred on
-// the MENU window's bounds, but that window's geometry
-// is not the visible screen (its width gave no height
-// cap and its centre is not the screen centre, and the
-// offset flips with shake direction). Fix: measure and
-// target in screen (window-base) coordinates only --
-// footprint via convertRect:toView:nil, target = host
-// window centre converted to screen coords, height cap
-// from the host window's short side. The visible area
-// is the only basis, whichever way the earpiece faces.
-// After the translation iteration, verify the footprint
-// centre on screen; if still off, nudge view.center by
-// the superview-converted delta as a second channel.
-// v1.8.12: menu platter dead-centre of the visible screen
-// (user 2026-12-25: cover shift fixed, menu still at the
-// left edge showing only the first row; stop deriving the
-// position from left/right -- the device stays portrait-
-// locked and shake direction flips which side is which,
-// so there is no fixed left/right basis. Always centre
-// on the visible area). Target is now exactly the window
-// bounds centre, no anchor-relative clamp. Also the real
-// suspect for v1.8.5-v1.8.11 never moving the card:
-// rotateMenuPlatters skipped TextEffects windows, where
-// UIKit context menus actually live (v1.8.9 removed the
-// skip, the v1.8.10 card-only redo reintroduced it), so
-// positioning likely never reached the visible platter
-// at all -- identical screenshot every version. Skip
-// removed (keyboard window still skipped); log now
-// carries the window class so device log proves which
-// window the platter was found in. Height cap re-applies
-// if UIKit restores a taller bounds.
-// v1.8.11: cover flicker/downshift returning to portrait
-// from native landscape opened on another page (device
-// video 2026-12-25 14:41: album page -> shake landscape ->
-// tap bar -> native landscape player -> shake back; first
-// portrait frame cover sits high, next frame whole cover
-// shifts down as the status bar returns). Cause:
-// refreshPlayer reads root.safeAreaInsets.top live; on the
-// first portrait frame it is still the landscape value
-// (~0), then settles to the portrait value and the cover
-// (frame y = safeTop) jumps down. Fix: cache the stable
-// portrait safeTop (>=40 seen in portrait bounds) and use
-// the cache whenever the live value is implausibly small
-// for portrait; layout otherwise unchanged. Includes the
-// v1.8.10 menu fix (build had not started).
-// v1.8.10: v1.8.9 container rotation killed the three-dot
-// tap on device (native landscape from other pages fine).
-// Two faults: (1) rotateMenuPlatters called
-// [container setNeedsLayout] unconditionally while also
-// running from the platter's layoutSubviews hook -- a
-// perpetual layout loop; (2) rotating the container
-// re-rotates UIKit's portrait-anchored menu placement, so
-// the card opens off-screen and its dimming layer eats
-// the tap (looks like no response). Back to turning only
-// the platter card itself (tap worked v1.8.4-v1.8.8), no
-// container/dimming layer touched, no setNeedsLayout.
-// Position is sign-agnostic now: v1.8.5-v1.8.8 pinned the
-// card to a guessed landscape-top side and it sat at the
-// same left-edge strip every version. Instead clamp the
-// card's measured window footprint centre into the window
-// (12pt margins) -- minimal move from UIKit's anchor,
-// fully visible whichever way the rotation faces. Height
-// capped once to the landscape height; move encoded in
-// transform translation, measured empirically (probe
-// tx/ty), applied after UIKit layout via the hook.
-// v1.8.9: menu position STILL wrong on device after
-// v1.8.5-v1.8.8 centre/translation/layout-hook positioning
-// of the platter card itself (identical left-edge strip
-// every version: only the first row visible). Fighting
-// UIKit menu layout over the card's centre/transform in
-// portrait container geometry does not stick. Change of
-// approach: rotate the menu's whole top-level container
-// exactly like the native page (bounds swapped to
-// landscape, centred, same rotation) and let UIKit lay
-// the menu out itself inside landscape geometry -- it
-// clamps the card fully visible and caps/scrolls its
-// height there, same as native landscape. Only the
-// container that directly holds the platter turns, and
-// only if it does not also contain the native page /
-// bar / player (v1.8.3 rotated every container above the
-// page and the tap died). Platter search no longer skips
-// TextEffects windows. Favorite-panel scroll exit stays
-// fixed by v1.8.8 modalInPresentation (user confirmed).
-static const char kYZPlatterOrigHeightKey;
-// v1.8.8: menu position STILL identical on device (left
-// edge, first row only) after v1.8.7 transform-translation
-// feedback, and scrolling the native favorite panel inside
-// manual landscape exits the player page diagonally to the
-// recommendation tab (device video 2026-12-25 14:24: panel
-// open on the right, scroll, whole page shrinks/slides out,
-// lands on recommendation). Two changes: (1) menu delta is
-// no longer converted through the superview on assumption --
-// the translation->window movement is measured empirically
-// (probe tx, probe ty, solve the 2x2) and iterated in the
-// same call, and positioning also runs from the platter
-// class's own layoutSubviews (swizzled once) so it lands
-// AFTER UIKit menu layout, not before it in displayTick.
-// (2) Favorite-panel scroll exit: the native cover's
-// interactive (zoom/sheet) dismiss recognizer sees the
-// panel scroll drag in portrait window coordinates and
-// starts an interactive dismissal; our watchdog then saw
-// isBeingDismissed and aborted manual landscape, making a
-// transient/cancellable dismissal permanent. Manual
-// landscape now sets modalInPresentation on the native
-// page (no interactive dismiss while we own rotation;
-// shake-back and the handle still close it) and the
-// watchdog no longer aborts on isBeingDismissed alone
-// while the host still reports the player shown.
-// v1.8.7: menu position by transform-translation feedback,
-// not centre pinning. v1.8.5/v1.8.6 set view.center every
-// frame and the card still sat at the left edge showing
-// only the first row (device screenshots, identical both
-// versions): UIKit's own menu layout runs after our tick
-// (the bounds-height cap triggers it) and puts the centre
-// back below the button, so centre writes never stick.
-// The rotation in view.transform does stick (direction
-// was right since v1.8.4), so encode the position offset
-// in the transform translation instead: each frame measure
-// the card's actual footprint in window coordinates
-// (bounds corners converted up the hierarchy, so ancestor
-// transforms are accounted for), compute the delta to the
-// desired footprint centre, and add it to the translation.
-// If UIKit resets the centre, the translation still lands
-// the card on target; if it resets the transform, the next
-// frame re-adds the delta. No sign guessing: landscape-up
-// is read from the native page's own transform.
-// v1.8.6: menu grows UP from the three-dot button (device
-// screenshot): the button sits at the landscape bottom, so
-// v1.8.5's centre clamp still laid the menu out downward
-// from it and off-screen. Now every frame the platter's
-// landscape-top edge is pinned to the top margin and its
-// height is capped to leave the button row clear at the
-// landscape bottom -- the menu opens upward from the button,
-// fully visible, scrolling inside.
-// v1.8.5: manual-landscape menu platter position: cap its
-// height to the landscape height and clamp its centre into
-// the window every frame (v1.8.4 rotated in place once, so
-// the taller-than-portrait-width menu ran off-screen).
+static NSString *const kVersion = @"YingziPlayer v1.8.15";
+static const char kYZMenuOrigHeightKey;
+static NSHashTable *yzTouchedMenus = nil;
+// v1.8.15: menu handling rolled back to the v1.8.2 initial
+// state (no menu code at all) and rewritten as ONE clean
+// mechanism; v1.8.3-v1.8.14 layered container rotation,
+// centre pinning, upward pinning, layout hooks and
+// container translation on top of each other and the card
+// never moved on device. Kept from that stretch only the
+// two confirmed fixes: favorite-panel scroll exit
+// (v1.8.8 modalInPresentation + watchdog) and cover
+// downshift on return to portrait (v1.8.11 safeTop cache).
+// Menu, from scratch, visible-area basis only: the device
+// stays portrait-locked in manual landscape and shake
+// direction flips left/right, so no anchor/edge derivation.
+// Per display frame, for each system menu platter: rotate
+// it with the native page, cap its height to the landscape
+// height (host short side - 24; if UIKit layout restores a
+// taller bounds, scale the transform down just enough --
+// transform writes are the one thing proven to stick since
+// v1.8.4), and translate it so its measured centre, in
+// SCREEN coordinate space, sits at the screen centre.
+// Earlier versions measured/targeted in window coordinates
+// (convertRect:toView:nil is the menu window's own space,
+// not the screen), so the computed delta could read ~0
+// while the card sat off-screen -- identical screenshots
+// every version. Containers/dimming layers never touched,
+// so no turned layer can swallow the three-dot tap; native
+// (true) landscape menus are never touched either.
 // v1.8.2: queue button selected state (native iPadPanelButton:
 // icon white 1.0 vs 0.65, white 0.16 rounded-10 backdrop
 // inset 3pt in the 44pt frame, 0.2s easeInOut).
@@ -561,7 +430,6 @@ static UIImageView *YZSkeletonNote(NSInteger tag) {
 /// cover text off-screen (device feedback). Bottom edge fades
 /// with a gradient mask into the bottom-strip-tinted blurred
 /// background / lyrics below, so it still reads as one picture.
-
 /// Stable portrait top safe-area inset. Returning from
 /// native landscape, the live inset is still the landscape
 /// value on the first portrait frame and the cover (y =
@@ -1307,9 +1175,8 @@ static void YZResolveNative(void) {
 #pragma mark - Lyric capture
 
 @interface YZPlugin : NSObject <UIGestureRecognizerDelegate>
-+ (instancetype)shared;
-- (void)rotateMenuPlatters;
-- (void)restoreMenuPlatters;
+- (void)centreManualLandscapeMenus;
+- (void)restoreManualLandscapeMenus;
 @property (nonatomic, weak) UITabBarController *tabs;
 @property (nonatomic, strong) UIView *bar;
 @property (nonatomic, assign) CGFloat barDiameter;
@@ -1527,43 +1394,6 @@ static void YZResolveNative(void) {
 - (void)updateCapsuleRing;
 - (void)layoutCapsuleInfo;
 @end
-
-
-@interface UIView (YZPlatterLayout)
-- (void)yz_platterLayoutSubviews;
-@end
-@implementation UIView (YZPlatterLayout)
-- (void)yz_platterLayoutSubviews {
-    [self yz_platterLayoutSubviews]; // original, post-exchange
-    // Position AFTER UIKit menu layout, not before it.
-    [[YZPlugin shared] rotateMenuPlatters];
-}
-@end
-static void YZInstallPlatterLayoutHook(Class cls) {
-    static NSMutableSet *hooked = nil;
-    if (!hooked) hooked = [NSMutableSet set];
-    NSString *name = NSStringFromClass(cls);
-    if ([hooked containsObject:name]) return;
-    [hooked addObject:name];
-    SEL orig = @selector(layoutSubviews);
-    SEL mine = @selector(yz_platterLayoutSubviews);
-    Method origMethod = class_getInstanceMethod(cls, orig);
-    Method mineMethod = class_getInstanceMethod(
-        [UIView class], mine);
-    if (!origMethod || !mineMethod) return;
-    // Add both to the subclass first so exchanging does not
-    // touch UIView itself or sibling classes.
-    class_addMethod(cls, orig,
-        method_getImplementation(origMethod),
-        method_getTypeEncoding(origMethod));
-    class_addMethod(cls, mine,
-        method_getImplementation(mineMethod),
-        method_getTypeEncoding(mineMethod));
-    method_exchangeImplementations(
-        class_getInstanceMethod(cls, orig),
-        class_getInstanceMethod(cls, mine));
-    YZLog(@"manual landscape: platter layout hook %@", name);
-}
 
 @implementation YZPlugin
 // (UIScrollViewDelegate methods below; conformance is informal.)
@@ -1972,8 +1802,6 @@ static void YZInstallPlatterLayoutHook(Class cls) {
         [self tick];
     }
     if (window) [self layoutTransitionCoverInWindow:window];
-    if (self.manualLandscape && !self.manualEntering && !self.manualExiting) [self rotateMenuPlatters];
-    else if (!self.manualLandscape && yzMenuContainers.count) [self restoreMenuPlatters];
     // Player slide-in: keep the bar above the presentation
     // container for the whole animation (see v1.6.0 note).
     if (window && self.bar && self.bar.superview == window &&
@@ -1992,6 +1820,11 @@ static void YZInstallPlatterLayoutHook(Class cls) {
         }
     }
     [self correctTransitionCoverRotation];
+    if (self.manualLandscape && !self.manualEntering &&
+        !self.manualExiting)
+        [self centreManualLandscapeMenus];
+    else if (!self.manualLandscape && yzTouchedMenus.count)
+        [self restoreManualLandscapeMenus];
     if (self.returnDrawerLanded && [self isPlayerOpen] &&
         self.portraitRestoreUntil == 0 &&
         self.transitionCoverRemoveAt > now + 0.3) {
@@ -2426,33 +2259,25 @@ static void YZInstallPlatterLayoutHook(Class cls) {
 /// reopenPlayer=YES lands back on the custom player;
 /// NO lands on the underlying tab (native page was closed
 /// from inside manual landscape by its own handle).
-/// v1.8.4 narrow redo from v1.8.2 base: v1.8.3 rotated
-/// every full-screen/menu container above the native page
-/// and the three-dot tap then did nothing on device. Here
-/// only the menu platter card itself turns; containers/
-/// dimming/presentation layers are never touched, so no
-/// turned layer can swallow the tap.
-/// v1.8.6 upward-from-button fix (device screenshot): the
-/// three-dot button is at the landscape bottom, so the menu
-/// must open upward from it. v1.8.5 only clamped the centre
-/// into the window, which still laid the card out downward
-/// from the button and off the landscape-bottom edge. Now
-/// every frame, unconditionally: cap the height to the
-/// landscape height minus the top margin and the button row
-/// at the bottom, and pin the centre along the portrait
-/// short axis so the card's landscape-top edge sits at the
-/// top margin and its bottom edge clears the button row.
-/// Which portrait side is landscape-top depends on the
-/// rotation sign: angle +90deg maps landscape-up to portrait
-/// +x, -90deg to portrait -x. The centre along the window's
-/// long axis (landscape horizontal) stays where UIKit put
-/// it, clamped fully visible, next to the button's column.
-- (void)rotateMenuPlatters {
-    static BOOL positioning = NO;
-    if (positioning) return;
-    if (!self.manualLandscape || self.manualEntering ||
-        self.manualExiting) return;
-    positioning = YES;
+
+/// Manual-landscape system menu (three-dot "more"): rotate
+/// the platter with the native page and centre it on the
+/// visible screen. See v1.8.15 note at the top.
+- (void)centreManualLandscapeMenus {
+    UIWindow *host = [self hostWindow];
+    if (!host) return;
+    // True native landscape: UIKit already lays the menu out
+    // correctly; never touch it (shake-back chaos guard).
+    if (host.bounds.size.width > host.bounds.size.height)
+        return;
+    CGFloat cap = MIN(host.bounds.size.width,
+                      host.bounds.size.height) - 24;
+    id<UICoordinateSpace> screenSpace =
+        host.screen.coordinateSpace;
+    CGPoint want = [host convertPoint:
+        CGPointMake(CGRectGetMidX(host.bounds),
+                    CGRectGetMidY(host.bounds))
+        toCoordinateSpace:screenSpace];
     UIView *excluded = self.manualNativeVC.view;
     for (UIScene *scene in
          UIApplication.sharedApplication.connectedScenes) {
@@ -2461,12 +2286,8 @@ static void YZInstallPlatterLayoutHook(Class cls) {
         for (UIWindow *window in
              ((UIWindowScene *)scene).windows) {
             if (window.hidden) continue;
-            NSString *wname =
-                NSStringFromClass([window class]);
-            // Context menus live in the TextEffects
-            // window; skipping it (v1.8.5-v1.8.11) meant
-            // positioning never reached the card.
-            if ([wname containsString:@"Keyboard"])
+            if ([NSStringFromClass([window class])
+                    containsString:@"Keyboard"])
                 continue;
             NSMutableArray<UIView *> *stack =
                 [NSMutableArray arrayWithArray:window.subviews];
@@ -2486,211 +2307,105 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                     [cls containsString:@"_UIMenuView"];
                 if (!isPlatter ||
                     view.bounds.size.width <= 80 ||
-                    view.bounds.size.height <= 80) {
+                    view.bounds.size.height <= 80 ||
+                    !view.superview) {
                     [stack addObjectsFromArray:view.subviews];
                     continue;
                 }
-                YZInstallPlatterLayoutHook([view class]);
-                // Visible-area basis only (v1.8.13): the
-                // menu window's own bounds are NOT the
-                // screen -- centring/capping on them put
-                // the card off opposite edges depending
-                // on earpiece direction. Host window is
-                // portrait-locked; its short side is the
-                // landscape height, its centre (in screen
-                // coords) is the target.
-                UIWindow *host = [self hostWindow] ?: window;
-                CGSize win = host.bounds.size;
-                CGFloat shortSide = MIN(win.width, win.height);
-                CGFloat maxH = shortSide - 24;
-                if (view.bounds.size.height > maxH + 0.5) {
+                if (!yzTouchedMenus)
+                    yzTouchedMenus =
+                        [NSHashTable weakObjectsHashTable];
+                BOOL firstTouch =
+                    ![yzTouchedMenus containsObject:view];
+                [yzTouchedMenus addObject:view];
+                // Height cap: bounds first (native look,
+                // internal scroll); scale below covers the
+                // case UIKit layout restores the tall bounds.
+                if (view.bounds.size.height > cap + 0.5) {
                     if (!objc_getAssociatedObject(
-                            view,
-                            &kYZPlatterOrigHeightKey))
+                            view, &kYZMenuOrigHeightKey))
                         objc_setAssociatedObject(
-                            view,
-                            &kYZPlatterOrigHeightKey,
+                            view, &kYZMenuOrigHeightKey,
                             @(view.bounds.size.height),
                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     CGRect b = view.bounds;
-                    b.size.height = maxH;
+                    b.size.height = cap;
                     view.bounds = b;
                 }
-                // Rotation only; keep any translation we
-                // already encoded so the card does not
-                // jump back to UIKit's anchor each frame.
-                CGAffineTransform cur = view.transform;
-                CGAffineTransform base =
+                CGFloat scale = view.bounds.size.height > cap
+                    ? cap / view.bounds.size.height : 1;
+                // Rotate + scale, preserving translation so
+                // the centring below is error-feedback, not
+                // a fresh guess each frame.
+                CGAffineTransform t =
                     CGAffineTransformMakeRotation(
                         self.manualAngle);
-                base.tx = cur.tx;
-                base.ty = cur.ty;
-                if (!CGAffineTransformEqualToTransform(
-                        cur, base))
-                    view.transform = base;
-                // Footprint and target in screen (window-
-                // base) coordinates.
-                CGRect foot = [view convertRect:view.bounds
-                                         toView:nil];
-                CGPoint centre = CGPointMake(
-                    CGRectGetMidX(foot), CGRectGetMidY(foot));
-                CGPoint want = [host convertPoint:
-                    CGPointMake(CGRectGetMidX(host.bounds),
-                                CGRectGetMidY(host.bounds))
-                    toView:nil];
-                // Top-level container holding the platter:
-                // direct subview of the window. Translate
-                // IT, never the platter (see v1.8.14 note).
-                UIView *container = view;
-                while (container.superview &&
-                       container.superview != window)
-                    container = container.superview;
-                if (container.superview != window)
-                    container = nil;
-                // Never shift a container that also holds
-                // the host UI (native page / bar / player):
-                // that would move the whole interface.
-                if (container &&
-                    ((excluded &&
-                      [excluded isDescendantOfView:container]) ||
-                     (self.bar &&
-                      [self.bar isDescendantOfView:container]) ||
-                     (self.playerVC.view &&
-                      [self.playerVC.view
-                          isDescendantOfView:container])))
-                    container = nil;
-                CGRect fEnd = foot;
-                if (container &&
-                    (fabs(want.x - centre.x) > 0.5 ||
-                     fabs(want.y - centre.y) > 0.5)) {
-                    if (!objc_getAssociatedObject(
-                            container,
-                            &kYZMenuContainerOrigKey)) {
-                        objc_setAssociatedObject(
-                            container,
-                            &kYZMenuContainerOrigKey,
-                            @[NSStringFromCGRect(
-                                  container.bounds),
-                              NSStringFromCGPoint(
-                                  container.center),
-                              NSStringFromCGAffineTransform(
-                                  container.transform)],
-                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                        if (!yzMenuContainers)
-                            yzMenuContainers =
-                                [NSHashTable
-                                    weakObjectsHashTable];
-                        [yzMenuContainers addObject:container];
-                        NSMutableString *chain =
-                            [NSMutableString string];
-                        for (UIView *v = view; v;
-                             v = v.superview) {
-                            [chain appendFormat:
-                                @"%@(%.0fx%.0f) < ",
-                                NSStringFromClass([v class]),
-                                v.bounds.size.width,
-                                v.bounds.size.height];
-                            if (v == window) break;
-                        }
-                        YZLog(@"manual landscape: menu "
-                              @"container translate %@",
-                              chain);
-                    }
-                    CGAffineTransform ct = container.transform;
-                    if (fabs(ct.b) < 0.01 &&
-                        fabs(ct.c) < 0.01 &&
-                        fabs(ct.a - 1) < 0.01 &&
-                        fabs(ct.d - 1) < 0.01) {
-                        // Container superview is the window;
-                        // tx/ty are window coordinates.
-                        ct.tx += want.x - centre.x;
-                        ct.ty += want.y - centre.y;
-                        container.transform = ct;
-                    }
-                    fEnd = [view convertRect:view.bounds
-                                      toView:nil];
+                t.a *= scale; t.b *= scale;
+                t.c *= scale; t.d *= scale;
+                t.tx = view.transform.tx;
+                t.ty = view.transform.ty;
+                view.transform = t;
+                // Centre error in SCREEN coordinates.
+                CGPoint centre = [view convertPoint:
+                    CGPointMake(CGRectGetMidX(view.bounds),
+                                CGRectGetMidY(view.bounds))
+                    toCoordinateSpace:screenSpace];
+                CGFloat dx = want.x - centre.x;
+                CGFloat dy = want.y - centre.y;
+                if (fabs(dx) > 0.5 || fabs(dy) > 0.5) {
+                    // Map the screen-space delta into the
+                    // superview space transform tx/ty live in.
+                    UIView *sup = view.superview;
+                    CGPoint p0 = [sup convertPoint:CGPointZero
+                        fromCoordinateSpace:screenSpace];
+                    CGPoint p1 = [sup convertPoint:
+                        CGPointMake(dx, dy)
+                        fromCoordinateSpace:screenSpace];
+                    t.tx += p1.x - p0.x;
+                    t.ty += p1.y - p0.y;
+                    view.transform = t;
                 }
-                static NSTimeInterval lastCentreLog = 0;
-                NSTimeInterval nowLog =
-                    [NSDate timeIntervalSinceReferenceDate];
-                if (nowLog - lastCentreLog > 1.0) {
-                    lastCentreLog = nowLog;
-                    YZLog(@"manual landscape: menu platter "
-                          @"centred-container class=%@ "
-                          @"window=%@ container=%@ "
-                          @"foot=%.0f,%.0f %.0fx%.0f "
+                if (firstTouch) {
+                    CGPoint end = [view convertPoint:
+                        CGPointMake(
+                            CGRectGetMidX(view.bounds),
+                            CGRectGetMidY(view.bounds))
+                        toCoordinateSpace:screenSpace];
+                    YZLog(@"manual landscape: menu centred "
+                          @"class=%@ window=%@ bounds=%.0fx%.0f "
+                          @"scale=%.2f centre=%.0f,%.0f "
                           @"want=%.0f,%.0f",
-                          cls, wname,
-                          container ? NSStringFromClass(
-                              [container class]) : @"none",
-                          fEnd.origin.x, fEnd.origin.y,
-                          fEnd.size.width, fEnd.size.height,
-                          want.x, want.y);
+                          cls,
+                          NSStringFromClass([window class]),
+                          view.bounds.size.width,
+                          view.bounds.size.height, scale,
+                          end.x, end.y, want.x, want.y);
                 }
             }
         }
     }
-    positioning = NO;
 }
 
-- (void)restoreMenuPlatters {
-    // Restore any menu container we turned, even if its
-    // platter is already gone (pooled container reuse in
-    // portrait must not stay rotated).
-    for (UIView *container in [yzMenuContainers allObjects]) {
-        NSArray *orig = objc_getAssociatedObject(
-            container, &kYZMenuContainerOrigKey);
-        if (orig.count == 3) {
-            container.transform =
-                CGAffineTransformFromString(orig[2]);
-            container.bounds = CGRectFromString(orig[0]);
-            container.center = CGPointFromString(orig[1]);
+- (void)restoreManualLandscapeMenus {
+    for (UIView *view in [yzTouchedMenus allObjects]) {
+        view.transform = CGAffineTransformIdentity;
+        NSNumber *origH = objc_getAssociatedObject(
+            view, &kYZMenuOrigHeightKey);
+        if (origH) {
+            CGRect b = view.bounds;
+            b.size.height = origH.doubleValue;
+            view.bounds = b;
             objc_setAssociatedObject(
-                container, &kYZMenuContainerOrigKey, nil,
+                view, &kYZMenuOrigHeightKey, nil,
                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
-    [yzMenuContainers removeAllObjects];
-    for (UIScene *scene in
-         UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]])
-            continue;
-        for (UIWindow *window in
-             ((UIWindowScene *)scene).windows) {
-            NSMutableArray<UIView *> *stack =
-                [NSMutableArray arrayWithArray:window.subviews];
-            while (stack.count) {
-                UIView *view = stack.lastObject;
-                [stack removeLastObject];
-                NSString *cls =
-                    NSStringFromClass([view class]);
-                if ([cls containsString:@"ContextMenuPlatter"] ||
-                    [cls containsString:@"MenuPlatter"] ||
-                    [cls containsString:@"_UIMenuView"]) {
-                    if (fabs(view.transform.b) > 0.01)
-                        view.transform =
-                            CGAffineTransformIdentity;
-                    NSNumber *origH = objc_getAssociatedObject(
-                        view, &kYZPlatterOrigHeightKey);
-                    if (origH) {
-                        CGRect b = view.bounds;
-                        b.size.height = origH.doubleValue;
-                        view.bounds = b;
-                        objc_setAssociatedObject(
-                            view, &kYZPlatterOrigHeightKey, nil,
-                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    }
-                    continue;
-                }
-                [stack addObjectsFromArray:view.subviews];
-            }
-        }
-    }
+    [yzTouchedMenus removeAllObjects];
 }
 
 - (void)abortManualLandscapeWithReason:(NSString *)reason
-                          reopenPlayer:(BOOL)reopenPlayer {
-    [self restoreMenuPlatters];
+                           reopenPlayer:(BOOL)reopenPlayer {
+    [self restoreManualLandscapeMenus];
     NSInteger generation = ++self.manualGeneration;
     UIViewController *vc = self.manualNativeVC;
     self.manualNativeVC = nil;
@@ -2881,10 +2596,8 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                 // No interactive dismiss while manual
                 // landscape owns rotation: scrolling the
                 // native favorite panel otherwise starts the
-                // cover's zoom/sheet dismissal in portrait
-                // window coordinates and exits the player
-                // (v1.8.8, device video). Shake-back and the
-                // handle still close it programmatically.
+                // cover's dismissal in portrait coordinates
+                // and exits the player (v1.8.8, confirmed).
                 vc.modalInPresentation = YES;
                 s.manualNativeSeen = YES;
                 s.manualEntering = NO;
@@ -2947,7 +2660,7 @@ static void YZInstallPlatterLayoutHook(Class cls) {
 
 - (void)exitManualLandscape {
     if (!self.manualLandscape || self.manualExiting) return;
-    [self restoreMenuPlatters];
+    [self restoreManualLandscapeMenus];
     NSInteger generation = ++self.manualGeneration;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     self.manualExiting = YES;
