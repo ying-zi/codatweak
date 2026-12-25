@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.6.9";
+static NSString *const kVersion = @"YingziPlayer v1.7.0";
 // v1.6.9 async isolation fix (user: favorite to the playing
 // platform crashes; comments blank; how is comment-platform
 // capability judged?). Root cause: every host async entry
@@ -6304,9 +6304,42 @@ static NSString *YZNormalizeTitle(NSString *title) {
                 }
             }
         }
-        YZLog(@"target search provider=%@ hits=%lu found=%ld name=%@",
+        if (!found) {
+            // Third pass (v1.7.0): native ranks by title+artist+
+            // duration; we only read titles, and exact/containment
+            // rejected same-song hits with suffix tags, so other
+            // platforms always said 没有找到这首歌. Accept a hit
+            // sharing a title prefix, else the search's own top
+            // hit for the title+artist keyword.
+            for (NSDictionary *hit in hits) {
+                if (hit[@"error"]) continue;
+                NSString *norm = YZNormalizeTitle(hit[@"name"] ?: @"");
+                NSUInteger shared = MIN(norm.length, want.length);
+                if (shared >= 4 &&
+                    [[norm substringToIndex:4]
+                        isEqualToString:[want substringToIndex:4]]) {
+                    found = [hit[@"id"] integerValue];
+                    foundName = hit[@"name"];
+                    break;
+                }
+            }
+            if (!found) {
+                for (NSDictionary *hit in hits) {
+                    if (hit[@"error"]) continue;
+                    if ([hit[@"id"] integerValue]) {
+                        found = [hit[@"id"] integerValue];
+                        foundName = hit[@"name"];
+                        break;
+                    }
+                }
+            }
+        }
+        NSMutableArray *hitNames = [NSMutableArray array];
+        for (NSDictionary *hit in hits)
+            [hitNames addObject:hit[@"error"] ?: hit[@"name"] ?: @"?"];
+        YZLog(@"target search provider=%@ hits=%lu found=%ld name=%@ all=%@",
               provider, (unsigned long)hits.count, (long)found,
-              foundName);
+              foundName, [hitNames componentsJoinedByString:@"|"]);
         if (found) {
             if (!self.panelMatches)
                 self.panelMatches = [NSMutableDictionary dictionary];
