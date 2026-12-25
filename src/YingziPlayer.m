@@ -27,19 +27,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static char gYZOverlayOrigCenterKey;
-static NSString *const kVersion = @"YingziPlayer v1.8.3";
-// v1.8.3: manual-landscape overlays (native more-menu, sheets)
-// rotate with the page. The interface stays portrait in manual
-// landscape and only the native page view is turned, so UIKit
-// presents the SwiftUI Menu / sheets upright in portrait window
-// coordinates (user screenshot: menu sideways to the landscape
-// page). Per display frame, top-level presentation/menu
-// containers above the native page get the same treatment as
-// the page itself (swapped bounds + centre + manualAngle), so
-// UIKit re-lays the menu out in landscape geometry; small
-// menu cards rotate about their centre moved around the window
-// centre. Restored on exit/abort. Device-unverified.
+static NSString *const kVersion = @"YingziPlayer v1.8.4";
 // v1.8.2: queue button selected state (native iPadPanelButton:
 // icon white 1.0 vs 0.65, white 0.16 rounded-10 backdrop
 // inset 3pt in the 44pt frame, 0.2s easeInOut).
@@ -1306,9 +1294,6 @@ static void YZResolveNative(void) {
 @property (nonatomic, assign) CGAffineTransform manualNativeOrigTransform;
 @property (nonatomic, assign) CGFloat manualNativeOrigAlpha;
 @property (nonatomic, assign) UIViewAutoresizing manualNativeOrigAutoresizing;
-// Overlay containers (more-menu, sheets) rotated to match the
-// manual-landscape page; weak so dismissed ones drop out.
-@property (nonatomic, strong) NSHashTable<UIView *> *manualRotatedOverlays;
 // Native-landscape return unification (v1.5.52): shake back
 // from the native player opened inside host landscape uses
 // the same crossfade as the manual path instead of letting
@@ -1773,11 +1758,7 @@ static void YZResolveNative(void) {
         [self tick];
     }
     if (window) [self layoutTransitionCoverInWindow:window];
-    // Menu/sheet containers over the manual-landscape page
-    // must turn with it; catch them the frame they appear.
-    if (self.manualLandscape && !self.manualEntering &&
-        !self.manualExiting)
-        [self rotateManualOverlays];
+    if (self.manualLandscape && !self.manualEntering && !self.manualExiting) [self rotateMenuPlatters];
     // Player slide-in: keep the bar above the presentation
     // container for the whole animation (see v1.6.0 note).
     if (window && self.bar && self.bar.superview == window &&
@@ -2229,10 +2210,107 @@ static void YZResolveNative(void) {
 /// reopenPlayer=YES lands back on the custom player;
 /// NO lands on the underlying tab (native page was closed
 /// from inside manual landscape by its own handle).
+/// v1.8.4 narrow redo from v1.8.2 base: v1.8.3 rotated
+/// every full-screen/menu container above the native page
+/// and the three-dot tap then did nothing on device. Here
+/// only the menu platter card itself turns in place
+/// (centre clamped); containers/dimming/presentation
+/// layers are never touched, so no turned layer can
+/// swallow the tap.
+- (void)rotateMenuPlatters {
+    if (!self.manualLandscape || self.manualEntering ||
+        self.manualExiting) return;
+    CGFloat want = sin(self.manualAngle);
+    UIView *excluded = self.manualNativeVC.view;
+    for (UIScene *scene in
+         UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]])
+            continue;
+        for (UIWindow *window in
+             ((UIWindowScene *)scene).windows) {
+            if (window.hidden) continue;
+            NSString *wname =
+                NSStringFromClass([window class]);
+            if ([wname containsString:@"Keyboard"] ||
+                [wname containsString:@"TextEffects"])
+                continue;
+            NSMutableArray<UIView *> *stack =
+                [NSMutableArray arrayWithArray:window.subviews];
+            while (stack.count) {
+                UIView *view = stack.lastObject;
+                [stack removeLastObject];
+                if (view == excluded || view == self.bar ||
+                    view == self.transitionCover ||
+                    view == self.manualSnapshot ||
+                    view == self.playerVC.view)
+                    continue;
+                NSString *cls =
+                    NSStringFromClass([view class]);
+                BOOL isPlatter =
+                    [cls containsString:@"ContextMenuPlatter"] ||
+                    [cls containsString:@"MenuPlatter"] ||
+                    [cls containsString:@"_UIMenuView"];
+                if (isPlatter &&
+                    view.bounds.size.width > 80 &&
+                    view.bounds.size.height > 80) {
+                    if (fabs(view.transform.b - want) > 0.01) {
+                        CGSize win = window.bounds.size;
+                        CGSize size = view.bounds.size;
+                        CGPoint center = view.center;
+                        center.x = MAX(size.height / 2.0,
+                            MIN(win.width - size.height / 2.0,
+                                center.x));
+                        center.y = MAX(size.width / 2.0,
+                            MIN(win.height - size.width / 2.0,
+                                center.y));
+                        view.center = center;
+                        view.transform =
+                            CGAffineTransformMakeRotation(
+                                self.manualAngle);
+                        YZLog(@"manual landscape: menu platter "
+                              @"rotated class=%@ window=%@",
+                              cls, wname);
+                    }
+                    continue;
+                }
+                [stack addObjectsFromArray:view.subviews];
+            }
+        }
+    }
+}
+
+- (void)restoreMenuPlatters {
+    for (UIScene *scene in
+         UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]])
+            continue;
+        for (UIWindow *window in
+             ((UIWindowScene *)scene).windows) {
+            NSMutableArray<UIView *> *stack =
+                [NSMutableArray arrayWithArray:window.subviews];
+            while (stack.count) {
+                UIView *view = stack.lastObject;
+                [stack removeLastObject];
+                NSString *cls =
+                    NSStringFromClass([view class]);
+                if ([cls containsString:@"ContextMenuPlatter"] ||
+                    [cls containsString:@"MenuPlatter"] ||
+                    [cls containsString:@"_UIMenuView"]) {
+                    if (fabs(view.transform.b) > 0.01)
+                        view.transform =
+                            CGAffineTransformIdentity;
+                    continue;
+                }
+                [stack addObjectsFromArray:view.subviews];
+            }
+        }
+    }
+}
+
 - (void)abortManualLandscapeWithReason:(NSString *)reason
                           reopenPlayer:(BOOL)reopenPlayer {
+    [self restoreMenuPlatters];
     NSInteger generation = ++self.manualGeneration;
-    [self restoreManualOverlays];
     UIViewController *vc = self.manualNativeVC;
     self.manualNativeVC = nil;
     [self restoreManualNativeView:vc];
@@ -2478,171 +2556,9 @@ static void YZResolveNative(void) {
     }];
 }
 
-
-/// Rotate presentation/menu containers that UIKit puts above
-/// the manually-rotated native page. They live outside the
-/// native view, in portrait window coordinates, so the native
-/// more-menu showed upright-portrait over the landscape page.
-/// Full-screen containers get exactly the page treatment
-/// (swapped bounds, window centre, manualAngle) and UIKit
-/// re-lays their content out in landscape geometry; a small
-/// menu card instead rotates about its own centre, moved
-/// around the window centre by the same angle. Re-asserted
-/// every display frame because presentation/layout passes
-/// reset frame/transform. Our own views, the root view and
-/// the native page's container are never touched.
-- (void)rotateManualOverlays {
-    if (!self.manualLandscape || self.manualEntering ||
-        self.manualExiting || !self.manualNativeVC) return;
-    UIWindow *host = self.manualNativeVC.view.window;
-    if (!host) return;
-    UIView *nativeContainer = self.manualNativeVC.view;
-    while (nativeContainer.superview &&
-           nativeContainer.superview != host)
-        nativeContainer = nativeContainer.superview;
-    NSMutableSet<UIView *> *skip = [NSMutableSet set];
-    for (UIView *v in @[self.bar ?: (UIView *)[NSNull null],
-                        self.manualSnapshot ?: (UIView *)[NSNull null],
-                        self.transitionCover ?: (UIView *)[NSNull null],
-                        self.playerVC.view ?: (UIView *)[NSNull null],
-                        nativeContainer])
-        if ([v isKindOfClass:[UIView class]]) [skip addObject:v];
-    UIView *rootView = host.rootViewController.view;
-    while (rootView && rootView != (UIView *)host) {
-        [skip addObject:rootView];
-        rootView = rootView.superview;
-    }
-    if (!self.manualRotatedOverlays)
-        self.manualRotatedOverlays =
-            [NSHashTable weakObjectsHashTable];
-    for (UIScene *scene in
-         UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]])
-            continue;
-        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-            if (window.hidden) continue;
-            NSString *wname = NSStringFromClass([window class]);
-            if ([wname containsString:@"Keyboard"] ||
-                [wname containsString:@"TextEffects"]) continue;
-            CGSize b = window.bounds.size;
-            if (b.width <= 0 || b.height <= 0) continue;
-            BOOL portraitWindow = b.height > b.width;
-            if (!portraitWindow) continue;
-            for (UIView *sub in window.subviews) {
-                if (window == host && [skip containsObject:sub])
-                    continue;
-                NSString *name = NSStringFromClass([sub class]);
-                BOOL menuish =
-                    [name containsString:@"ContextMenu"] ||
-                    [name containsString:@"Menu"] ||
-                    [name containsString:@"Popover"] ||
-                    [name containsString:@"Presentation"];
-                CGRect f = sub.frame;
-                BOOL fullScreen =
-                    f.size.width > b.width * 0.8 &&
-                    f.size.height > b.height * 0.8;
-                // In the host window only presentation/menu
-                // containers above the native page qualify;
-                // a stray full-screen view below it is host
-                // chrome we must not turn.
-                if (window == host && !menuish) {
-                    NSArray<UIView *> *subs = window.subviews;
-                    if ([subs indexOfObject:sub] <=
-                        [subs indexOfObject:nativeContainer])
-                        continue;
-                    if (!fullScreen) continue;
-                }
-                if (window != host && !fullScreen && !menuish)
-                    continue;
-                BOOL first =
-                    ![self.manualRotatedOverlays containsObject:sub];
-                if (fullScreen) {
-                    // Container treatment: landscape bounds,
-                    // centred; UIKit re-lays the menu/sheet
-                    // out inside landscape geometry.
-                    if (fabs(sub.bounds.size.width - b.height) > 1 ||
-                        fabs(sub.bounds.size.height - b.width) > 1 ||
-                        fabs(sub.center.x - b.width / 2.0) > 1 ||
-                        fabs(sub.center.y - b.height / 2.0) > 1 ||
-                        fabs(sub.transform.b -
-                             sin(self.manualAngle)) > 0.01) {
-                        sub.bounds = CGRectMake(0, 0,
-                                                b.height, b.width);
-                        sub.center = CGPointMake(b.width / 2.0,
-                                                 b.height / 2.0);
-                        sub.transform = CGAffineTransformMakeRotation(
-                            self.manualAngle);
-                    }
-                } else if (menuish) {
-                    // Small menu card: keep its size, rotate it
-                    // and move its centre around the window
-                    // centre by the same angle. Original centre
-                    // is stashed once so per-frame re-asserts
-                    // do not walk it around the window.
-                    NSValue *stored = objc_getAssociatedObject(
-                        sub, &gYZOverlayOrigCenterKey);
-                    CGPoint orig = stored
-                        ? stored.CGPointValue : sub.center;
-                    if (!stored)
-                        objc_setAssociatedObject(
-                            sub, &gYZOverlayOrigCenterKey,
-                            [NSValue valueWithCGPoint:orig],
-                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    CGFloat dx = orig.x - b.width / 2.0;
-                    CGFloat dy = orig.y - b.height / 2.0;
-                    CGFloat c = cos(self.manualAngle);
-                    CGFloat sn = sin(self.manualAngle);
-                    CGPoint moved = CGPointMake(
-                        b.width / 2.0 + dx * c - dy * sn,
-                        b.height / 2.0 + dx * sn + dy * c);
-                    if (fabs(sub.center.x - moved.x) > 1 ||
-                        fabs(sub.center.y - moved.y) > 1 ||
-                        fabs(sub.transform.b - sn) > 0.01) {
-                        sub.center = moved;
-                        sub.transform = CGAffineTransformMakeRotation(
-                            self.manualAngle);
-                    }
-                }
-                if (first) {
-                    [self.manualRotatedOverlays addObject:sub];
-                    YZLog(@"manual landscape: overlay rotated "
-                          @"class=%@ window=%@ full=%d",
-                          name, wname, fullScreen);
-                }
-            }
-        }
-    }
-}
-
-/// Undo overlay rotation when leaving manual landscape, so a
-/// menu/sheet still up does not stay turned over the portrait
-/// page. Dismissed overlays are already gone (weak table).
-- (void)restoreManualOverlays {
-    for (UIView *sub in self.manualRotatedOverlays.allObjects) {
-        UIWindow *window = sub.window;
-        sub.transform = CGAffineTransformIdentity;
-        if (window) {
-            CGSize b = window.bounds.size;
-            if (fabs(sub.bounds.size.width - b.height) <= 1 &&
-                fabs(sub.bounds.size.height - b.width) <= 1) {
-                sub.bounds = window.bounds;
-                sub.center = CGPointMake(b.width / 2.0,
-                                         b.height / 2.0);
-            } else {
-                NSValue *stored = objc_getAssociatedObject(
-                    sub, &gYZOverlayOrigCenterKey);
-                if (stored) sub.center = stored.CGPointValue;
-            }
-            objc_setAssociatedObject(sub,
-                &gYZOverlayOrigCenterKey, nil,
-                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-    }
-    [self.manualRotatedOverlays removeAllObjects];
-}
-
 - (void)exitManualLandscape {
     if (!self.manualLandscape || self.manualExiting) return;
+    [self restoreMenuPlatters];
     NSInteger generation = ++self.manualGeneration;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     self.manualExiting = YES;
@@ -2653,10 +2569,6 @@ static void YZResolveNative(void) {
     // geometry requests keep being swallowed and tick never
     // treats this as a fresh portrait page mid-exit.
     YZLog(@"manual landscape: exit");
-    [self restoreManualOverlays];
-    if (self.manualNativeVC.presentedViewController)
-        [self.manualNativeVC dismissViewControllerAnimated:NO
-                                                completion:nil];
     [self.manualSnapshot removeFromSuperview];
     self.manualSnapshot = nil;
     self.manualSnapshotRemoveAt = 0;
@@ -6831,28 +6743,6 @@ static void YZEnsureSupportedOverrideInstalled(void) {
     installed = anyInstalled;
 }
 
-
-/// Catch a menu/sheet container the moment UIKit adds it to a
-/// window during manual landscape, so it does not flash
-/// portrait for a frame before displayTick rotates it.
-/// Override is on UIWindow only; orig is UIView's IMP.
-static void (*gOrigWindowAddSubview)(id, SEL, UIView *);
-static void YZWindowAddSubview(id self_, SEL _cmd, UIView *view) {
-    gOrigWindowAddSubview(self_, _cmd, view);
-    @try {
-        YZPlugin *plugin = [YZPlugin shared];
-        if (plugin.manualLandscape && !plugin.manualEntering &&
-            !plugin.manualExiting) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                @try { [plugin rotateManualOverlays]; }
-                @catch (NSException *e) {
-                    YZLog(@"rotateManualOverlays exception: %@", e);
-                }
-            });
-        }
-    } @catch (NSException *e) {}
-}
-
 #pragma mark - Entry
 
 
@@ -6901,9 +6791,5 @@ static void YZInit(void) {
             @selector(requestGeometryUpdateWithPreferences:
                       errorHandler:),
             (IMP)YZRequestGeometry);
-    gOrigWindowAddSubview =
-        (void (*)(id, SEL, UIView *))YZInstallOverride(
-            [UIWindow class], @selector(addSubview:),
-            (IMP)YZWindowAddSubview);
     [[YZPlugin shared] install];
 }
