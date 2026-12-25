@@ -27,8 +27,32 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.7";
+static NSString *const kVersion = @"YingziPlayer v1.8.8";
 static const char kYZPlatterOrigHeightKey;
+// v1.8.8: menu position STILL identical on device (left
+// edge, first row only) after v1.8.7 transform-translation
+// feedback, and scrolling the native favorite panel inside
+// manual landscape exits the player page diagonally to the
+// recommendation tab (device video 2026-12-25 14:24: panel
+// open on the right, scroll, whole page shrinks/slides out,
+// lands on recommendation). Two changes: (1) menu delta is
+// no longer converted through the superview on assumption --
+// the translation->window movement is measured empirically
+// (probe tx, probe ty, solve the 2x2) and iterated in the
+// same call, and positioning also runs from the platter
+// class's own layoutSubviews (swizzled once) so it lands
+// AFTER UIKit menu layout, not before it in displayTick.
+// (2) Favorite-panel scroll exit: the native cover's
+// interactive (zoom/sheet) dismiss recognizer sees the
+// panel scroll drag in portrait window coordinates and
+// starts an interactive dismissal; our watchdog then saw
+// isBeingDismissed and aborted manual landscape, making a
+// transient/cancellable dismissal permanent. Manual
+// landscape now sets isModalInPresentation on the native
+// page (no interactive dismiss while we own rotation;
+// shake-back and the handle still close it) and the
+// watchdog no longer aborts on isBeingDismissed alone
+// while the host still reports the player shown.
 // v1.8.7: menu position by transform-translation feedback,
 // not centre pinning. v1.8.5/v1.8.6 set view.center every
 // frame and the card still sat at the left edge showing
@@ -1164,6 +1188,8 @@ static void YZResolveNative(void) {
 #pragma mark - Lyric capture
 
 @interface YZPlugin : NSObject <UIGestureRecognizerDelegate>
++ (instancetype)shared;
+- (void)rotateMenuPlatters;
 @property (nonatomic, weak) UITabBarController *tabs;
 @property (nonatomic, strong) UIView *bar;
 @property (nonatomic, assign) CGFloat barDiameter;
@@ -1381,6 +1407,43 @@ static void YZResolveNative(void) {
 - (void)updateCapsuleRing;
 - (void)layoutCapsuleInfo;
 @end
+
+
+@interface UIView (YZPlatterLayout)
+- (void)yz_platterLayoutSubviews;
+@end
+@implementation UIView (YZPlatterLayout)
+- (void)yz_platterLayoutSubviews {
+    [self yz_platterLayoutSubviews]; // original, post-exchange
+    // Position AFTER UIKit menu layout, not before it.
+    [[YZPlugin shared] rotateMenuPlatters];
+}
+@end
+static void YZInstallPlatterLayoutHook(Class cls) {
+    static NSMutableSet *hooked = nil;
+    if (!hooked) hooked = [NSMutableSet set];
+    NSString *name = NSStringFromClass(cls);
+    if ([hooked containsObject:name]) return;
+    [hooked addObject:name];
+    SEL orig = @selector(layoutSubviews);
+    SEL mine = @selector(yz_platterLayoutSubviews);
+    Method origMethod = class_getInstanceMethod(cls, orig);
+    Method mineMethod = class_getInstanceMethod(
+        [UIView class], mine);
+    if (!origMethod || !mineMethod) return;
+    // Add both to the subclass first so exchanging does not
+    // touch UIView itself or sibling classes.
+    class_addMethod(cls, orig,
+        method_getImplementation(origMethod),
+        method_getTypeEncoding(origMethod));
+    class_addMethod(cls, mine,
+        method_getImplementation(mineMethod),
+        method_getTypeEncoding(mineMethod));
+    method_exchangeImplementations(
+        class_getInstanceMethod(cls, orig),
+        class_getInstanceMethod(cls, mine));
+    YZLog(@"manual landscape: platter layout hook %@", name);
+}
 
 @implementation YZPlugin
 // (UIScrollViewDelegate methods below; conformance is informal.)
@@ -2152,6 +2215,7 @@ static void YZResolveNative(void) {
 
 - (void)restoreManualNativeView:(UIViewController *)vc {
     if (!vc) return;
+    vc.isModalInPresentation = NO;
     UIView *view = vc.view;
     [view.layer removeAllAnimations];
     view.transform = CGAffineTransformIdentity;
@@ -2263,8 +2327,11 @@ static void YZResolveNative(void) {
 /// long axis (landscape horizontal) stays where UIKit put
 /// it, clamped fully visible, next to the button's column.
 - (void)rotateMenuPlatters {
+    static BOOL positioning = NO;
+    if (positioning) return;
     if (!self.manualLandscape || self.manualEntering ||
         self.manualExiting) return;
+    positioning = YES;
     CGFloat want = sin(self.manualAngle);
     UIView *excluded = self.manualNativeVC.view;
     for (UIScene *scene in
@@ -2300,6 +2367,7 @@ static void YZResolveNative(void) {
                     view.bounds.size.height > 80) {
                     BOOL firstTurn =
                         fabs(view.transform.b - want) > 0.01;
+                    YZInstallPlatterLayoutHook([view class]);
                     CGSize win = window.bounds.size;
                     CGFloat margin = 12.0;
                     // Leave the button row clear at the
@@ -2377,21 +2445,60 @@ static void YZResolveNative(void) {
                             MIN(win.width - halfX - margin,
                                 desired.x));
                     }
-                    CGPoint delta = CGPointMake(
-                        desired.x - CGRectGetMidX(foot),
-                        desired.y - CGRectGetMidY(foot));
-                    if (fabs(delta.x) > 0.5 ||
-                        fabs(delta.y) > 0.5) {
-                        // Transform translation is in superview
-                        // coordinates; convert the window-space
-                        // delta through the superview.
-                        UIView *sup = view.superview ?: window;
-                        CGPoint p0 = [window convertPoint:
-                            CGPointZero toView:sup];
-                        CGPoint p1 = [window convertPoint:delta
-                                                   toView:sup];
-                        t.tx += p1.x - p0.x;
-                        t.ty += p1.y - p0.y;
+                    // Empirical translation->window Jacobian:
+                    // probe tx/ty, measure how the footprint
+                    // centre actually moves in window space,
+                    // solve for the delta. No assumption about
+                    // ancestor transforms (v1.8.7 converted
+                    // through the superview and the card never
+                    // moved on device). Iterate twice in-call.
+                    for (int iter = 0; iter < 2; iter++) {
+                        CGRect f0 = CGRectNull;
+                        for (int i = 0; i < 4; i++) {
+                            CGPoint c = [view convertPoint:corners[i]
+                                                    toView:window];
+                            f0 = CGRectUnion(f0,
+                                CGRectMake(c.x, c.y, 0, 0));
+                        }
+                        CGPoint delta = CGPointMake(
+                            desired.x - CGRectGetMidX(f0),
+                            desired.y - CGRectGetMidY(f0));
+                        if (fabs(delta.x) <= 0.5 &&
+                            fabs(delta.y) <= 0.5) break;
+                        CGFloat probe = 10.0;
+                        CGAffineTransform tp = t;
+                        tp.tx += probe; view.transform = tp;
+                        CGRect fx = CGRectNull;
+                        for (int i = 0; i < 4; i++) {
+                            CGPoint c = [view convertPoint:corners[i]
+                                                    toView:window];
+                            fx = CGRectUnion(fx,
+                                CGRectMake(c.x, c.y, 0, 0));
+                        }
+                        tp = t; tp.ty += probe;
+                        view.transform = tp;
+                        CGRect fy = CGRectNull;
+                        for (int i = 0; i < 4; i++) {
+                            CGPoint c = [view convertPoint:corners[i]
+                                                    toView:window];
+                            fy = CGRectUnion(fy,
+                                CGRectMake(c.x, c.y, 0, 0));
+                        }
+                        double ax = (CGRectGetMidX(fx) -
+                            CGRectGetMidX(f0)) / probe;
+                        double ay = (CGRectGetMidY(fx) -
+                            CGRectGetMidY(f0)) / probe;
+                        double bx = (CGRectGetMidX(fy) -
+                            CGRectGetMidX(f0)) / probe;
+                        double by = (CGRectGetMidY(fy) -
+                            CGRectGetMidY(f0)) / probe;
+                        double det = ax * by - bx * ay;
+                        if (fabs(det) < 0.01) {
+                            view.transform = t;
+                            break;
+                        }
+                        t.tx += (delta.x * by - bx * delta.y) / det;
+                        t.ty += (ax * delta.y - delta.x * ay) / det;
                         view.transform = t;
                     }
                     if (firstTurn) {
@@ -2411,6 +2518,7 @@ static void YZResolveNative(void) {
             }
         }
     }
+    positioning = NO;
 }
 
 - (void)restoreMenuPlatters {
@@ -2641,6 +2749,14 @@ static void YZResolveNative(void) {
                     return;
                 }
                 s.manualNativeVC = vc;
+                // No interactive dismiss while manual
+                // landscape owns rotation: scrolling the
+                // native favorite panel otherwise starts the
+                // cover's zoom/sheet dismissal in portrait
+                // window coordinates and exits the player
+                // (v1.8.8, device video). Shake-back and the
+                // handle still close it programmatically.
+                vc.isModalInPresentation = YES;
                 s.manualNativeSeen = YES;
                 s.manualEntering = NO;
                 s.manualDeadline = 0;
@@ -3234,8 +3350,8 @@ static void YZResolveNative(void) {
                 [YZBridge nativePlayerShown:svc];
             BOOL inChain =
                 [self isViewControllerInPresentedChain:mvc];
-            if (!mvc || !inChain || mvc.isBeingDismissed ||
-                !mvc.view.superview) {
+            if (!mvc || !inChain || !mvc.view.superview ||
+                (mvc.isBeingDismissed && !shown)) {
                 // Native page closed from inside manual
                 // landscape (its handle) or vanished: restore
                 // its view for reuse, clear state, land on the
