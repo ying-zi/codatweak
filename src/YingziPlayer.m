@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.7.2";
+static NSString *const kVersion = @"YingziPlayer v1.7.3";
 // v1.6.9 async isolation fix (user: favorite to the playing
 // platform crashes; comments blank; how is comment-platform
 // capability judged?). Root cause: every host async entry
@@ -1104,6 +1104,9 @@ static BOOL YZSeekTo(double seconds) {
 + (id)lyricsCursor:(id)service;
 + (NSArray<NSDictionary *> *)upcomingRows:(id)service;
 + (NSArray<NSDictionary *> *)neighborRows:(id)service;
++ (void)playerAction:(id)service fnPointer:(NSUInteger)fnPointer
+                 arg:(NSInteger)arg hasArg:(BOOL)hasArg;
++ (NSDictionary *)playerFlags:(id)service;
 + (BOOL)isLiked:(id)account trackID:(NSInteger)trackID;
 + (void)refreshLibrary:(id)account
     bootstrapFnPointer:(NSUInteger)bootstrapFnPointer
@@ -1162,7 +1165,8 @@ static uintptr_t gAccountShared, gAccountMetadata, gToggleLikeSym,
     gCatalogMetadata, gCatalogSongSym,
     gCreatePlaylistSym, gAggregateShared, gAggregateMetadata,
     gPluginManagerShared, gPluginManagerMetadata, gTrackMetadata,
-    gBootstrapSym, gRefreshLibrarySym;
+    gBootstrapSym, gRefreshLibrarySym, gAdjustLyricsSym,
+    gSetLyricsSym, gToggleShuffleSym, gCycleRepeatSym;
 static BOOL gSongCommentsViaCatalog;
 static BOOL gNativeResolved;
 static void YZResolveNative(void) {
@@ -1195,6 +1199,20 @@ static void YZResolveNative(void) {
         "_$s8CodaCore12AccountStoreC9bootstrapyYaFTu");
     gRefreshLibrarySym = YZLookupSymbol(
         "_$s8CodaCore12AccountStoreC14refreshLibrary5forceySb_tYaFTu");
+    gAdjustLyricsSym = YZLookupSymbol(
+        "_$s8CodaCore13PlayerServiceC18adjustLyricsTiming2byySi_tF");
+    if (!gAdjustLyricsSym) gAdjustLyricsSym =
+        YZLookupSymbolShapeLogged("_$s8CodaCore13PlayerServiceC",
+            "adjustLyricsTiming", "F", "adjustLyricsTiming");
+    gSetLyricsSym = YZLookupSymbol(
+        "_$s8CodaCore13PlayerServiceC15setLyricsTiming5stepsySi_tF");
+    if (!gSetLyricsSym) gSetLyricsSym =
+        YZLookupSymbolShapeLogged("_$s8CodaCore13PlayerServiceC",
+            "setLyricsTiming", "F", "setLyricsTiming");
+    gToggleShuffleSym = YZLookupSymbol(
+        "_$s8CodaCore13PlayerServiceC13toggleShuffleyyF");
+    gCycleRepeatSym = YZLookupSymbol(
+        "_$s8CodaCore13PlayerServiceC15cycleRepeatModeyyF");
     gMusicLibraryMetadata = YZLookupSymbol(
         "_$s8CodaCore12MusicLibraryOMa");
     gSongCommentsSym = YZLookupSymbol(
@@ -1446,6 +1464,8 @@ static NSUInteger YZTrackMetadataPointer(void) {
 @property (nonatomic, copy) NSString *panelError;
 @property (nonatomic, assign) BOOL panelSaving;
 @property (nonatomic, assign) BOOL favoriteRefreshing;
+@property (nonatomic, assign) BOOL favoriteToggling;
+@property (nonatomic, assign) double favoriteRefreshAt;
 @property (nonatomic, copy) NSString *commentsProvider;
 @property (nonatomic, strong) NSArray<NSDictionary *> *commentsProviders;
 @property (nonatomic, assign) BOOL commentsUnavailable;
@@ -4987,9 +5007,9 @@ static NSUInteger YZTrackMetadataPointer(void) {
 
     // Favorite / comments / queue, right of the title row.
     NSArray<NSString *> *actionIcons =
-        @[@"star", @"text.bubble", @"list.bullet"];
+        @[@"star", @"list.bullet", @"ellipsis"];
     SEL actionSelectors[3] = {@selector(handleFavoriteTap),
-        @selector(handleCommentsTap), @selector(handleQueueTap)};
+        @selector(handleQueueTap), @selector(handleMoreTap)};
     for (NSUInteger i = 0; i < 3; i++) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
         button.tag = 8060 + (NSInteger)i;
@@ -5005,6 +5025,18 @@ static NSUInteger YZTrackMetadataPointer(void) {
             colorWithAlphaComponent:(i == 0 ? 1 : 0.65)];
         [button addTarget:self action:actionSelectors[i]
             forControlEvents:UIControlEventTouchUpInside];
+        if (i == 2) {
+            // Native more (ellipsis) menu, built at presentation
+            // so shuffle/repeat/lyrics state is current.
+            button.showsMenuAsPrimaryAction = YES;
+            __weak __typeof(self) weakSelf = self;
+            button.menu = [UIMenu menuWithTitle:@""
+                children:@[[UIDeferredMenuElement
+                    uncachedElementWithProvider:
+                    ^(void (^completion)(NSArray<UIMenuElement *> *)) {
+                        completion([weakSelf moreMenuElements]);
+                    }]]];
+        }
         [root addSubview:button];
     }
 
@@ -5074,7 +5106,7 @@ static NSUInteger YZTrackMetadataPointer(void) {
     previewArtist.lineBreakMode = NSLineBreakByTruncatingTail;
     [preview addSubview:previewArtist];
     NSArray<NSString *> *previewIcons =
-        @[@"star", @"text.bubble", @"list.bullet"];
+        @[@"star", @"list.bullet", @"ellipsis"];
     for (NSUInteger i = 0; i < 3; i++) {
         UIImageView *icon = [[UIImageView alloc] init];
         icon.tag = 8077 + (NSInteger)i;
@@ -6171,7 +6203,11 @@ static NSUInteger YZTrackMetadataPointer(void) {
         [window bringSubviewToFront:self.bar];
     }
     [self precacheNeighborCovers];
-    [self prefetchCommentsIfNeeded];
+    // Comments button cut (user, v1.7.3): no comment prefetch.
+    // Keep account libraries loading early so the star state
+    // and direct like are right on first entry.
+    if (CACurrentMediaTime() - self.favoriteRefreshAt > 120)
+        [self refreshFavoriteLibrary];
     [self layoutPanel];
 }
 
@@ -6191,7 +6227,9 @@ static NSUInteger YZTrackMetadataPointer(void) {
         liked = self.likedOptimistic;
     } else {
         id account = YZAccountStore();
-        liked = account && [YZBridge isLiked:account trackID:trackID];
+        liked = account && [YZBridge isLikedAny:account
+                                       aggregate:YZAggregateMode()
+                                         trackID:trackID];
         self.likedTrackID = trackID;
         self.likedOptimistic = liked;
     }
@@ -6213,17 +6251,119 @@ static NSUInteger YZTrackMetadataPointer(void) {
 
 // Native: star toggles playlistTrack over the current page;
 // comments/queue toggle iPadPanel <-> lyrics, clearing playlist.
+// Favorite = lock-screen like mechanism (user, v1.7.3):
+// MPRemoteCommandCenter.likeCommand handler calls
+// AccountStore.toggleLike(currentTrack.id), which routes to
+// the track's own platform and toggles its liked list. The
+// star does exactly that -- no playlist panel.
 - (void)handleFavoriteTap {
-    if (self.panelMode == 1) {
-        [self togglePanel:self.panelReturnMode];
-    } else {
-        self.panelReturnMode = self.panelMode;
-        [self togglePanel:1];
+    if (self.favoriteToggling) return;
+    YZResolveNative();
+    id account = YZAccountStore();
+    NSInteger trackID = [self currentTrackID];
+    if (!account || !trackID || !gToggleLikeSym) {
+        YZLog(@"favorite direct unavailable account=%p track=%ld sym=%p",
+              account, (long)trackID, (void *)gToggleLikeSym);
+        return;
     }
+    BOOL wasLiked = [YZBridge isLikedAny:account
+                               aggregate:YZAggregateMode()
+                                 trackID:trackID];
+    self.favoriteToggling = YES;
+    self.likedTrackID = trackID;
+    self.likedOptimistic = !wasLiked;
+    [self refreshFavoriteButton];
+    YZLog(@"favorite direct tap track=%ld own=%@ was=%d",
+          (long)trackID, [self ownProvider], wasLiked);
+    [YZBridge toggleLike:account trackID:trackID
+               fnPointer:(NSUInteger)gToggleLikeSym
+              completion:^{
+        self.favoriteToggling = NO;
+        BOOL nowLiked = [YZBridge isLikedAny:account
+                                   aggregate:YZAggregateMode()
+                                     trackID:trackID];
+        YZLog(@"favorite direct done track=%ld liked=%d",
+              (long)trackID, nowLiked);
+        self.likedTrackID = trackID;
+        self.likedOptimistic = nowLiked;
+        [self refreshFavoriteButton];
+    }];
 }
-- (void)handleCommentsTap {
-    self.panelReturnMode = 0;
-    [self togglePanel:self.panelMode == 2 ? 0 : 2];
+- (void)handleMoreTap {
+    // Menu is the button's primary action; nothing here.
+}
+- (NSArray<UIMenuElement *> *)moreMenuElements {
+    YZResolveNative();
+    id svc = YZPlayerService();
+    NSDictionary *flags = svc ? [YZBridge playerFlags:svc] : @{};
+    BOOL shuffle = [flags[@"shuffle"] boolValue];
+    NSString *repeat = flags[@"repeat"] ?: @"";
+    __weak __typeof(self) weakSelf = self;
+    UIAction *earlier = [UIAction
+        actionWithTitle:@"歌词 -0.2s"
+                  image:[UIImage systemImageNamed:@"arrow.left"]
+             identifier:nil handler:^(__kindof UIAction *a) {
+        [weakSelf playerAction:gAdjustLyricsSym arg:-2 hasArg:YES
+                         label:@"adjustLyricsTiming -2"];
+    }];
+    UIAction *reset = [UIAction
+        actionWithTitle:@"歌词还原"
+                  image:[UIImage systemImageNamed:@"arrow.counterclockwise"]
+             identifier:nil handler:^(__kindof UIAction *a) {
+        [weakSelf playerAction:gSetLyricsSym arg:0 hasArg:YES
+                         label:@"setLyricsTiming 0"];
+    }];
+    UIAction *later = [UIAction
+        actionWithTitle:@"歌词 +0.2s"
+                  image:[UIImage systemImageNamed:@"arrow.right"]
+             identifier:nil handler:^(__kindof UIAction *a) {
+        [weakSelf playerAction:gAdjustLyricsSym arg:2 hasArg:YES
+                         label:@"adjustLyricsTiming +2"];
+    }];
+    UIMenu *lyrics = [UIMenu
+        menuWithTitle:@"歌词调节"
+                image:[UIImage systemImageNamed:@"quote.bubble"]
+           identifier:nil options:0
+             children:@[earlier, reset, later]];
+    UIAction *shuffleAction = [UIAction
+        actionWithTitle:@"随机播放"
+                  image:[UIImage systemImageNamed:@"shuffle"]
+             identifier:nil handler:^(__kindof UIAction *a) {
+        [weakSelf playerAction:gToggleShuffleSym arg:0 hasArg:NO
+                         label:@"toggleShuffle"];
+    }];
+    shuffleAction.state = shuffle ? UIMenuElementStateOn
+                                  : UIMenuElementStateOff;
+    NSString *repeatTitle = [repeat containsString:@"one"]
+        ? @"单曲循环" : [repeat containsString:@"all"]
+        ? @"列表循环" : @"循环关闭";
+    UIAction *repeatAction = [UIAction
+        actionWithTitle:repeatTitle
+                  image:[UIImage systemImageNamed:@"repeat"]
+             identifier:nil handler:^(__kindof UIAction *a) {
+        [weakSelf playerAction:gCycleRepeatSym arg:0 hasArg:NO
+                         label:@"cycleRepeatMode"];
+    }];
+    UIAction *queue = [UIAction
+        actionWithTitle:@"播放列表"
+                  image:[UIImage systemImageNamed:@"list.bullet"]
+             identifier:nil handler:^(__kindof UIAction *a) {
+        [weakSelf handleQueueTap];
+    }];
+    YZLog(@"more menu shuffle=%d repeat=%@ adjust=%p set=%p "
+          @"shuffleSym=%p repeatSym=%p", shuffle, repeat,
+          (void *)gAdjustLyricsSym, (void *)gSetLyricsSym,
+          (void *)gToggleShuffleSym, (void *)gCycleRepeatSym);
+    return @[lyrics, shuffleAction, repeatAction, queue];
+}
+- (void)playerAction:(uintptr_t)sym arg:(NSInteger)arg
+              hasArg:(BOOL)hasArg label:(NSString *)label {
+    id svc = YZPlayerService();
+    YZLog(@"player action %@ sym=%p svc=%p", label,
+          (void *)sym, svc);
+    if (!svc || !sym) return;
+    [YZBridge playerAction:svc fnPointer:(NSUInteger)sym
+                       arg:arg hasArg:hasArg];
 }
 - (void)handleQueueTap {
     self.panelReturnMode = 0;
@@ -6381,6 +6521,7 @@ static NSString *YZNormalizeTitle(NSString *title) {
     id account = YZAccountStore();
     if (!account || (!gBootstrapSym && !gRefreshLibrarySym)) return;
     self.favoriteRefreshing = YES;
+    self.favoriteRefreshAt = CACurrentMediaTime();
     YZLog(@"favorite refresh start bootstrap=%p refresh=%p",
           (void *)gBootstrapSym, (void *)gRefreshLibrarySym);
     [YZBridge refreshLibrary:account
@@ -6389,6 +6530,7 @@ static NSString *YZNormalizeTitle(NSString *title) {
                 completion:^{
         self.favoriteRefreshing = NO;
         YZLog(@"favorite refresh done mode=%ld", (long)self.panelMode);
+        [self refreshFavoriteButton];
         if (self.panelMode == 1 && !self.panelCreating &&
             !self.panelSaving && !self.panelQuery.length) {
             [self buildPanelContent];
@@ -6465,7 +6607,7 @@ static NSString *YZNormalizeTitle(NSString *title) {
     for (NSInteger i = 0; i < 3; i++) {
         UIButton *button = [root viewWithTag:8060 + i];
         if (!button) continue;
-        BOOL selected = self.panelMode == i + 1;
+        BOOL selected = (i == 1 && self.panelMode == 3);
         button.backgroundColor = selected
             ? [[UIColor whiteColor] colorWithAlphaComponent:0.16]
             : [UIColor clearColor];
