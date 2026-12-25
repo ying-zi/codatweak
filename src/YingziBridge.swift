@@ -132,10 +132,18 @@ struct YZSongCommentsPage {
     let hasMore: Bool?
 }
 
-private typealias PlaylistTracksFn = @convention(swift)
+// Host entry points are @MainActor-isolated (MusicLibrary,
+// AggregateSearch, AccountStore all @MainActor in Coda source).
+// The function TYPE must carry that isolation: calling an
+// isolated async function through a nonisolated type generates
+// the wrong call sequence (no executor hop/argument), which
+// hung comments blank and crashed favorite in
+// libswift_Concurrency (SIGBUS, garbage pc). All host async
+// typealiases below are @MainActor for exactly this reason.
+private typealias PlaylistTracksFn = @MainActor @convention(swift)
     (String, Int, [Int]) async throws -> Void
 
-private typealias SongCommentsFn = @convention(swift)
+private typealias SongCommentsFn = @MainActor @convention(swift)
     (Int, YZSongCommentSort, Int, Double, Int) async throws -> YZSongCommentsPage
 
 // Native SongCommentsStore(track:) does not read comments by the
@@ -155,7 +163,7 @@ struct YZSearchPageRaw {
     var w8: UInt64; var w9: UInt64; var w10: UInt64; var w11: UInt64
     var w12: UInt64; var w13: UInt64; var w14: UInt64; var w15: UInt64
 }
-private typealias AggregateRequestFn = @convention(swift)
+private typealias AggregateRequestFn = @MainActor @convention(swift)
     (YZMusicProvider, String, YZSearchKind, Int, Int) async throws -> YZSearchPageRaw
 private struct YZStringWords { var a: UInt64; var b: UInt64 }
 
@@ -165,7 +173,7 @@ private struct YZStringWords { var a: UInt64; var b: UInt64 }
 // dylib if absent. ObjC resolves the host symbol at runtime and
 // passes the pointer; we rebuild the thick closure (fn + context,
 // context = account in x20, matching the method's self) by hand.
-private typealias ToggleLikeFn = (Int) async -> Void
+private typealias ToggleLikeFn = @MainActor (Int) async -> Void
 private struct YZThickClosure {
     let fn: UInt
     let context: UnsafeRawPointer?
@@ -662,7 +670,7 @@ private func accountProvider(_ account: AnyObject) -> String {
         guard !name.isEmpty, fnPointer != 0 else {
             completion(0, "name/fn missing"); return
         }
-        typealias CreateFn = @convention(swift)
+        typealias CreateFn = @MainActor @convention(swift)
             (String, Bool) async throws -> Int?
         let thick = YZThickClosure(
             fn: fnPointer,
