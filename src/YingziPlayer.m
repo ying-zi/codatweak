@@ -28,7 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.7.1";
+static NSString *const kVersion = @"YingziPlayer v1.7.2";
 // v1.6.9 async isolation fix (user: favorite to the playing
 // platform crashes; comments blank; how is comment-platform
 // capability judged?). Root cause: every host async entry
@@ -1105,6 +1105,10 @@ static BOOL YZSeekTo(double seconds) {
 + (NSArray<NSDictionary *> *)upcomingRows:(id)service;
 + (NSArray<NSDictionary *> *)neighborRows:(id)service;
 + (BOOL)isLiked:(id)account trackID:(NSInteger)trackID;
++ (void)refreshLibrary:(id)account
+    bootstrapFnPointer:(NSUInteger)bootstrapFnPointer
+      refreshFnPointer:(NSUInteger)refreshFnPointer
+            completion:(void (^)(void))completion;
 + (void)toggleLike:(id)account trackID:(NSInteger)trackID
          fnPointer:(NSUInteger)fnPointer
         completion:(void (^)(void))completion;
@@ -1157,7 +1161,8 @@ static uintptr_t gAccountShared, gAccountMetadata, gToggleLikeSym,
     gAggregateSearchMetadata, gRemoveUpcoming, gCatalogShared,
     gCatalogMetadata, gCatalogSongSym,
     gCreatePlaylistSym, gAggregateShared, gAggregateMetadata,
-    gPluginManagerShared, gPluginManagerMetadata, gTrackMetadata;
+    gPluginManagerShared, gPluginManagerMetadata, gTrackMetadata,
+    gBootstrapSym, gRefreshLibrarySym;
 static BOOL gSongCommentsViaCatalog;
 static BOOL gNativeResolved;
 static void YZResolveNative(void) {
@@ -1186,6 +1191,10 @@ static void YZResolveNative(void) {
     // obtained from PlatformCatalogStore.song(id:).
     gToggleLikeSym = YZLookupSymbol(
         "_$s8CodaCore12AccountStoreC10toggleLike7trackIDySi_tYaFTu");
+    gBootstrapSym = YZLookupSymbol(
+        "_$s8CodaCore12AccountStoreC9bootstrapyYaFTu");
+    gRefreshLibrarySym = YZLookupSymbol(
+        "_$s8CodaCore12AccountStoreC14refreshLibrary5forceySb_tYaFTu");
     gMusicLibraryMetadata = YZLookupSymbol(
         "_$s8CodaCore12MusicLibraryOMa");
     gSongCommentsSym = YZLookupSymbol(
@@ -1235,7 +1244,8 @@ static void YZResolveNative(void) {
           @"playlistTracks=%p jumpUpcoming=%p removeUpcoming=%p "
           @"aggregateRequest=%p musicLibraryMeta=%p "
           @"aggregateShared=%p pluginManager=%p trackMeta=%p "
-          @"catalogSong=%p createPlaylist=%p",
+          @"catalogSong=%p createPlaylist=%p bootstrap=%p "
+          @"refreshLibrary=%p",
           (void *)gAccountShared, (void *)gAccountMetadata,
           (void *)gToggleLikeSym, (void *)gSongCommentsSym,
           gSongCommentsViaCatalog,
@@ -1244,7 +1254,8 @@ static void YZResolveNative(void) {
           (void *)gMusicLibraryMetadata,
           (void *)gAggregateShared, (void *)gPluginManagerShared,
           (void *)gTrackMetadata, (void *)gCatalogSongSym,
-          (void *)gCreatePlaylistSym);
+          (void *)gCreatePlaylistSym, (void *)gBootstrapSym,
+          (void *)gRefreshLibrarySym);
 }
 static id YZAccountStore(void) {
     YZResolveNative();
@@ -1434,6 +1445,7 @@ static NSUInteger YZTrackMetadataPointer(void) {
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *commentsRows;
 @property (nonatomic, copy) NSString *panelError;
 @property (nonatomic, assign) BOOL panelSaving;
+@property (nonatomic, assign) BOOL favoriteRefreshing;
 @property (nonatomic, copy) NSString *commentsProvider;
 @property (nonatomic, strong) NSArray<NSDictionary *> *commentsProviders;
 @property (nonatomic, assign) BOOL commentsUnavailable;
@@ -6364,6 +6376,26 @@ static NSString *YZNormalizeTitle(NSString *title) {
     }];
 }
 
+- (void)refreshFavoriteLibrary {
+    if (self.favoriteRefreshing) return;
+    id account = YZAccountStore();
+    if (!account || (!gBootstrapSym && !gRefreshLibrarySym)) return;
+    self.favoriteRefreshing = YES;
+    YZLog(@"favorite refresh start bootstrap=%p refresh=%p",
+          (void *)gBootstrapSym, (void *)gRefreshLibrarySym);
+    [YZBridge refreshLibrary:account
+        bootstrapFnPointer:(NSUInteger)gBootstrapSym
+          refreshFnPointer:(NSUInteger)gRefreshLibrarySym
+                completion:^{
+        self.favoriteRefreshing = NO;
+        YZLog(@"favorite refresh done mode=%ld", (long)self.panelMode);
+        if (self.panelMode == 1 && !self.panelCreating &&
+            !self.panelSaving && !self.panelQuery.length) {
+            [self buildPanelContent];
+        }
+    }];
+}
+
 - (void)togglePanel:(NSInteger)mode {
     YZResolveNative();
     NSInteger target = mode;
@@ -6385,13 +6417,18 @@ static NSString *YZNormalizeTitle(NSString *title) {
         self.commentsUnavailable = NO;
     }
     if (target == 1) {
-        // Native AddToPlaylistContent does NOT refresh on open;
-        // sections read libraries the host already loaded.
-        // v1.6.7 called refreshLibrary here and tapping
-        // favorite crashed (SIGBUS, libswift_Concurrency).
+        // First entry can precede the host launch bootstrap:
+        // sections then read empty libraries and the entries
+        // change after visiting the library tab (user, v1.7.1;
+        // device log lists=0 then lists=1). Ask the host to
+        // bootstrap/refresh (gated, force=false) and rebuild
+        // the panel when the data lands. The v1.6.7 crash
+        // blamed on refreshLibrary was the async entry-address
+        // bug fixed by the Tu symbols in v1.7.1.
         YZLog(@"favorite tap track=%ld own=%@ pluginManager=%p",
               (long)[self currentTrackID], [self ownProvider],
               YZPluginManager());
+        [self refreshFavoriteLibrary];
     }
     if (target) self.fullLyrics = NO;
     UIView *panel = [self ensurePanel];
