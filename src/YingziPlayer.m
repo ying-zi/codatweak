@@ -27,8 +27,9 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.15";
+static NSString *const kVersion = @"YingziPlayer v1.8.16";
 static const char kYZMenuOrigHeightKey;
+static const char kYZMenuContainerKey;
 static NSHashTable *yzTouchedMenus = nil;
 // v1.8.15: menu handling rolled back to the v1.8.2 initial
 // state (no menu code at all) and rewritten as ONE clean
@@ -1176,6 +1177,7 @@ static void YZResolveNative(void) {
 
 @interface YZPlugin : NSObject <UIGestureRecognizerDelegate>
 - (void)centreManualLandscapeMenus;
+- (void)dismissOpenSystemMenus;
 - (void)restoreManualLandscapeMenus;
 @property (nonatomic, weak) UITabBarController *tabs;
 @property (nonatomic, strong) UIView *bar;
@@ -2263,22 +2265,37 @@ static void YZResolveNative(void) {
 /// Manual-landscape system menu (three-dot "more"): rotate
 /// the platter with the native page and centre it on the
 /// visible screen. See v1.8.15 note at the top.
-- (void)centreManualLandscapeMenus {
-    UIWindow *host = [self hostWindow];
-    if (!host) return;
-    // True native landscape: UIKit already lays the menu out
-    // correctly; never touch it (shake-back chaos guard).
-    if (host.bounds.size.width > host.bounds.size.height)
-        return;
-    CGFloat cap = MIN(host.bounds.size.width,
-                      host.bounds.size.height) - 24;
-    id<UICoordinateSpace> screenSpace =
-        host.screen.coordinateSpace;
-    CGPoint want = [host convertPoint:
-        CGPointMake(CGRectGetMidX(host.bounds),
-                    CGRectGetMidY(host.bounds))
-        toCoordinateSpace:screenSpace];
-    UIView *excluded = self.manualNativeVC.view;
+- (UIView *)findMenuPlatterInWindow:(UIWindow *)window {
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithArray:window.subviews];
+    while (stack.count) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if (view == self.bar || view == self.transitionCover ||
+            view == self.manualSnapshot ||
+            view == self.playerVC.view ||
+            view == self.manualNativeVC.view)
+            continue;
+        NSString *cls = NSStringFromClass([view class]);
+        BOOL isPlatter =
+            [cls containsString:@"ContextMenuPlatter"] ||
+            [cls containsString:@"MenuPlatter"] ||
+            [cls containsString:@"_UIMenuView"];
+        if (isPlatter && view.bounds.size.width > 80 &&
+            view.bounds.size.height > 80 && view.superview)
+            return view;
+        [stack addObjectsFromArray:view.subviews];
+    }
+    return nil;
+}
+
+/// Close any open system menu before a shake transition.
+/// Menu open + shake back used to leave the menu window on
+/// top rotating with the system while our crossfade ran
+/// underneath -- the diagonal chaos/flash (user video).
+/// Removing the platter and its top container is a clean
+/// visual close; UIKit rebuilds both on the next tap.
+- (void)dismissOpenSystemMenus {
     for (UIScene *scene in
          UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]])
@@ -2289,118 +2306,130 @@ static void YZResolveNative(void) {
             if ([NSStringFromClass([window class])
                     containsString:@"Keyboard"])
                 continue;
-            NSMutableArray<UIView *> *stack =
-                [NSMutableArray arrayWithArray:window.subviews];
-            while (stack.count) {
-                UIView *view = stack.lastObject;
-                [stack removeLastObject];
-                if (view == excluded || view == self.bar ||
-                    view == self.transitionCover ||
-                    view == self.manualSnapshot ||
-                    view == self.playerVC.view)
-                    continue;
-                NSString *cls =
-                    NSStringFromClass([view class]);
-                BOOL isPlatter =
-                    [cls containsString:@"ContextMenuPlatter"] ||
-                    [cls containsString:@"MenuPlatter"] ||
-                    [cls containsString:@"_UIMenuView"];
-                if (!isPlatter ||
-                    view.bounds.size.width <= 80 ||
-                    view.bounds.size.height <= 80 ||
-                    !view.superview) {
-                    [stack addObjectsFromArray:view.subviews];
-                    continue;
-                }
-                if (!yzTouchedMenus)
-                    yzTouchedMenus =
-                        [NSHashTable weakObjectsHashTable];
-                BOOL firstTouch =
-                    ![yzTouchedMenus containsObject:view];
-                [yzTouchedMenus addObject:view];
-                // Height cap: bounds first (native look,
-                // internal scroll); scale below covers the
-                // case UIKit layout restores the tall bounds.
-                if (view.bounds.size.height > cap + 0.5) {
-                    if (!objc_getAssociatedObject(
-                            view, &kYZMenuOrigHeightKey))
-                        objc_setAssociatedObject(
-                            view, &kYZMenuOrigHeightKey,
-                            @(view.bounds.size.height),
-                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    CGRect b = view.bounds;
-                    b.size.height = cap;
-                    view.bounds = b;
-                }
-                CGFloat scale = view.bounds.size.height > cap
-                    ? cap / view.bounds.size.height : 1;
-                // Rotate + scale, preserving translation so
-                // the centring below is error-feedback, not
-                // a fresh guess each frame.
-                CGAffineTransform t =
-                    CGAffineTransformMakeRotation(
-                        self.manualAngle);
-                t.a *= scale; t.b *= scale;
-                t.c *= scale; t.d *= scale;
-                t.tx = view.transform.tx;
-                t.ty = view.transform.ty;
-                view.transform = t;
-                // Centre error in SCREEN coordinates.
-                CGPoint centre = [view convertPoint:
-                    CGPointMake(CGRectGetMidX(view.bounds),
-                                CGRectGetMidY(view.bounds))
-                    toCoordinateSpace:screenSpace];
-                CGFloat dx = want.x - centre.x;
-                CGFloat dy = want.y - centre.y;
-                if (fabs(dx) > 0.5 || fabs(dy) > 0.5) {
-                    // Map the screen-space delta into the
-                    // superview space transform tx/ty live in.
-                    UIView *sup = view.superview;
-                    CGPoint p0 = [sup convertPoint:CGPointZero
-                        fromCoordinateSpace:screenSpace];
-                    CGPoint p1 = [sup convertPoint:
-                        CGPointMake(dx, dy)
-                        fromCoordinateSpace:screenSpace];
-                    t.tx += p1.x - p0.x;
-                    t.ty += p1.y - p0.y;
-                    view.transform = t;
-                }
-                if (firstTouch) {
-                    CGPoint end = [view convertPoint:
-                        CGPointMake(
-                            CGRectGetMidX(view.bounds),
-                            CGRectGetMidY(view.bounds))
-                        toCoordinateSpace:screenSpace];
-                    YZLog(@"manual landscape: menu centred "
-                          @"class=%@ window=%@ bounds=%.0fx%.0f "
-                          @"scale=%.2f centre=%.0f,%.0f "
-                          @"want=%.0f,%.0f",
-                          cls,
-                          NSStringFromClass([window class]),
-                          view.bounds.size.width,
-                          view.bounds.size.height, scale,
-                          end.x, end.y, want.x, want.y);
-                }
+            UIView *platter =
+                [self findMenuPlatterInWindow:window];
+            if (!platter) continue;
+            UIView *container = objc_getAssociatedObject(
+                platter, &kYZMenuContainerKey);
+            if (!container || container == platter) {
+                container = platter;
+                while (container.superview &&
+                       container.superview != window)
+                    container = container.superview;
+            }
+            YZLog(@"menu dismissed for transition "
+                  @"class=%@ window=%@",
+                  NSStringFromClass([platter class]),
+                  NSStringFromClass([window class]));
+            [platter removeFromSuperview];
+            if (container != platter)
+                [container removeFromSuperview];
+        }
+    }
+    [yzTouchedMenus removeAllObjects];
+}
+
+- (void)centreManualLandscapeMenus {
+    UIWindow *host = [self hostWindow];
+    if (!host) return;
+    if (host.bounds.size.width > host.bounds.size.height)
+        return;
+    CGFloat cap = MIN(host.bounds.size.width,
+                      host.bounds.size.height) - 24;
+    for (UIScene *scene in
+         UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]])
+            continue;
+        for (UIWindow *window in
+             ((UIWindowScene *)scene).windows) {
+            if (window.hidden) continue;
+            if ([NSStringFromClass([window class])
+                    containsString:@"Keyboard"])
+                continue;
+            UIView *view =
+                [self findMenuPlatterInWindow:window];
+            if (!view) continue;
+            if (!yzTouchedMenus)
+                yzTouchedMenus =
+                    [NSHashTable weakObjectsHashTable];
+            BOOL firstTouch =
+                ![yzTouchedMenus containsObject:view];
+            [yzTouchedMenus addObject:view];
+            if (view.bounds.size.height > cap + 0.5) {
+                if (!objc_getAssociatedObject(
+                        view, &kYZMenuOrigHeightKey))
+                    objc_setAssociatedObject(
+                        view, &kYZMenuOrigHeightKey,
+                        @(view.bounds.size.height),
+                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CGRect b = view.bounds;
+                b.size.height = cap;
+                view.bounds = b;
+            }
+            CGFloat scale = view.bounds.size.height > cap
+                ? cap / view.bounds.size.height : 1;
+            // v1.8.16: reparent the platter into the host
+            // window and centre it there. v1.8.4-v1.8.15
+            // wrote transform tx/ty inside UIKit's menu
+            // container and the card never moved on device
+            // (identical screenshots, mirrored by shake
+            // direction): the container's layout owns the
+            // platter's centre/transform in its own space.
+            // In the host window there is no competing
+            // layout -- centre is plain window coordinates,
+            // visible-area basis, shake direction irrelevant.
+            // The dimming container stays where UIKit put
+            // it, so tap-outside dismissal still works;
+            // item taps are inside the platter itself.
+            if (view.superview != host) {
+                UIView *container = view;
+                while (container.superview &&
+                       container.superview != window)
+                    container = container.superview;
+                objc_setAssociatedObject(
+                    view, &kYZMenuContainerKey, container,
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [host addSubview:view];
+            }
+            CGAffineTransform t =
+                CGAffineTransformMakeRotation(
+                    self.manualAngle);
+            t.a *= scale; t.b *= scale;
+            t.c *= scale; t.d *= scale;
+            view.transform = t;
+            view.center = CGPointMake(
+                CGRectGetMidX(host.bounds),
+                CGRectGetMidY(host.bounds));
+            if (firstTouch) {
+                YZLog(@"manual landscape: menu reparented "
+                      @"class=%@ from=%@ bounds=%.0fx%.0f "
+                      @"centre=%.0f,%.0f host=%.0fx%.0f",
+                      NSStringFromClass([view class]),
+                      NSStringFromClass([window class]),
+                      view.bounds.size.width,
+                      view.bounds.size.height,
+                      view.center.x, view.center.y,
+                      host.bounds.size.width,
+                      host.bounds.size.height);
             }
         }
     }
 }
 
 - (void)restoreManualLandscapeMenus {
-    for (UIView *view in [yzTouchedMenus allObjects]) {
-        view.transform = CGAffineTransformIdentity;
-        NSNumber *origH = objc_getAssociatedObject(
-            view, &kYZMenuOrigHeightKey);
-        if (origH) {
-            CGRect b = view.bounds;
-            b.size.height = origH.doubleValue;
-            view.bounds = b;
-            objc_setAssociatedObject(
-                view, &kYZMenuOrigHeightKey, nil,
-                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
+    // Shake-back / exit: close the menu outright instead
+    // of un-rotating it in place -- a live menu window
+    // over the crossfade is the flash/chaos path. Guard:
+    // a pooled platter reused by a later portrait menu
+    // must not be closed by the displayTick sweep.
+    UIWindow *host = [self hostWindow];
+    BOOL ours = self.manualLandscape || self.manualExiting;
+    if (!ours) {
+        for (UIView *view in [yzTouchedMenus allObjects])
+            if (view.superview == host) { ours = YES; break; }
     }
-    [yzTouchedMenus removeAllObjects];
+    if (ours) [self dismissOpenSystemMenus];
+    else [yzTouchedMenus removeAllObjects];
 }
 
 - (void)abortManualLandscapeWithReason:(NSString *)reason
@@ -2793,6 +2822,7 @@ static void YZResolveNative(void) {
     // is rotated -90 to sit upright.
     CGFloat angle = (io == UIInterfaceOrientationLandscapeLeft)
         ? M_PI_2 : -M_PI_2;
+    [self dismissOpenSystemMenus];
     NSInteger generation = ++self.nativeReturnGeneration;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     self.nativeReturnActive = YES;
