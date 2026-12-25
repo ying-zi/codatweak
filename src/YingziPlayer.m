@@ -27,8 +27,16 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.5";
+static NSString *const kVersion = @"YingziPlayer v1.8.6";
 static const char kYZPlatterOrigHeightKey;
+// v1.8.6: menu grows UP from the three-dot button (device
+// screenshot): the button sits at the landscape bottom, so
+// v1.8.5's centre clamp still laid the menu out downward
+// from it and off-screen. Now every frame the platter's
+// landscape-top edge is pinned to the top margin and its
+// height is capped to leave the button row clear at the
+// landscape bottom -- the menu opens upward from the button,
+// fully visible, scrolling inside.
 // v1.8.5: manual-landscape menu platter position: cap its
 // height to the landscape height and clamp its centre into
 // the window every frame (v1.8.4 rotated in place once, so
@@ -2221,17 +2229,21 @@ static void YZResolveNative(void) {
 /// only the menu platter card itself turns; containers/
 /// dimming/presentation layers are never touched, so no
 /// turned layer can swallow the tap.
-/// v1.8.5 position fix (device screenshot): the menu is
-/// taller than the portrait window is wide, so rotating it
-/// in place ran its top off the window edge, and the centre
-/// clamp ran only on the first frame, before the platter
-/// reached final size. Now every frame: cap the platter
-/// height to the landscape height (window width minus
-/// margins; the menu scrolls inside, as native landscape
-/// does) and clamp the centre, in window coordinates, so
-/// the whole card stays visible. The centre along the
-/// window's long axis is left where UIKit put it, next to
-/// the three-dot source rect.
+/// v1.8.6 upward-from-button fix (device screenshot): the
+/// three-dot button is at the landscape bottom, so the menu
+/// must open upward from it. v1.8.5 only clamped the centre
+/// into the window, which still laid the card out downward
+/// from the button and off the landscape-bottom edge. Now
+/// every frame, unconditionally: cap the height to the
+/// landscape height minus the top margin and the button row
+/// at the bottom, and pin the centre along the portrait
+/// short axis so the card's landscape-top edge sits at the
+/// top margin and its bottom edge clears the button row.
+/// Which portrait side is landscape-top depends on the
+/// rotation sign: angle +90deg maps landscape-up to portrait
+/// +x, -90deg to portrait -x. The centre along the window's
+/// long axis (landscape horizontal) stays where UIKit put
+/// it, clamped fully visible, next to the button's column.
 - (void)rotateMenuPlatters {
     if (!self.manualLandscape || self.manualEntering ||
         self.manualExiting) return;
@@ -2272,7 +2284,12 @@ static void YZResolveNative(void) {
                         fabs(view.transform.b - want) > 0.01;
                     CGSize win = window.bounds.size;
                     CGFloat margin = 12.0;
-                    CGFloat maxH = win.width - margin * 2.0;
+                    // Leave the button row clear at the
+                    // landscape bottom: the menu opens upward
+                    // from the three-dot button, not over it.
+                    CGFloat buttonRow = 56.0;
+                    CGFloat maxH =
+                        win.width - margin - buttonRow;
                     if (view.bounds.size.height > maxH) {
                         if (!objc_getAssociatedObject(
                                 view, &kYZPlatterOrigHeightKey))
@@ -2293,17 +2310,21 @@ static void YZResolveNative(void) {
                         [sup convertPoint:view.center
                                  toView:window];
                     CGPoint clamped = center;
-                    clamped.x = MAX(size.height / 2.0 + margin,
-                        MIN(win.width - size.height / 2.0 - margin,
-                            clamped.x));
+                    // Pin the landscape-top edge to the top
+                    // margin every frame (unconditional: a
+                    // clamp-only set let UIKit's own layout
+                    // put the card back below the button).
+                    if (self.manualAngle > 0)
+                        clamped.x = win.width - margin -
+                            size.height / 2.0;
+                    else
+                        clamped.x = margin + size.height / 2.0;
                     clamped.y = MAX(size.width / 2.0 + margin,
                         MIN(win.height - size.width / 2.0 - margin,
                             clamped.y));
-                    if (fabs(clamped.x - center.x) > 0.5 ||
-                        fabs(clamped.y - center.y) > 0.5)
-                        view.center =
-                            [window convertPoint:clamped
-                                          toView:sup];
+                    view.center =
+                        [window convertPoint:clamped
+                                      toView:sup];
                     if (firstTurn) {
                         view.transform =
                             CGAffineTransformMakeRotation(
