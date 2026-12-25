@@ -592,6 +592,40 @@ private func thick(_ fnPointer: UInt, _ context: AnyObject)
         return [prev, next]
     }
 
+    /// Host PlayerService sync actions for the native more
+    /// menu (adjustLyricsTiming / setLyricsTiming /
+    /// toggleShuffle / cycleRepeatMode): thick closure with
+    /// the service as self, entry symbol (sync, not Tu).
+    @objc static func playerAction(_ service: AnyObject,
+                                   fnPointer: UInt, arg: Int,
+                                   hasArg: Bool) {
+        guard fnPointer != 0 else { return }
+        let thick = YZThickClosure(
+            fn: fnPointer,
+            context: Unmanaged.passUnretained(service).toOpaque())
+        if hasArg {
+            typealias Fn = @MainActor @convention(swift)
+                (Int) -> Void
+            unsafeBitCast(thick, to: Fn.self)(arg)
+        } else {
+            typealias Fn = @MainActor @convention(swift)
+                () -> Void
+            unsafeBitCast(thick, to: Fn.self)()
+        }
+    }
+
+    @objc static func playerFlags(_ service: AnyObject)
+        -> [String: Any] {
+        var out: [String: Any] = [:]
+        out["shuffle"] = boolValue(childValue(service, "shuffleEnabled"))
+        if let mode = childValue(service, "repeatMode") {
+            out["repeat"] = String(describing: mode)
+        }
+        out["lyricsSteps"] = intValue(
+            childValue(service, "lyricsTimingSteps")) ?? 0
+        return out
+    }
+
     @objc static func isLiked(_ account: AnyObject, trackID: Int) -> Bool {
         guard trackID != 0,
               let stored = childValue(account, "likedTrackIDs") else {
