@@ -27,7 +27,24 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.22";
+static NSString *const kVersion = @"YingziPlayer v1.8.23";
+// v1.8.23: optimal menu-open return, from the two device
+// recordings. No menu: native-landscape shake-back
+// crossfade/rotation is normal. Menu open: return landed
+// on our page, then a dark layer covered the upper screen
+// for ~3s (bottom title/bar still visible) before clearing
+// itself. Root: we removed the platter by hand but left
+// UIKit's dimming sibling inside the shared presentation
+// container; the sweep only matched ContextMenu/MenuPlatter
+// classes and descended past host-holding containers without
+// ever removing the dimming leaf. Fix in one chain: close
+// the menu through UIKit's own UIContextMenuInteraction
+// dismissMenu (never yank the platter out of a container
+// that also holds host UI), wait out its dismissal
+// animation (0.28s) before the return crossfade, then sweep
+// only menu/dimming LEAVES that hold no host UI. Manual-
+// landscape menu direction/position remains untouched
+// (portrait menu there is the accepted original state).
 // v1.8.22: native-landscape menu-open shake-back had NO
 // transition and then four black corners (user, v1.8.21).
 // Menu dismissal / residue sweep climbed to the top
@@ -1349,6 +1366,7 @@ static void YZResolveNative(void) {
 @property (nonatomic, assign) NSInteger nativeReturnGeneration;
 @property (nonatomic, assign) NSTimeInterval nativeReturnDeadline;
 @property (nonatomic, assign) NSTimeInterval backdropRemoveAt;
+@property (nonatomic, assign) NSTimeInterval menuSweepAfter;
 // Portrait hold left by a native-landscape return: host's own
 // forced mask is still landscape, so supported orientations
 // must stay pinned portrait through manual round trips.
@@ -2414,6 +2432,12 @@ static void YZResolveNative(void) {
 /// any context-menu residue every frame while a return or
 /// manual exit is running.
 - (void)sweepContextMenuResidue {
+    // v1.8.23: never sweep while UIKit's own menu dismissal
+    // animation is still running; yanking leaves mid-
+    // animation is what left the controller state behind.
+    if ([NSDate timeIntervalSinceReferenceDate] <
+        self.menuSweepAfter)
+        return;
     for (UIScene *scene in
          UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]])
@@ -2438,26 +2462,20 @@ static void YZResolveNative(void) {
                 NSString *cls =
                     NSStringFromClass([view class]);
                 if ([cls containsString:@"ContextMenu"] ||
-                    [cls containsString:@"MenuPlatter"]) {
-                    UIView *top = view;
-                    while (top.superview &&
-                           top.superview != window)
-                        top = top.superview;
-                    // Never remove a container that also
-                    // holds host UI (v1.8.22: incl. the
-                    // native presented page -- sweeping it
-                    // mid-crossfade killed the transition).
-                    if (top != view &&
-                        [self containerHoldsHostUI:top])
-                        top = view;
-                    if ([self containerHoldsHostUI:top]) {
-                        // Wrapper itself holds host UI:
-                        // never remove it; descend so the
-                        // menu leaf inside is swept alone.
+                    [cls containsString:@"MenuPlatter"] ||
+                    [cls containsString:@"Dimming"]) {
+                    // v1.8.23: remove only LEAVES that hold
+                    // no host UI. A container holding the
+                    // native page is descended into, so its
+                    // dimming/platter children are swept
+                    // alone -- the dimming leaf was the ~3s
+                    // dark upper screen after landing.
+                    if ([self containerHoldsHostUI:view]) {
                         [stack addObjectsFromArray:
                             view.subviews];
                         continue;
                     }
+                    UIView *top = view;
                     static NSTimeInterval lastSweepLog = 0;
                     NSTimeInterval now =
                         [NSDate timeIntervalSinceReferenceDate];
@@ -2510,13 +2528,47 @@ static void YZResolveNative(void) {
                   NSStringFromClass([window class]),
                   NSStringFromClass([container class]),
                   containerSafe);
-            [platter removeFromSuperview];
-            // v1.8.22: only the platter itself when the
-            // container also holds the native page -- the
-            // whole-container removal was the instant,
-            // transition-less shake-back.
-            if (containerSafe)
+            // v1.8.23: close through UIKit itself first.
+            // Removing the platter by hand left the menu
+            // controller believing the menu was still open,
+            // and its dimming layer came back over our page
+            // after landing. dismissMenu runs the real
+            // dismissal and clears that state.
+            NSInteger dismissed = 0;
+            NSMutableArray<UIView *> *istack =
+                [NSMutableArray arrayWithArray:window.subviews];
+            while (istack.count) {
+                UIView *iv = istack.lastObject;
+                [istack removeLastObject];
+                if (iv == self.bar ||
+                    iv == self.playerVC.view ||
+                    iv == self.transitionCover)
+                    continue;
+                for (id interaction in iv.interactions) {
+                    if ([interaction isKindOfClass:
+                            [UIContextMenuInteraction class]] &&
+                        [interaction respondsToSelector:
+                            @selector(dismissMenu)]) {
+                        [interaction dismissMenu];
+                        dismissed++;
+                    }
+                }
+                [istack addObjectsFromArray:iv.subviews];
+            }
+            YZLog(@"menu dismissMenu interactions=%ld "
+                  @"containerSafe=%d",
+                  (long)dismissed, containerSafe);
+            if (containerSafe) {
+                // Menu lives in its own container/window:
+                // removing it whole is the clean close that
+                // already worked on the manual path.
+                [platter removeFromSuperview];
                 [container removeFromSuperview];
+            }
+            // Unsafe container (shares the native page):
+            // touch nothing here. UIKit dismissal above
+            // plus the leaf sweep after it settles clears
+            // platter + dimming without yanking host UI.
             // v1.8.17: the emptied menu window stayed alive
             // and key, then rotated with the interface on
             // shake-back -- the four black corners turning
@@ -2929,6 +2981,8 @@ static void YZResolveNative(void) {
     self.nativeReturnAngle = angle;
     self.nativeReturnDeadline = now + 6.0;
     self.backdropRemoveAt = now + 6.0;
+    // Sweep only after UIKit's menu dismissal settles.
+    self.menuSweepAfter = menuWasOpen ? now + 0.28 : 0;
     self.manualIgnoreGeometryUntil = now + 0.65;
     YZLog(@"native return: start io=%ld angle=%.2f "
           @"menuWasOpen=%d", (long)io, angle, menuWasOpen);
@@ -3077,18 +3131,19 @@ static void YZResolveNative(void) {
         }];
     };
     if (menuWasOpen) {
-        // One presented frame with the menu gone before the
-        // crossfade starts (v1.8.22): starting it in the
-        // same runloop as the platter removal let the
-        // layout pass swallow the animation, so the return
-        // looked instant. 50ms is imperceptible; the 0.30s
-        // crossfade then runs visibly, same as no-menu.
+        // v1.8.23: let UIKit finish dismissing the menu
+        // (its own ~0.25s animation, native page still
+        // visible underneath) before the return crossfade.
+        // Same order a user closing the menu then shaking
+        // would produce; no-menu path is unchanged.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(0.05 * NSEC_PER_SEC)),
+            (int64_t)(0.28 * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
             if (self.nativeReturnGeneration == generation &&
-                self.nativeReturnActive)
+                self.nativeReturnActive) {
+                [self sweepContextMenuResidue];
                 startCrossfade();
+            }
         });
     } else {
         startCrossfade();
