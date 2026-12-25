@@ -27,7 +27,22 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.21";
+static NSString *const kVersion = @"YingziPlayer v1.8.22";
+// v1.8.22: native-landscape menu-open shake-back had NO
+// transition and then four black corners (user, v1.8.21).
+// Menu dismissal / residue sweep climbed to the top
+// container and removed it whole; when the menu lives in
+// the same presentation container as the native page,
+// that yanked the native page off screen instantly, so
+// the 0.30s crossfade ran on an invisible view. Both now
+// refuse to remove any container holding host UI (tabs /
+// presented chain / our page / bar), removing only the
+// platter itself then. The backdrop keep-above logic also
+// brought our page to the very front every frame, above
+// the fading native page; it now only lifts page/bar
+// above the backdrop. Backdrop outlives landing by 0.8s
+// (was 0.35s, removed mid-rotation = black corners).
+// Menu direction/position still untouched (v1.8.21).
 // v1.8.21: ALL three-dot menu direction/position handling
 // removed (user decision after v1.8.3-v1.8.20 never moved
 // the card on device). The system menu in manual landscape
@@ -1160,7 +1175,8 @@ static void YZResolveNative(void) {
 
 @interface YZPlugin : NSObject <UIGestureRecognizerDelegate>
 - (void)sweepContextMenuResidue;
-- (void)dismissOpenSystemMenus;
+- (BOOL)dismissOpenSystemMenus;
+- (BOOL)containerHoldsHostUI:(UIView *)top;
 @property (nonatomic, weak) UITabBarController *tabs;
 @property (nonatomic, strong) UIView *bar;
 @property (nonatomic, assign) CGFloat barDiameter;
@@ -1832,10 +1848,24 @@ static void YZResolveNative(void) {
         [self sweepContextMenuResidue];
     if (window && [window viewWithTag:7998] &&
         self.playerVC.view.superview == window) {
-        // Backdrop must never cover the page itself.
-        [window bringSubviewToFront:self.playerVC.view];
-        if (self.bar.superview == window)
-            [window bringSubviewToFront:self.bar];
+        // Backdrop must never cover the page itself -- but
+        // only lift page/bar above the BACKDROP (v1.8.22).
+        // bringSubviewToFront put the opaque portrait page
+        // above the native page for the whole return
+        // crossfade, so the fade ran underneath it and the
+        // shake-back looked instant with no transition.
+        UIView *backdrop = [window viewWithTag:7998];
+        NSArray<UIView *> *subs = window.subviews;
+        if ([subs indexOfObject:self.playerVC.view] <
+            [subs indexOfObject:backdrop])
+            [window insertSubview:self.playerVC.view
+                     aboveSubview:backdrop];
+        subs = window.subviews;
+        if (self.bar.superview == window &&
+            [subs indexOfObject:self.bar] <
+            [subs indexOfObject:backdrop])
+            [window insertSubview:self.bar
+                     aboveSubview:self.playerVC.view];
         if (self.transitionCover &&
             self.transitionCover.superview == window)
             [window bringSubviewToFront:self.transitionCover];
@@ -2336,6 +2366,46 @@ static void YZResolveNative(void) {
     return best ?: fallback;
 }
 
+/// v1.8.22: does this top-level container also hold host
+/// UI? The system menu can live inside the same
+/// presentation container as the native player page;
+/// removing that container whole yanked the native page
+/// off screen instantly (no crossfade, then black
+/// corners). Menu cleanup may only remove a container
+/// that holds nothing but the menu itself.
+- (BOOL)containerHoldsHostUI:(UIView *)top {
+    if (!top) return YES;
+    NSMutableArray<UIView *> *anchors =
+        [NSMutableArray array];
+    if (self.tabs.view) [anchors addObject:self.tabs.view];
+    if (self.bar) [anchors addObject:self.bar];
+    if (self.playerVC.view)
+        [anchors addObject:self.playerVC.view];
+    if (self.manualNativeVC.view)
+        [anchors addObject:self.manualNativeVC.view];
+    if (self.transitionCover)
+        [anchors addObject:self.transitionCover];
+    if (self.manualSnapshot)
+        [anchors addObject:self.manualSnapshot];
+    UIWindow *window = [self hostWindow];
+    UIViewController *vc = window.rootViewController;
+    while (vc) {
+        if (vc.view) [anchors addObject:vc.view];
+        vc = vc.presentedViewController;
+    }
+    vc = self.tabs.presentedViewController;
+    while (vc) {
+        if (vc.view) [anchors addObject:vc.view];
+        vc = vc.presentedViewController;
+    }
+    for (UIView *anchor in anchors) {
+        if (anchor == top ||
+            [anchor isDescendantOfView:top])
+            return YES;
+    }
+    return NO;
+}
+
 /// v1.8.20: after we remove the platter/container to close
 /// a menu for a shake transition, UIKit's context-menu
 /// controller can re-add its dimming container during the
@@ -2374,17 +2444,20 @@ static void YZResolveNative(void) {
                            top.superview != window)
                         top = top.superview;
                     // Never remove a container that also
-                    // holds the host UI / player page.
-                    if ((self.tabs.view &&
-                         [top.subviews containsObject:
-                             self.tabs.view]) ||
-                        [view isDescendantOfView:
-                             self.tabs.view] ||
-                        (self.playerVC.view &&
-                         [self.playerVC.view
-                             isDescendantOfView:top] &&
-                         top != view))
+                    // holds host UI (v1.8.22: incl. the
+                    // native presented page -- sweeping it
+                    // mid-crossfade killed the transition).
+                    if (top != view &&
+                        [self containerHoldsHostUI:top])
                         top = view;
+                    if ([self containerHoldsHostUI:top]) {
+                        // Wrapper itself holds host UI:
+                        // never remove it; descend so the
+                        // menu leaf inside is swept alone.
+                        [stack addObjectsFromArray:
+                            view.subviews];
+                        continue;
+                    }
                     static NSTimeInterval lastSweepLog = 0;
                     NSTimeInterval now =
                         [NSDate timeIntervalSinceReferenceDate];
@@ -2409,7 +2482,8 @@ static void YZResolveNative(void) {
 /// underneath -- the diagonal chaos/flash (user video).
 /// Removing the platter and its top container is a clean
 /// visual close; UIKit rebuilds both on the next tap.
-- (void)dismissOpenSystemMenus {
+- (BOOL)dismissOpenSystemMenus {
+    BOOL found = NO;
     for (UIScene *scene in
          UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]])
@@ -2423,16 +2497,25 @@ static void YZResolveNative(void) {
             UIView *platter =
                 [self findMenuPlatterInWindow:window];
             if (!platter) continue;
+            found = YES;
             UIView *container = platter;
             while (container.superview &&
                    container.superview != window)
                 container = container.superview;
+            BOOL containerSafe = container != platter &&
+                ![self containerHoldsHostUI:container];
             YZLog(@"menu dismissed for transition "
-                  @"class=%@ window=%@",
+                  @"class=%@ window=%@ container=%@ safe=%d",
                   NSStringFromClass([platter class]),
-                  NSStringFromClass([window class]));
+                  NSStringFromClass([window class]),
+                  NSStringFromClass([container class]),
+                  containerSafe);
             [platter removeFromSuperview];
-            if (container != platter)
+            // v1.8.22: only the platter itself when the
+            // container also holds the native page -- the
+            // whole-container removal was the instant,
+            // transition-less shake-back.
+            if (containerSafe)
                 [container removeFromSuperview];
             // v1.8.17: the emptied menu window stayed alive
             // and key, then rotated with the interface on
@@ -2445,6 +2528,7 @@ static void YZResolveNative(void) {
             }
         }
     }
+    return found;
 }
 
 - (void)abortManualLandscapeWithReason:(NSString *)reason
@@ -2837,7 +2921,7 @@ static void YZResolveNative(void) {
     // is rotated -90 to sit upright.
     CGFloat angle = (io == UIInterfaceOrientationLandscapeLeft)
         ? M_PI_2 : -M_PI_2;
-    [self dismissOpenSystemMenus];
+    BOOL menuWasOpen = [self dismissOpenSystemMenus];
     NSInteger generation = ++self.nativeReturnGeneration;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     self.nativeReturnActive = YES;
@@ -2846,8 +2930,8 @@ static void YZResolveNative(void) {
     self.nativeReturnDeadline = now + 6.0;
     self.backdropRemoveAt = now + 6.0;
     self.manualIgnoreGeometryUntil = now + 0.65;
-    YZLog(@"native return: start io=%ld angle=%.2f",
-          (long)io, angle);
+    YZLog(@"native return: start io=%ld angle=%.2f "
+          @"menuWasOpen=%d", (long)io, angle, menuWasOpen);
     // Custom player as restore overlay, portrait-sized and
     // rotated upright under the native page, fading in.
     [self ensurePlayerVC];
@@ -2958,8 +3042,12 @@ static void YZResolveNative(void) {
     // library page starts turning ~0.6s, settled ~0.9s),
     // same as the manual path now; the system
     // rotation that follows is the same native ~0.3s.
+    void (^startCrossfade)(void) = ^{
+    YZLog(@"native return: crossfade start menuWasOpen=%d",
+          menuWasOpen);
     [UIView animateWithDuration:0.30 delay:0
-        options:UIViewAnimationOptionCurveEaseInOut
+        options:UIViewAnimationOptionCurveEaseInOut |
+            UIViewAnimationOptionBeginFromCurrentState
         animations:^{
             vc.view.transform =
                 CGAffineTransformMakeRotation(angle);
@@ -2987,6 +3075,24 @@ static void YZResolveNative(void) {
             [s requestPortraitGeometryWithGeneration:generation
                                                attempt:0];
         }];
+    };
+    if (menuWasOpen) {
+        // One presented frame with the menu gone before the
+        // crossfade starts (v1.8.22): starting it in the
+        // same runloop as the platter removal let the
+        // layout pass swallow the animation, so the return
+        // looked instant. 50ms is imperceptible; the 0.30s
+        // crossfade then runs visibly, same as no-menu.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.05 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            if (self.nativeReturnGeneration == generation &&
+                self.nativeReturnActive)
+                startCrossfade();
+        });
+    } else {
+        startCrossfade();
+    }
 }
 
 - (void)requestPortraitGeometryWithGeneration:(NSInteger)generation
@@ -3492,8 +3598,12 @@ static void YZResolveNative(void) {
             self.bar.hidden = NO;
             self.manualIgnoreGeometryUntil =
                 [NSDate timeIntervalSinceReferenceDate] + 0.25;
+            // 0.8s, not 0.35s (v1.8.22): bounds flip at
+            // rotation START, so 0.35s removed the square
+            // backdrop mid-rotation -- the four black
+            // corners cutting in after landing.
             self.backdropRemoveAt =
-                [NSDate timeIntervalSinceReferenceDate] + 0.35;
+                [NSDate timeIntervalSinceReferenceDate] + 0.8;
             YZLog(@"native return: landed portrait");
         }
         id svc = YZPlayerService();
