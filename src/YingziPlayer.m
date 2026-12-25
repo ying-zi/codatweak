@@ -27,11 +27,16 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.18";
-static const char kYZMenuOrigHeightKey;
+static NSString *const kVersion = @"YingziPlayer v1.8.19";
 static const char kYZMenuContainerKey;
 static NSHashTable *yzTouchedMenus = nil;
-static NSHashTable *yzShiftedMenuWindows = nil;
+// v1.8.19: menu card reparented to host window dead
+// centre (v1.8.17/18 skipped the host window where the
+// platter actually lives, so positioning never ran);
+// backdrop re-centred every frame (its landscape centre
+// went stale when bounds swapped, exposing black
+// corners); menu logging now records search census,
+// found/centred/verify lines and the version at launch.
 // v1.8.15: menu handling rolled back to the v1.8.2 initial
 // state (no menu code at all) and rewritten as ONE clean
 // mechanism; v1.8.3-v1.8.14 layered container rotation,
@@ -1833,6 +1838,20 @@ static void YZResolveNative(void) {
         UIView *backdrop = [window viewWithTag:7998];
         if (backdrop) [backdrop removeFromSuperview];
     }
+    if (window) {
+        // v1.8.19: square backdrop must stay centred on the
+        // CURRENT window bounds. It was centred once in
+        // landscape coordinates; when bounds swapped to
+        // portrait its centre stayed at the landscape point
+        // (426,196 vs 196,426), so the square sat offset and
+        // the rotation exposed black corners. Re-centre
+        // every frame while it exists.
+        UIView *backdrop = [window viewWithTag:7998];
+        if (backdrop)
+            backdrop.center = CGPointMake(
+                CGRectGetMidX(window.bounds),
+                CGRectGetMidY(window.bounds));
+    }
     if (self.manualLandscape && !self.manualEntering &&
         !self.manualExiting)
         [self centreManualLandscapeMenus];
@@ -2372,117 +2391,156 @@ static void YZResolveNative(void) {
 }
 
 - (void)centreManualLandscapeMenus {
-    // v1.8.17: move the menu WINDOW, never the platter.
-    // UIKit already rotates the card with the rotated
-    // source view (that part always looked right); what
-    // is wrong is only where it anchors it -- at the
-    // button, in portrait coordinates, half off-screen,
-    // mirrored by shake direction. Reparenting/centre/
-    // transform writes on the platter inside UIKit's
-    // container never survived (v1.8.4-v1.8.16 identical
-    // screenshots), and the hostWindow misidentification
-    // meant this often never ran at all. The window's
-    // centre/transform are ours: shift the whole menu
-    // window so the card's measured screen centre lands
-    // on the host centre, scaling the window down if the
-    // card is taller than the landscape height. Layout
-    // and hit-testing inside the window are untouched,
-    // so taps, scrolling and tap-outside keep working.
+    // v1.8.19 deep check of why v1.8.3-v1.8.18 never moved
+    // the card: rotation worked since v1.8.4 (platter found,
+    // transform sticks), position never did. v1.8.17/18
+    // then skipped the HOST window entirely while shifting
+    // "the menu window" -- but v1.8.4 searched every window
+    // except TextEffects/Keyboard and rotated the card, so
+    // the platter lives in the host window's presentation
+    // container, not in a separate menu window. Skipping
+    // host meant the function found nothing, every frame:
+    // menu back to portrait, identical screenshots.
+    // Centre/transform writes inside UIKit's container
+    // also never survived its layout (v1.8.5-v1.8.16).
+    // So: take the card OUT of the container and make it a
+    // direct subview of the host window. A window does not
+    // layout its subviews (autoresizing off), so centre +
+    // rotation + height cap are simply ours, in plain
+    // portrait window coordinates, dead centre of the
+    // visible screen either shake direction. The dimming
+    // container stays where UIKit put it, so tap-outside
+    // still dismisses; taps/scroll inside the card are
+    // ordinary hit-testing. Original container is kept in
+    // an associated object so dismiss can remove both.
     UIWindow *host = [self hostWindow];
     if (!host) return;
     CGFloat cap = MIN(host.bounds.size.width,
                       host.bounds.size.height) - 24;
-    id<UICoordinateSpace> screen =
-        UIScreen.mainScreen.coordinateSpace;
-    CGPoint want = [host convertPoint:
-        CGPointMake(CGRectGetMidX(host.bounds),
-                    CGRectGetMidY(host.bounds))
-        toCoordinateSpace:screen];
+    UIView *view = nil;
+    UIWindow *menuWindow = nil;
+    NSMutableString *windowSummary = [NSMutableString string];
     for (UIScene *scene in
          UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]])
             continue;
         for (UIWindow *window in
              ((UIWindowScene *)scene).windows) {
-            if (window == host) continue;
-            if ([NSStringFromClass([window class])
-                    containsString:@"Keyboard"])
-                continue;
-            UIView *view = window.hidden ? nil :
-                [self findMenuPlatterInWindow:window];
-            if (!view) {
-                // Menu closed: undo our shift/scale so the
-                // pooled window is pristine for the next
-                // (possibly native/portrait) menu.
-                if ([yzShiftedMenuWindows containsObject:window]) {
-                    [yzShiftedMenuWindows removeObject:window];
-                    window.transform = CGAffineTransformIdentity;
-                    window.center = want;
-                }
-                continue;
-            }
-            if (!yzShiftedMenuWindows)
-                yzShiftedMenuWindows =
-                    [NSHashTable weakObjectsHashTable];
-            [yzShiftedMenuWindows addObject:window];
-            if (!yzTouchedMenus)
-                yzTouchedMenus =
-                    [NSHashTable weakObjectsHashTable];
-            BOOL firstTouch =
-                ![yzTouchedMenus containsObject:view];
-            [yzTouchedMenus addObject:view];
-            // v1.8.18: rotation was OURS all along (platter
-            // transform, v1.8.4-v1.8.15); v1.8.17 dropped it
-            // assuming UIKit rotated the card, and the menu
-            // came back portrait (user screenshot). Rotate
-            // the card with the native page, cap its height
-            // to the landscape height (internal scroll, like
-            // native), then shift the WINDOW to centre the
-            // measured footprint. Cap axis: after rotation
-            // the card's height runs along portrait x, so
-            // bounds height is the axis to cap, not foot
-            // height (v1.8.17 checked the wrong axis and
-            // never capped).
-            NSNumber *origH = objc_getAssociatedObject(
-                view, &kYZMenuOrigHeightKey);
-            if (!origH) {
-                origH = @(view.bounds.size.height);
-                objc_setAssociatedObject(view,
-                    &kYZMenuOrigHeightKey, origH,
-                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            CGFloat wantH = MIN(origH.doubleValue, cap);
-            if (fabs(view.bounds.size.height - wantH) > 0.5) {
-                CGRect b = view.bounds;
-                b.size.height = wantH;
-                view.bounds = b;
-            }
-            view.transform = CGAffineTransformMakeRotation(
-                self.manualAngle);
-            CGRect foot = [view convertRect:view.bounds
-                          toCoordinateSpace:screen];
-            CGPoint centre = CGPointMake(
-                CGRectGetMidX(foot), CGRectGetMidY(foot));
-            CGPoint delta = CGPointMake(
-                want.x - centre.x, want.y - centre.y);
-            if (fabs(delta.x) > 0.5 || fabs(delta.y) > 0.5) {
-                // Window centre lives in screen coordinates;
-                // shifting it shifts the card by the same.
-                window.center = CGPointMake(
-                    window.center.x + delta.x,
-                    window.center.y + delta.y);
-            }
-            if (firstTouch) {
-                YZLog(@"manual landscape: menu window shifted "
-                      @"class=%@ window=%@ foot=%.0fx%.0f@%.0f,%.0f "
-                      @"want=%.0f,%.0f delta=%.0f,%.0f",
-                      NSStringFromClass([view class]),
-                      NSStringFromClass([window class]),
-                      foot.size.width, foot.size.height,
-                      centre.x, centre.y, want.x, want.y,
-                      delta.x, delta.y);
+            NSString *wname =
+                NSStringFromClass([window class]);
+            [windowSummary appendFormat:@"%@:%.0fx%.0f%@%@ ",
+                wname, window.bounds.size.width,
+                window.bounds.size.height,
+                window.hidden ? @"(hidden)" : @"",
+                window.isKeyWindow ? @"(key)" : @""];
+            if ([wname containsString:@"Keyboard"]) continue;
+            if (!view && !window.hidden) {
+                view = [self findMenuPlatterInWindow:window];
+                if (view) menuWindow = window;
             }
         }
+    }
+    if (!view) {
+        // Menu closed normally: forget touched platters so a
+        // pooled card reopening logs/verifies again instead
+        // of being silently treated as already handled.
+        if (yzTouchedMenus.count)
+            [yzTouchedMenus removeAllObjects];
+        // Log mechanism fix: earlier versions logged only on
+        // first touch and never when nothing was found, so
+        // "identical screenshots" carried no evidence of
+        // whether search ran at all. Throttled window census
+        // while in manual landscape with no platter found.
+        static NSTimeInterval lastNoneLog = 0;
+        NSTimeInterval now =
+            [NSDate timeIntervalSinceReferenceDate];
+        if (now - lastNoneLog > 2.0) {
+            lastNoneLog = now;
+            YZLog(@"menu search: no platter, windows=[%@] "
+                  @"host=%@ %.0fx%.0f",
+                  windowSummary,
+                  NSStringFromClass([host class]),
+                  host.bounds.size.width,
+                  host.bounds.size.height);
+        }
+        return;
+    }
+    if (!yzTouchedMenus)
+        yzTouchedMenus = [NSHashTable weakObjectsHashTable];
+    BOOL firstTouch = ![yzTouchedMenus containsObject:view];
+    [yzTouchedMenus addObject:view];
+    if (firstTouch) {
+        YZLog(@"menu found class=%@ window=%@ superview=%@ "
+              @"bounds=%.0fx%.0f centre=%.0f,%.0f "
+              @"transform.b=%.2f host=%.0fx%.0f angle=%.2f",
+              NSStringFromClass([view class]),
+              NSStringFromClass([menuWindow class]),
+              NSStringFromClass([view.superview class]),
+              view.bounds.size.width,
+              view.bounds.size.height,
+              view.center.x, view.center.y,
+              view.transform.b,
+              host.bounds.size.width,
+              host.bounds.size.height,
+              self.manualAngle);
+    }
+    if (view.superview != host) {
+        UIView *container = view;
+        while (container.superview &&
+               container.superview != menuWindow)
+            container = container.superview;
+        if (container != view)
+            objc_setAssociatedObject(view,
+                &kYZMenuContainerKey, container,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [host addSubview:view];
+    }
+    view.autoresizingMask = UIViewAutoresizingNone;
+    // Cap only, never force a height back up: submenu
+    // platters legitimately change height, and UIKit
+    // still owns the card's internal layout.
+    if (view.bounds.size.height > cap) {
+        CGRect b = view.bounds;
+        b.size.height = cap;
+        view.bounds = b;
+    }
+    view.center = CGPointMake(CGRectGetMidX(host.bounds),
+                              CGRectGetMidY(host.bounds));
+    view.transform =
+        CGAffineTransformMakeRotation(self.manualAngle);
+    [host bringSubviewToFront:view];
+    if (firstTouch) {
+        // Verify in the same runloop what we just wrote, and
+        // again after UIKit layout has had its chance: the
+        // pair of lines shows whether the write sticks.
+        CGRect foot = [view convertRect:view.bounds
+                               toView:host];
+        YZLog(@"menu centred foot=%.0fx%.0f@%.0f,%.0f "
+              @"want=%.0f,%.0f",
+              foot.size.width, foot.size.height,
+              CGRectGetMidX(foot), CGRectGetMidY(foot),
+              CGRectGetMidX(host.bounds),
+              CGRectGetMidY(host.bounds));
+        __weak UIView *weakView = view;
+        __weak UIWindow *weakHost = host;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.35 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            UIView *v = weakView;
+            UIWindow *h = weakHost;
+            if (!v || !h || !v.superview) {
+                YZLog(@"menu verify: platter gone");
+                return;
+            }
+            CGRect f = [v convertRect:v.bounds toView:h];
+            YZLog(@"menu verify superview=%@ "
+                  @"foot=%.0fx%.0f@%.0f,%.0f "
+                  @"transform.b=%.2f",
+                  NSStringFromClass([v.superview class]),
+                  f.size.width, f.size.height,
+                  CGRectGetMidX(f), CGRectGetMidY(f),
+                  v.transform.b);
+        });
     }
 }
 
@@ -6980,7 +7038,7 @@ static void YZInit(void) {
                   [path containsString:@"LiveContainer"];
     if (!isCoda) return;
     NSLog(@"%@ loaded", kVersion);
-    YZLog(@"constructor: installing tab controller overrides");
+    YZLog(@"constructor: %@ installing tab controller overrides", kVersion);
     Method method = class_getInstanceMethod(
         [MPNowPlayingInfoCenter class],
         @selector(setNowPlayingInfo:));
