@@ -601,6 +601,50 @@ private func thick(_ fnPointer: UInt, _ context: AnyObject)
         return (set as? Set<Int>)?.contains(trackID) ?? false
     }
 
+    /// Host AccountStore.bootstrap / refreshLibrary(force:).
+    /// First entry into the player can precede the host's own
+    /// launch bootstrap finishing (user, v1.7.1: favorite panel
+    /// entries changed after visiting the library tab, because
+    /// the libraries had not loaded yet). Native refreshLibrary
+    /// also refreshes every other platform (AggregateMode) and
+    /// is gated (300s) when force is false, so opening the
+    /// favorite panel can safely ask for the data and rebuild
+    /// when it lands. The earlier crash blamed on this call was
+    /// the async-entry-address bug fixed in v1.7.1 (Tu symbols).
+    @objc static func refreshLibrary(_ account: AnyObject,
+                                     bootstrapFnPointer: UInt,
+                                     refreshFnPointer: UInt,
+                                     completion: @escaping () -> Void) {
+        let bootstrapped = boolValue(childValue(account, "isBootstrapped"))
+        typealias BootstrapFn = @MainActor @convention(swift)
+            () async -> Void
+        typealias RefreshFn = @MainActor @convention(swift)
+            (Bool) async -> Void
+        if !bootstrapped, bootstrapFnPointer != 0 {
+            let fn = unsafeBitCast(
+                YZThickClosure(fn: bootstrapFnPointer,
+                    context: Unmanaged.passUnretained(account)
+                        .toOpaque()), to: BootstrapFn.self)
+            Task { @MainActor in
+                _ = account
+                await fn()
+                completion()
+            }
+        } else if refreshFnPointer != 0 {
+            let fn = unsafeBitCast(
+                YZThickClosure(fn: refreshFnPointer,
+                    context: Unmanaged.passUnretained(account)
+                        .toOpaque()), to: RefreshFn.self)
+            Task { @MainActor in
+                _ = account
+                await fn(false)
+                completion()
+            }
+        } else {
+            completion()
+        }
+    }
+
     /// Host AccountStore.toggleLike — updates liked set, toasts and
     /// Now Playing like state itself.
     @objc static func toggleLike(_ account: AnyObject, trackID: Int,
