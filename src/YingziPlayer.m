@@ -27,9 +27,26 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.13";
+static NSString *const kVersion = @"YingziPlayer v1.8.14";
 static const char kYZMenuContainerOrigKey;
 static NSHashTable *yzMenuContainers = nil;
+// v1.8.14: menu position IDENTICAL again on device
+// (2026-12-25 15:10, same two shots). Evidence chain:
+// rotation (transform) has stuck since v1.8.4, so the
+// platter IS found and reached; centre/bounds writes
+// never survive -- UIKit menu layout re-sets the
+// platter frame from its anchor after our tick, before
+// render, every frame. Fighting the platter itself is
+// the dead end (v1.8.5-v1.8.13). New approach: never
+// position the platter; translate its top-level
+// container (direct subview of the window) by the
+// footprint-centre delta to screen centre. UIKit
+// manages the platter inside the container, not the
+// container's own transform, so the shift survives
+// layout. No container rotation/bounds/setNeedsLayout
+// (v1.8.3/v1.8.9 tap deaths), dimming layer just rides
+// along. Ancestor chain logged once per container so
+// the device log proves what was actually moved.
 // v1.8.13: earpiece-left vs earpiece-right device shots
 // (2026-12-25 15:03/15:04) show the menu mirrored off
 // opposite edges, height uncapped -- v1.8.12 centred on
@@ -2511,12 +2528,8 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                 if (!CGAffineTransformEqualToTransform(
                         cur, base))
                     view.transform = base;
-                // Measured footprint in window coords.
-                // Rotated card: footprint w/h are the
-                // bounds h/w swapped.
                 // Footprint and target in screen (window-
-                // base) coordinates: convertRect:toView:nil
-                // leaves every window's own geometry behind.
+                // base) coordinates.
                 CGRect foot = [view convertRect:view.bounds
                                          toView:nil];
                 CGPoint centre = CGPointMake(
@@ -2525,71 +2538,77 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                     CGPointMake(CGRectGetMidX(host.bounds),
                                 CGRectGetMidY(host.bounds))
                     toView:nil];
-                if (fabs(want.x - centre.x) < 0.5 &&
-                    fabs(want.y - centre.y) < 0.5)
-                    continue;
-                // Move via transform translation, measured
-                // empirically: probe tx/ty, solve how the
-                // footprint centre moves in window coords,
-                // iterate twice in this call. No container
-                // or dimming layer is touched, and nothing
-                // here calls setNeedsLayout, so no layout
-                // loop can starve the tap.
-                for (int iter = 0; iter < 2; iter++) {
-                    CGRect f0 = [view convertRect:view.bounds
-                                           toView:nil];
-                    CGPoint c0 = CGPointMake(
-                        CGRectGetMidX(f0), CGRectGetMidY(f0));
-                    CGFloat dx = want.x - c0.x;
-                    CGFloat dy = want.y - c0.y;
-                    if (fabs(dx) < 0.5 && fabs(dy) < 0.5)
-                        break;
-                    CGAffineTransform t0 = view.transform;
-                    CGAffineTransform tp = t0;
-                    tp.tx += 10;
-                    view.transform = tp;
-                    CGRect fx = [view convertRect:view.bounds
-                                           toView:nil];
-                    tp = t0;
-                    tp.ty += 10;
-                    view.transform = tp;
-                    CGRect fy = [view convertRect:view.bounds
-                                           toView:nil];
-                    view.transform = t0;
-                    CGFloat axx = (CGRectGetMidX(fx) - c0.x) / 10.0;
-                    CGFloat axy = (CGRectGetMidY(fx) - c0.y) / 10.0;
-                    CGFloat ayx = (CGRectGetMidX(fy) - c0.x) / 10.0;
-                    CGFloat ayy = (CGRectGetMidY(fy) - c0.y) / 10.0;
-                    CGFloat det = axx * ayy - axy * ayx;
-                    if (fabs(det) < 0.0001) break;
-                    CGFloat dtx = (dx * ayy - dy * ayx) / det;
-                    CGFloat dty = (axx * dy - axy * dx) / det;
-                    CGAffineTransform t = view.transform;
-                    t.tx += dtx;
-                    t.ty += dty;
-                    view.transform = t;
-                }
-                // Verify on screen; second channel if the
-                // translation did not land it: nudge centre
-                // by the delta converted into superview
-                // coordinates (tick reapplies every frame).
-                CGRect fEnd = [view convertRect:view.bounds
-                                         toView:nil];
-                CGPoint cEnd = CGPointMake(
-                    CGRectGetMidX(fEnd), CGRectGetMidY(fEnd));
-                if ((fabs(want.x - cEnd.x) > 2 ||
-                     fabs(want.y - cEnd.y) > 2) &&
-                    view.superview) {
-                    CGPoint wantSuper = [view.superview
-                        convertPoint:want fromView:nil];
-                    CGPoint cSuper = [view.superview
-                        convertPoint:cEnd fromView:nil];
-                    CGPoint ctr = view.center;
-                    ctr.x += wantSuper.x - cSuper.x;
-                    ctr.y += wantSuper.y - cSuper.y;
-                    view.center = ctr;
+                // Top-level container holding the platter:
+                // direct subview of the window. Translate
+                // IT, never the platter (see v1.8.14 note).
+                UIView *container = view;
+                while (container.superview &&
+                       container.superview != window)
+                    container = container.superview;
+                if (container.superview != window)
+                    container = nil;
+                // Never shift a container that also holds
+                // the host UI (native page / bar / player):
+                // that would move the whole interface.
+                if (container &&
+                    ((excluded &&
+                      [excluded isDescendantOfView:container]) ||
+                     (self.bar &&
+                      [self.bar isDescendantOfView:container]) ||
+                     (self.playerVC.view &&
+                      [self.playerVC.view
+                          isDescendantOfView:container])))
+                    container = nil;
+                CGRect fEnd = foot;
+                if (container &&
+                    (fabs(want.x - centre.x) > 0.5 ||
+                     fabs(want.y - centre.y) > 0.5)) {
+                    if (!objc_getAssociatedObject(
+                            container,
+                            &kYZMenuContainerOrigKey)) {
+                        objc_setAssociatedObject(
+                            container,
+                            &kYZMenuContainerOrigKey,
+                            @[NSStringFromCGRect(
+                                  container.bounds),
+                              NSStringFromCGPoint(
+                                  container.center),
+                              NSStringFromCGAffineTransform(
+                                  container.transform)],
+                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        if (!yzMenuContainers)
+                            yzMenuContainers =
+                                [NSHashTable
+                                    weakObjectsHashTable];
+                        [yzMenuContainers addObject:container];
+                        NSMutableString *chain =
+                            [NSMutableString string];
+                        for (UIView *v = view; v;
+                             v = v.superview) {
+                            [chain appendFormat:
+                                @"%@(%.0fx%.0f) < ",
+                                NSStringFromClass([v class]),
+                                v.bounds.size.width,
+                                v.bounds.size.height];
+                            if (v == window) break;
+                        }
+                        YZLog(@"manual landscape: menu "
+                              @"container translate %@",
+                              chain);
+                    }
+                    CGAffineTransform ct = container.transform;
+                    if (fabs(ct.b) < 0.01 &&
+                        fabs(ct.c) < 0.01 &&
+                        fabs(ct.a - 1) < 0.01 &&
+                        fabs(ct.d - 1) < 0.01) {
+                        // Container superview is the window;
+                        // tx/ty are window coordinates.
+                        ct.tx += want.x - centre.x;
+                        ct.ty += want.y - centre.y;
+                        container.transform = ct;
+                    }
                     fEnd = [view convertRect:view.bounds
-                                       toView:nil];
+                                      toView:nil];
                 }
                 static NSTimeInterval lastCentreLog = 0;
                 NSTimeInterval nowLog =
@@ -2597,14 +2616,13 @@ static void YZInstallPlatterLayoutHook(Class cls) {
                 if (nowLog - lastCentreLog > 1.0) {
                     lastCentreLog = nowLog;
                     YZLog(@"manual landscape: menu platter "
-                          @"centred-screen class=%@ window=%@ "
-                          @"win=%.0f,%.0f %.0fx%.0f "
+                          @"centred-container class=%@ "
+                          @"window=%@ container=%@ "
                           @"foot=%.0f,%.0f %.0fx%.0f "
                           @"want=%.0f,%.0f",
                           cls, wname,
-                          window.bounds.origin.x,
-                          window.bounds.origin.y,
-                          win.width, win.height,
+                          container ? NSStringFromClass(
+                              [container class]) : @"none",
                           fEnd.origin.x, fEnd.origin.y,
                           fEnd.size.width, fEnd.size.height,
                           want.x, want.y);
