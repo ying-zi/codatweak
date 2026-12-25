@@ -27,9 +27,23 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.10";
+static NSString *const kVersion = @"YingziPlayer v1.8.11";
 static const char kYZMenuContainerOrigKey;
 static NSHashTable *yzMenuContainers = nil;
+// v1.8.11: cover flicker/downshift returning to portrait
+// from native landscape opened on another page (device
+// video 2026-12-25 14:41: album page -> shake landscape ->
+// tap bar -> native landscape player -> shake back; first
+// portrait frame cover sits high, next frame whole cover
+// shifts down as the status bar returns). Cause:
+// refreshPlayer reads root.safeAreaInsets.top live; on the
+// first portrait frame it is still the landscape value
+// (~0), then settles to the portrait value and the cover
+// (frame y = safeTop) jumps down. Fix: cache the stable
+// portrait safeTop (>=40 seen in portrait bounds) and use
+// the cache whenever the live value is implausibly small
+// for portrait; layout otherwise unchanged. Includes the
+// v1.8.10 menu fix (build had not started).
 // v1.8.10: v1.8.9 container rotation killed the three-dot
 // tap on device (native landscape from other pages fine).
 // Two faults: (1) rotateMenuPlatters called
@@ -497,6 +511,21 @@ static UIImageView *YZSkeletonNote(NSInteger tag) {
 /// cover text off-screen (device feedback). Bottom edge fades
 /// with a gradient mask into the bottom-strip-tinted blurred
 /// background / lyrics below, so it still reads as one picture.
+
+/// Stable portrait top safe-area inset. Returning from
+/// native landscape, the live inset is still the landscape
+/// value on the first portrait frame and the cover (y =
+/// safeTop) visibly shifts down when it settles (v1.8.11).
+static CGFloat YZPortraitSafeTop(UIView *root) {
+    static CGFloat cached = 0;
+    CGFloat live = root.safeAreaInsets.top;
+    BOOL portrait =
+        root.bounds.size.height >= root.bounds.size.width;
+    if (portrait && live >= 40) cached = live;
+    if (portrait && live < 40 && cached >= 40) return cached;
+    return live;
+}
+
 static void YZLayoutImmersiveCover(UIImageView *cover,
                                    CGFloat width,
                                    CGFloat coverHeight,
@@ -5609,7 +5638,7 @@ static void YZInstallPlatterLayoutHook(Class cls) {
     preview.hidden = NO;
     CGFloat width = root.bounds.size.width;
     CGFloat height = root.bounds.size.height;
-    CGFloat safeTop = root.safeAreaInsets.top;
+    CGFloat safeTop = YZPortraitSafeTop(root);
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
     CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) - width * 0.15;
@@ -5968,7 +5997,7 @@ static void YZInstallPlatterLayoutHook(Class cls) {
     CGFloat width = root.bounds.size.width;
     CGFloat height = root.bounds.size.height;
     if (width <= 0 || height <= 0) return;
-    CGFloat safeTop = root.safeAreaInsets.top;
+    CGFloat safeTop = YZPortraitSafeTop(root);
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
     CGFloat barTop = height - YZBarBottomWhitespace(safeBottom) - width * 0.15;
@@ -6375,7 +6404,7 @@ static void YZInstallPlatterLayoutHook(Class cls) {
         self.panelTrackID = trackID;
         [self buildPanelContent];
     }
-    CGFloat safeTop = root.safeAreaInsets.top;
+    CGFloat safeTop = YZPortraitSafeTop(root);
     CGFloat safeBottom = root.window
         ? root.window.safeAreaInsets.bottom : root.safeAreaInsets.bottom;
     CGFloat inset = 24;
