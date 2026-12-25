@@ -140,11 +140,32 @@ struct YZSongCommentsPage {
 // hung comments blank and crashed favorite in
 // libswift_Concurrency (SIGBUS, garbage pc). All host async
 // typealiases below are @MainActor for exactly this reason.
+// v1.7.1: fn pointers passed from ObjC are AsyncFunctionPointer
+// structs (...Tu symbols), which is what a thick async closure
+// actually holds; the entry address corrupted every call.
+// Clean host entries are ScriptPlatform instance methods, so
+// the closure context is the platform object itself (self).
 private typealias PlaylistTracksFn = @MainActor @convention(swift)
-    (String, Int, [Int]) async throws -> Void
+    (Int, [Int], Bool) async throws -> Void
 
+/// Opaque host ProviderSong value (obtained from
+/// PlatformCatalogStore.song(id:), handed to
+/// ScriptPlatform.comments(for:...)). Oversized trivial words:
+/// the host writes/reads its real layout inside; we never
+/// destroy it (leaked), so a host-side destroy of its copy
+/// cannot double-release.
+typealias YZRawProviderSong = (
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)
+private typealias CatalogSongFn = @MainActor @convention(swift)
+    (Int) throws -> YZRawProviderSong
 private typealias SongCommentsFn = @MainActor @convention(swift)
-    (Int, YZSongCommentSort, Int, Double, Int) async throws -> YZSongCommentsPage
+    (YZRawProviderSong, YZSongCommentSort, Int, Double, Int)
+    async throws -> YZSongCommentsPage
 
 // Native SongCommentsStore(track:) does not read comments by the
 // track's own ID alone: SongCommentSources finds the same song on
@@ -155,7 +176,6 @@ private typealias SongCommentsFn = @MainActor @convention(swift)
 // first hit. SearchPage is read raw (first song id/name only);
 // the page value is intentionally leaked rather than destroyed
 // with a guessed Track layout, which would corrupt the heap.
-struct YZMusicProvider { let rawValue: String }
 enum YZSearchKind: Int { case songs = 1, albums = 10, artists = 100, playlists = 1000 }
 struct YZSearchPageRaw {
     var w0: UnsafeRawPointer?; var w1: UInt64; var w2: UInt64; var w3: UInt64
@@ -164,7 +184,7 @@ struct YZSearchPageRaw {
     var w12: UInt64; var w13: UInt64; var w14: UInt64; var w15: UInt64
 }
 private typealias AggregateRequestFn = @MainActor @convention(swift)
-    (YZMusicProvider, String, YZSearchKind, Int, Int) async throws -> YZSearchPageRaw
+    (String, YZSearchKind, Int, Int) async throws -> YZSearchPageRaw
 private struct YZStringWords { var a: UInt64; var b: UInt64 }
 
 // AccountStore.toggleLike(trackID:) async — NOT imported by mangled
@@ -173,29 +193,11 @@ private struct YZStringWords { var a: UInt64; var b: UInt64 }
 // dylib if absent. ObjC resolves the host symbol at runtime and
 // passes the pointer; we rebuild the thick closure (fn + context,
 // context = account in x20, matching the method's self) by hand.
-private typealias ToggleLikeFn = @MainActor (Int) async -> Void
+private typealias ToggleLikeFn = @MainActor @convention(swift)
+    (Int) async -> Void
 private struct YZThickClosure {
     let fn: UInt
     let context: UnsafeRawPointer?
-}
-
-// v1.7.0 root-cause fix: a thick Swift closure's context is a
-// heap object the caller retains/releases when the closure value
-// is copied (captured into Task, held across suspension). The
-// static host methods (MusicLibrary.*, AggregateSearch.request)
-// were bitcast with context = the type's metadata pointer.
-// swift_retain on enum metadata corrupts its second word;
-// the call then hangs (comments empty) or resumes at a garbage
-// pc in libswift_Concurrency (favorite SIGBUS, pc=0xb765626d).
-// Those static methods never read Self (all member access is
-// resolved directly in Coda source), so the context only has
-// to be a real heap object that survives retain/release.
-private final class YZStaticContext {}
-private let yzStaticContext = YZStaticContext()
-private func yzStaticThick(_ fnPointer: UInt) -> YZThickClosure {
-    YZThickClosure(fn: fnPointer,
-                   context: Unmanaged.passUnretained(yzStaticContext)
-                       .toOpaque())
 }
 
 // Explicit ObjC name: without it Swift exports
@@ -415,6 +417,32 @@ private func accountProvider(_ account: AnyObject) -> String {
               $0.subjectType == String.self
           }) as? String else { return "" }
     return raw
+}
+
+/// The ScriptPlatform instance for a provider, from
+/// PluginManager.platforms ([String: ScriptPlatform]).
+private func platformObject(_ pluginManager: AnyObject?,
+                            _ provider: String) -> AnyObject? {
+    guard let pluginManager,
+          let stored = childValue(pluginManager, "platforms"),
+          let dict = deepFind(stored, match: {
+              $0.displayStyle == .dictionary
+          }) else { return nil }
+    for element in Mirror(reflecting: dict).children {
+        let pair = mirrorChildren(element.value)
+        if let key = pair["key"] as? String, key == provider,
+           let value = pair["value"] {
+            return value as AnyObject
+        }
+    }
+    return nil
+}
+
+private func thick(_ fnPointer: UInt, _ context: AnyObject)
+    -> YZThickClosure {
+    YZThickClosure(fn: fnPointer,
+                   context: Unmanaged.passUnretained(context)
+                       .toOpaque())
 }
 
 @objc(YZBridge) final class YZBridge: NSObject {
@@ -655,23 +683,25 @@ private func accountProvider(_ account: AnyObject) -> String {
         return out
     }
 
-    /// Host MusicLibrary.playlistTracks(op:playlistID:trackIDs:).
-    @objc static func addToPlaylist(op: String, trackID: Int, playlistID: Int,
-                                    fnPointer: UInt, context: UInt,
+    /// Host ScriptPlatform.updatePlaylistTracks(id:trackIDs:adding:)
+    /// on the section's own platform (native save path).
+    @objc static func addToPlaylist(trackID: Int, playlistID: Int,
+                                    provider: String,
+                                    pluginManager: AnyObject?,
+                                    fnPointer: UInt,
                                     completion: @escaping (Bool, String?) -> Void) {
-        guard trackID != 0, playlistID != 0, fnPointer != 0 else {
-            completion(false, "trackID=\(trackID) playlistID=\(playlistID) fn=\(fnPointer)")
+        guard trackID != 0, playlistID != 0, fnPointer != 0,
+              let platform = platformObject(pluginManager, provider)
+        else {
+            completion(false, "trackID=\(trackID) playlistID=\(playlistID) fn=\(fnPointer) provider=\(provider)")
             return
         }
-        // Static method on the MusicLibrary enum: Swift passes the
-        // metatype as the closure context (x20). Bitcasting the raw
-        // pointer alone left x20 undefined.
-        _ = context
-        let fn = unsafeBitCast(yzStaticThick(fnPointer),
+        let fn = unsafeBitCast(thick(fnPointer, platform),
                                to: PlaylistTracksFn.self)
         Task { @MainActor in
+            _ = platform
             do {
-                try await fn(op, playlistID, [trackID])
+                try await fn(playlistID, [trackID], true)
                 completion(true, nil)
             } catch {
                 completion(false, String(describing: error))
@@ -679,50 +709,65 @@ private func accountProvider(_ account: AnyObject) -> String {
         }
     }
 
-    /// Host MusicLibrary.createPlaylist(name:isPrivate:) -> Int?
-    /// Exact-symbol only in ObjC; a missing symbol disables the
-    /// plus button instead of binding a lookalike function.
-    @objc static func createPlaylist(name: String, fnPointer: UInt,
-                                     context: UInt,
+    /// Host ScriptPlatform.createPlaylist(name:isPrivate:) -> Int
+    /// on the active platform.
+    @objc static func createPlaylist(name: String,
+                                     provider: String,
+                                     pluginManager: AnyObject?,
+                                     fnPointer: UInt,
                                      completion: @escaping (Int, String?) -> Void) {
-        guard !name.isEmpty, fnPointer != 0 else {
-            completion(0, "name/fn missing"); return
+        guard !name.isEmpty, fnPointer != 0,
+              let platform = platformObject(pluginManager, provider)
+        else {
+            completion(0, "name/fn/provider missing"); return
         }
         typealias CreateFn = @MainActor @convention(swift)
-            (String, Bool) async throws -> Int?
-        _ = context
-        let fn = unsafeBitCast(yzStaticThick(fnPointer),
+            (String, Bool) async throws -> Int
+        let fn = unsafeBitCast(thick(fnPointer, platform),
                                to: CreateFn.self)
         Task { @MainActor in
+            _ = platform
             do {
                 let id = try await fn(name, false)
-                completion(id ?? 0, id == nil ? "未能创建歌单" : nil)
+                completion(id, id == 0 ? "未能创建歌单" : nil)
             } catch {
                 completion(0, String(describing: error))
             }
         }
     }
 
-    /// Host MusicLibrary.songComments via exact symbol only.
-    @objc static func loadComments(trackID: Int, latest: Bool,
+    /// Host ScriptPlatform.comments(for:sort:offset:before:limit:)
+    /// on the shown platform; the ProviderSong comes from
+    /// PlatformCatalogStore.song(id:) (the catalog the search /
+    /// playback already registered the track in).
+    @objc static func loadComments(trackID: Int,
+                                   provider: String,
+                                   pluginManager: AnyObject?,
+                                   catalog: AnyObject?,
+                                   songFnPointer: UInt,
+                                   latest: Bool,
                                    offset: Int, before: Double,
                                    fnPointer: UInt,
-                                   context: UInt,
                                    completion: @escaping ([[String: Any]], String?, Bool, Int, Double) -> Void) {
-        guard trackID != 0, fnPointer != 0 else {
-            completion([], "trackID=\(trackID) fn=\(fnPointer)", false, 0, 0)
+        guard trackID != 0, fnPointer != 0, songFnPointer != 0,
+              let platform = platformObject(pluginManager, provider),
+              let catalog
+        else {
+            completion([], "trackID=\(trackID) fn=\(fnPointer) songFn=\(songFnPointer) provider=\(provider)", false, 0, 0)
             return
         }
-        _ = context
-        let fn = unsafeBitCast(yzStaticThick(fnPointer),
+        let songFn = unsafeBitCast(thick(songFnPointer, catalog),
+                                   to: CatalogSongFn.self)
+        let fn = unsafeBitCast(thick(fnPointer, platform),
                                to: SongCommentsFn.self)
         Task { @MainActor in
+            _ = platform; _ = catalog
             do {
-                // Native SongCommentsStore: limit 20 (loader default),
-                // hot shows hotComments ONLY, latest comments ONLY
-                // (SongCommentsPage.items(for:)); hasMore =
-                // !unique.isEmpty && (more ?? hasMore ?? count>=20).
-                let page = try await fn(trackID, latest ? .latest : .hot,
+                let song = try songFn(trackID)
+                // Native SongCommentsStore: limit 20, hot shows
+                // hotComments ONLY, latest comments ONLY.
+                let page = try await fn(song,
+                                        latest ? .latest : .hot,
                                         offset, before, 20)
                 let source = latest ? page.comments : page.hotComments
                 var seen = Set<Int>()
@@ -903,21 +948,22 @@ private func accountProvider(_ account: AnyObject) -> String {
     /// guessed layout.
     @objc static func searchTracks(keyword: String,
                                    provider: String,
+                                   pluginManager: AnyObject?,
                                    fnPointer: UInt,
-                                   context: UInt,
                                    trackMetadata: UInt,
                                    completion: @escaping ([[String: Any]]) -> Void) {
-        guard fnPointer != 0, !keyword.isEmpty else {
-            completion([]); return
+        guard fnPointer != 0, !keyword.isEmpty,
+              let platform = platformObject(pluginManager, provider)
+        else {
+            completion([["error": "search platform missing \(provider)"]])
+            return
         }
-        _ = context
-        let fn = unsafeBitCast(yzStaticThick(fnPointer),
+        let fn = unsafeBitCast(thick(fnPointer, platform),
                                to: AggregateRequestFn.self)
         Task { @MainActor in
+            _ = platform
             do {
-                let page = try await fn(
-                    YZMusicProvider(rawValue: provider),
-                    keyword, .songs, 20, 0)
+                let page = try await fn(keyword, .songs, 20, 0)
                 guard let buffer = page.w0 else {
                     completion([]); return
                 }
@@ -960,38 +1006,4 @@ private func accountProvider(_ account: AnyObject) -> String {
         }
     }
 
-    /// First NetEase hit for keyword via host AggregateSearch.request
-    /// (the locator native SongCommentSources uses). Returns
-    /// [id, name] or empty dict.
-    @objc static func searchFirstTrack(keyword: String,
-                                       provider: String,
-                                       fnPointer: UInt,
-                                       context: UInt,
-                                       completion: @escaping ([String: Any]) -> Void) {
-        guard fnPointer != 0, !keyword.isEmpty else {
-            completion([:]); return
-        }
-        _ = context
-        let fn = unsafeBitCast(yzStaticThick(fnPointer),
-                               to: AggregateRequestFn.self)
-        Task { @MainActor in
-            do {
-                let page = try await fn(YZMusicProvider(rawValue: provider),
-                                        keyword, .songs, 20, 0)
-                guard let buffer = page.w0 else { completion([:]); return }
-                // Swift array buffer: heap header 16, count, capacity,
-                // then elements. Track starts id:Int, name:String.
-                let count = buffer.load(fromByteOffset: 16, as: Int.self)
-                guard count > 0, count <= 200 else { completion([:]); return }
-                let first = buffer.advanced(by: 32)
-                let id = first.load(as: Int.self)
-                let words = first.load(fromByteOffset: 8,
-                                       as: YZStringWords.self)
-                let name = unsafeBitCast(words, to: String.self)
-                completion(["id": id, "name": name])
-            } catch {
-                completion(["error": String(describing: error)])
-            }
-        }
-    }
 }
