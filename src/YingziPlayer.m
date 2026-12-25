@@ -27,7 +27,12 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.4";
+static NSString *const kVersion = @"YingziPlayer v1.8.5";
+static const char kYZPlatterOrigHeightKey;
+// v1.8.5: manual-landscape menu platter position: cap its
+// height to the landscape height and clamp its centre into
+// the window every frame (v1.8.4 rotated in place once, so
+// the taller-than-portrait-width menu ran off-screen).
 // v1.8.2: queue button selected state (native iPadPanelButton:
 // icon white 1.0 vs 0.65, white 0.16 rounded-10 backdrop
 // inset 3pt in the 44pt frame, 0.2s easeInOut).
@@ -2213,10 +2218,20 @@ static void YZResolveNative(void) {
 /// v1.8.4 narrow redo from v1.8.2 base: v1.8.3 rotated
 /// every full-screen/menu container above the native page
 /// and the three-dot tap then did nothing on device. Here
-/// only the menu platter card itself turns in place
-/// (centre clamped); containers/dimming/presentation
-/// layers are never touched, so no turned layer can
-/// swallow the tap.
+/// only the menu platter card itself turns; containers/
+/// dimming/presentation layers are never touched, so no
+/// turned layer can swallow the tap.
+/// v1.8.5 position fix (device screenshot): the menu is
+/// taller than the portrait window is wide, so rotating it
+/// in place ran its top off the window edge, and the centre
+/// clamp ran only on the first frame, before the platter
+/// reached final size. Now every frame: cap the platter
+/// height to the landscape height (window width minus
+/// margins; the menu scrolls inside, as native landscape
+/// does) and clamp the centre, in window coordinates, so
+/// the whole card stays visible. The centre along the
+/// window's long axis is left where UIKit put it, next to
+/// the three-dot source rect.
 - (void)rotateMenuPlatters {
     if (!self.manualLandscape || self.manualEntering ||
         self.manualExiting) return;
@@ -2253,23 +2268,51 @@ static void YZResolveNative(void) {
                 if (isPlatter &&
                     view.bounds.size.width > 80 &&
                     view.bounds.size.height > 80) {
-                    if (fabs(view.transform.b - want) > 0.01) {
-                        CGSize win = window.bounds.size;
-                        CGSize size = view.bounds.size;
-                        CGPoint center = view.center;
-                        center.x = MAX(size.height / 2.0,
-                            MIN(win.width - size.height / 2.0,
-                                center.x));
-                        center.y = MAX(size.width / 2.0,
-                            MIN(win.height - size.width / 2.0,
-                                center.y));
-                        view.center = center;
+                    BOOL firstTurn =
+                        fabs(view.transform.b - want) > 0.01;
+                    CGSize win = window.bounds.size;
+                    CGFloat margin = 12.0;
+                    CGFloat maxH = win.width - margin * 2.0;
+                    if (view.bounds.size.height > maxH) {
+                        if (!objc_getAssociatedObject(
+                                view, &kYZPlatterOrigHeightKey))
+                            objc_setAssociatedObject(
+                                view, &kYZPlatterOrigHeightKey,
+                                @(view.bounds.size.height),
+                                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        CGRect b = view.bounds;
+                        b.size.height = maxH;
+                        view.bounds = b;
+                    }
+                    CGSize size = view.bounds.size;
+                    // Centre in window coordinates: the
+                    // platter's superview is a presentation
+                    // container, not necessarily the window.
+                    UIView *sup = view.superview ?: window;
+                    CGPoint center =
+                        [sup convertPoint:view.center
+                                 toView:window];
+                    CGPoint clamped = center;
+                    clamped.x = MAX(size.height / 2.0 + margin,
+                        MIN(win.width - size.height / 2.0 - margin,
+                            clamped.x));
+                    clamped.y = MAX(size.width / 2.0 + margin,
+                        MIN(win.height - size.width / 2.0 - margin,
+                            clamped.y));
+                    if (fabs(clamped.x - center.x) > 0.5 ||
+                        fabs(clamped.y - center.y) > 0.5)
+                        view.center =
+                            [window convertPoint:clamped
+                                          toView:sup];
+                    if (firstTurn) {
                         view.transform =
                             CGAffineTransformMakeRotation(
                                 self.manualAngle);
                         YZLog(@"manual landscape: menu platter "
-                              @"rotated class=%@ window=%@",
-                              cls, wname);
+                              @"rotated class=%@ window=%@ "
+                              @"size=%.0fx%.0f centre=%.0f,%.0f",
+                              cls, wname, size.width, size.height,
+                              clamped.x, clamped.y);
                     }
                     continue;
                 }
@@ -2299,6 +2342,16 @@ static void YZResolveNative(void) {
                     if (fabs(view.transform.b) > 0.01)
                         view.transform =
                             CGAffineTransformIdentity;
+                    NSNumber *origH = objc_getAssociatedObject(
+                        view, &kYZPlatterOrigHeightKey);
+                    if (origH) {
+                        CGRect b = view.bounds;
+                        b.size.height = origH.doubleValue;
+                        view.bounds = b;
+                        objc_setAssociatedObject(
+                            view, &kYZPlatterOrigHeightKey, nil,
+                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    }
                     continue;
                 }
                 [stack addObjectsFromArray:view.subviews];
