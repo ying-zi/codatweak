@@ -27,9 +27,18 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.19";
+static NSString *const kVersion = @"YingziPlayer v1.8.20";
 static const char kYZMenuContainerKey;
 static NSHashTable *yzTouchedMenus = nil;
+// v1.8.20: device log proved the found view is
+// _UIContextMenuPlatterTransitionView -- the morph wrapper,
+// not the card. Centring/capping/reparenting the wrapper
+// never moved the visible platter inside it (identical
+// screenshots every version). findMenuPlatter now prefers
+// the real non-transition platter, smallest match. Native
+// return with menu open left a black dimming residue for
+// ~2s (video): sweep context-menu residue every frame
+// during the return/exit, and drop the backdrop sooner.
 // v1.8.19: menu card reparented to host window dead
 // centre (v1.8.17/18 skipped the host window where the
 // platter actually lives, so positioning never ran);
@@ -1183,6 +1192,7 @@ static void YZResolveNative(void) {
 
 @interface YZPlugin : NSObject <UIGestureRecognizerDelegate>
 - (void)centreManualLandscapeMenus;
+- (void)sweepContextMenuResidue;
 - (void)dismissOpenSystemMenus;
 - (void)restoreManualLandscapeMenus;
 @property (nonatomic, weak) UITabBarController *tabs;
@@ -1852,6 +1862,18 @@ static void YZResolveNative(void) {
                 CGRectGetMidX(window.bounds),
                 CGRectGetMidY(window.bounds));
     }
+    if (self.nativeReturnActive || self.manualExiting)
+        [self sweepContextMenuResidue];
+    if (window && [window viewWithTag:7998] &&
+        self.playerVC.view.superview == window) {
+        // Backdrop must never cover the page itself.
+        [window bringSubviewToFront:self.playerVC.view];
+        if (self.bar.superview == window)
+            [window bringSubviewToFront:self.bar];
+        if (self.transitionCover &&
+            self.transitionCover.superview == window)
+            [window bringSubviewToFront:self.transitionCover];
+    }
     if (self.manualLandscape && !self.manualEntering &&
         !self.manualExiting)
         [self centreManualLandscapeMenus];
@@ -2318,6 +2340,13 @@ static void YZResolveNative(void) {
 /// the platter with the native page and centre it on the
 /// visible screen. See v1.8.15 note at the top.
 - (UIView *)findMenuPlatterInWindow:(UIWindow *)window {
+    // v1.8.20: collect ALL matches and prefer the real card.
+    // The first DFS hit was always the transition wrapper
+    // (_UIContextMenuPlatterTransitionView, per device log);
+    // moving it never moved the visible platter inside.
+    UIView *best = nil;
+    CGFloat bestArea = CGFLOAT_MAX;
+    UIView *fallback = nil;
     NSMutableArray<UIView *> *stack =
         [NSMutableArray arrayWithArray:window.subviews];
     while (stack.count) {
@@ -2334,11 +2363,88 @@ static void YZResolveNative(void) {
             [cls containsString:@"MenuPlatter"] ||
             [cls containsString:@"_UIMenuView"];
         if (isPlatter && view.bounds.size.width > 80 &&
-            view.bounds.size.height > 80 && view.superview)
-            return view;
+            view.bounds.size.height > 80 && view.superview) {
+            if ([cls containsString:@"Transition"]) {
+                if (!fallback) fallback = view;
+            } else {
+                CGFloat area = view.bounds.size.width *
+                               view.bounds.size.height;
+                if (area < bestArea) {
+                    bestArea = area;
+                    best = view;
+                }
+            }
+        }
         [stack addObjectsFromArray:view.subviews];
     }
-    return nil;
+    return best ?: fallback;
+}
+
+/// v1.8.20: after we remove the platter/container to close
+/// a menu for a shake transition, UIKit's context-menu
+/// controller can re-add its dimming container during the
+/// interface rotation -- the ~2s black upper screen in the
+/// device video (only when a menu had been open). Sweep
+/// any context-menu residue every frame while a return or
+/// manual exit is running.
+- (void)sweepContextMenuResidue {
+    for (UIScene *scene in
+         UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]])
+            continue;
+        for (UIWindow *window in
+             ((UIWindowScene *)scene).windows) {
+            if (window.hidden) continue;
+            if ([NSStringFromClass([window class])
+                    containsString:@"Keyboard"])
+                continue;
+            NSMutableArray<UIView *> *stack =
+                [NSMutableArray arrayWithArray:window.subviews];
+            while (stack.count) {
+                UIView *view = stack.lastObject;
+                [stack removeLastObject];
+                if (view == self.bar ||
+                    view == self.transitionCover ||
+                    view == self.manualSnapshot ||
+                    view == self.playerVC.view ||
+                    view == self.manualNativeVC.view)
+                    continue;
+                NSString *cls =
+                    NSStringFromClass([view class]);
+                if ([cls containsString:@"ContextMenu"] ||
+                    [cls containsString:@"MenuPlatter"]) {
+                    UIView *top = view;
+                    while (top.superview &&
+                           top.superview != window)
+                        top = top.superview;
+                    // Never remove a container that also
+                    // holds the host UI / player page.
+                    if ((self.tabs.view &&
+                         [top.subviews containsObject:
+                             self.tabs.view]) ||
+                        [view isDescendantOfView:
+                             self.tabs.view] ||
+                        (self.playerVC.view &&
+                         [self.playerVC.view
+                             isDescendantOfView:top] &&
+                         top != view))
+                        top = view;
+                    static NSTimeInterval lastSweepLog = 0;
+                    NSTimeInterval now =
+                        [NSDate timeIntervalSinceReferenceDate];
+                    if (now - lastSweepLog > 1.0) {
+                        lastSweepLog = now;
+                        YZLog(@"menu residue swept class=%@ "
+                              @"top=%@", cls,
+                              NSStringFromClass([top class]));
+                    }
+                    [top removeFromSuperview];
+                    continue;
+                }
+                [stack addObjectsFromArray:view.subviews];
+            }
+        }
+    }
 }
 
 /// Close any open system menu before a shake transition.
@@ -3606,7 +3712,7 @@ static void YZResolveNative(void) {
             self.manualIgnoreGeometryUntil =
                 [NSDate timeIntervalSinceReferenceDate] + 0.25;
             self.backdropRemoveAt =
-                [NSDate timeIntervalSinceReferenceDate] + 0.7;
+                [NSDate timeIntervalSinceReferenceDate] + 0.35;
             YZLog(@"native return: landed portrait");
         }
         id svc = YZPlayerService();
