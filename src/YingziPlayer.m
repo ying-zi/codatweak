@@ -27,8 +27,26 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"YingziPlayer v1.8.6";
+static NSString *const kVersion = @"YingziPlayer v1.8.7";
 static const char kYZPlatterOrigHeightKey;
+// v1.8.7: menu position by transform-translation feedback,
+// not centre pinning. v1.8.5/v1.8.6 set view.center every
+// frame and the card still sat at the left edge showing
+// only the first row (device screenshots, identical both
+// versions): UIKit's own menu layout runs after our tick
+// (the bounds-height cap triggers it) and puts the centre
+// back below the button, so centre writes never stick.
+// The rotation in view.transform does stick (direction
+// was right since v1.8.4), so encode the position offset
+// in the transform translation instead: each frame measure
+// the card's actual footprint in window coordinates
+// (bounds corners converted up the hierarchy, so ancestor
+// transforms are accounted for), compute the delta to the
+// desired footprint centre, and add it to the translation.
+// If UIKit resets the centre, the translation still lands
+// the card on target; if it resets the transform, the next
+// frame re-adds the delta. No sign guessing: landscape-up
+// is read from the native page's own transform.
 // v1.8.6: menu grows UP from the three-dot button (device
 // screenshot): the button sits at the landscape bottom, so
 // v1.8.5's centre clamp still laid the menu out downward
@@ -2301,39 +2319,91 @@ static void YZResolveNative(void) {
                         b.size.height = maxH;
                         view.bounds = b;
                     }
-                    CGSize size = view.bounds.size;
-                    // Centre in window coordinates: the
-                    // platter's superview is a presentation
-                    // container, not necessarily the window.
-                    UIView *sup = view.superview ?: window;
-                    CGPoint center =
-                        [sup convertPoint:view.center
-                                 toView:window];
-                    CGPoint clamped = center;
-                    // Pin the landscape-top edge to the top
-                    // margin every frame (unconditional: a
-                    // clamp-only set let UIKit's own layout
-                    // put the card back below the button).
-                    if (self.manualAngle > 0)
-                        clamped.x = win.width - margin -
-                            size.height / 2.0;
-                    else
-                        clamped.x = margin + size.height / 2.0;
-                    clamped.y = MAX(size.width / 2.0 + margin,
-                        MIN(win.height - size.width / 2.0 - margin,
-                            clamped.y));
-                    view.center =
-                        [window convertPoint:clamped
-                                      toView:sup];
+                    // Rotation first, keeping any translation
+                    // already encoded (see v1.8.7 note above):
+                    // position lives in the transform, never
+                    // in view.center, which UIKit layout owns.
+                    CGAffineTransform t =
+                        CGAffineTransformMakeRotation(
+                            self.manualAngle);
+                    t.tx = view.transform.tx;
+                    t.ty = view.transform.ty;
+                    view.transform = t;
+                    // Actual footprint in window coordinates.
+                    CGRect vb = view.bounds;
+                    CGPoint corners[4] = {
+                        CGPointMake(CGRectGetMinX(vb),
+                                    CGRectGetMinY(vb)),
+                        CGPointMake(CGRectGetMaxX(vb),
+                                    CGRectGetMinY(vb)),
+                        CGPointMake(CGRectGetMinX(vb),
+                                    CGRectGetMaxY(vb)),
+                        CGPointMake(CGRectGetMaxX(vb),
+                                    CGRectGetMaxY(vb))};
+                    CGRect foot = CGRectNull;
+                    for (int i = 0; i < 4; i++) {
+                        CGPoint c = [view convertPoint:corners[i]
+                                                toView:window];
+                        foot = CGRectUnion(foot,
+                            CGRectMake(c.x, c.y, 0, 0));
+                    }
+                    // Landscape-up in window coordinates, from
+                    // the native page's own transform (no sign
+                    // guessing): local (0,-1) mapped by it.
+                    CGAffineTransform nt =
+                        excluded ? excluded.transform
+                                 : CGAffineTransformMakeRotation(
+                                       self.manualAngle);
+                    CGPoint up = CGPointMake(-nt.c, -nt.d);
+                    CGPoint desired = CGPointMake(
+                        CGRectGetMidX(foot), CGRectGetMidY(foot));
+                    if (fabs(up.x) >= fabs(up.y)) {
+                        // Landscape vertical = window x axis.
+                        CGFloat half = foot.size.width / 2.0;
+                        desired.x = up.x > 0
+                            ? win.width - margin - half
+                            : margin + half;
+                        CGFloat halfY = foot.size.height / 2.0;
+                        desired.y = MAX(halfY + margin,
+                            MIN(win.height - halfY - margin,
+                                desired.y));
+                    } else {
+                        CGFloat half = foot.size.height / 2.0;
+                        desired.y = up.y > 0
+                            ? win.height - margin - half
+                            : margin + half;
+                        CGFloat halfX = foot.size.width / 2.0;
+                        desired.x = MAX(halfX + margin,
+                            MIN(win.width - halfX - margin,
+                                desired.x));
+                    }
+                    CGPoint delta = CGPointMake(
+                        desired.x - CGRectGetMidX(foot),
+                        desired.y - CGRectGetMidY(foot));
+                    if (fabs(delta.x) > 0.5 ||
+                        fabs(delta.y) > 0.5) {
+                        // Transform translation is in superview
+                        // coordinates; convert the window-space
+                        // delta through the superview.
+                        UIView *sup = view.superview ?: window;
+                        CGPoint p0 = [window convertPoint:
+                            CGPointZero toView:sup];
+                        CGPoint p1 = [window convertPoint:delta
+                                                   toView:sup];
+                        t.tx += p1.x - p0.x;
+                        t.ty += p1.y - p0.y;
+                        view.transform = t;
+                    }
                     if (firstTurn) {
-                        view.transform =
-                            CGAffineTransformMakeRotation(
-                                self.manualAngle);
                         YZLog(@"manual landscape: menu platter "
                               @"rotated class=%@ window=%@ "
-                              @"size=%.0fx%.0f centre=%.0f,%.0f",
-                              cls, wname, size.width, size.height,
-                              clamped.x, clamped.y);
+                              @"win=%.0fx%.0f foot=%.0f,%.0f "
+                              @"%.0fx%.0f desired=%.0f,%.0f "
+                              @"up=%.2f,%.2f",
+                              cls, wname, win.width, win.height,
+                              foot.origin.x, foot.origin.y,
+                              foot.size.width, foot.size.height,
+                              desired.x, desired.y, up.x, up.y);
                     }
                     continue;
                 }
